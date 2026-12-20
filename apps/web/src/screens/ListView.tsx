@@ -1,6 +1,6 @@
 import { fingerprint } from "@strandbox/crypto";
 import { createTask, deleteTask, listTasks, setDone, setTaskField, type Task } from "@strandbox/tasks";
-import { useEffect, useReducer, useRef, useState } from "react";
+import { type ComponentProps, createContext, useContext, useEffect, useReducer, useRef, useState } from "react";
 import { describeError } from "../errors.js";
 import { Button, ProgressBar, useAction, useToast } from "../feedback.js";
 import type { ListSession } from "../session.js";
@@ -26,6 +26,37 @@ import {
 
 type Tab = "tasks" | "members" | "sync";
 
+/** Signs in to Google again; must run from a click (it may open a popup). */
+const ReconnectContext = createContext<(() => Promise<unknown>) | undefined>(undefined);
+
+/**
+ * A button for an action that needs Google Drive. It never sits disabled without saying why: offline it reads
+ * "Offline" (disabled); without a Google session it becomes "Reconnect Google", which signs in from the click.
+ */
+function DriveButton({ session, disabled, ...props }: ComponentProps<typeof Button> & { session: ListSession }) {
+  const reconnect = useContext(ReconnectContext);
+  const { run, pending } = useAction();
+  if (!session.online)
+    return (
+      <Button className={props.className} disabled title="Needs a connection to Google Drive">
+        Offline
+      </Button>
+    );
+  if (!session.signedIn)
+    return (
+      <Button
+        className={props.className}
+        disabled={!reconnect}
+        pending={pending !== null}
+        pendingLabel="Reconnecting…"
+        onClick={() => reconnect && void run("reconnect", reconnect)}
+      >
+        Reconnect Google
+      </Button>
+    );
+  return <Button {...props} disabled={disabled} />;
+}
+
 function useSession(s: ListSession) {
   const [, bump] = useReducer((x: number) => x + 1, 0);
   useEffect(() => s.subscribe(bump), [s]);
@@ -40,9 +71,11 @@ interface ListViewProps {
   limitedScope?: boolean;
   /** Opens the Google Picker on this list's folder and syncs; false when the user did not select it. */
   onGrant?: (() => Promise<boolean>) | undefined;
+  /** Signs in to Google again (from a click). */
+  onReconnect?: (() => Promise<unknown>) | undefined;
 }
 
-export function ListView({ session, onBack, limitedScope = false, onGrant }: ListViewProps) {
+export function ListView({ session, onBack, limitedScope = false, onGrant, onReconnect }: ListViewProps) {
   useSession(session);
   const [tab, setTab] = useState<Tab>("tasks");
   let name = "Strandbox list";
@@ -56,7 +89,7 @@ export function ListView({ session, onBack, limitedScope = false, onGrant }: Lis
   const tone = syncTone(session.status);
   const toneIcon = { ok: <IconCheck />, busy: <IconSync />, offline: <IconCloudOff />, attention: <IconAlert /> }[tone];
   return (
-    <>
+    <ReconnectContext.Provider value={onReconnect}>
       <header className="listhead">
         <div className="bar">
           <button type="button" className="link back" onClick={onBack}>
@@ -104,7 +137,7 @@ export function ListView({ session, onBack, limitedScope = false, onGrant }: Lis
           {tab === "sync" && <SyncStatus session={session} onGrant={limitedScope ? onGrant : undefined} />}
         </>
       )}
-    </>
+    </ReconnectContext.Provider>
   );
 }
 
@@ -123,8 +156,8 @@ function GrantAccess({ session, onGrant }: { session: ListSession; onGrant: (() 
         removed from the list, or its folder was deleted, this cannot help.
       </p>
       {onGrant ? (
-        <Button
-          disabled={!session.canAct}
+        <DriveButton
+          session={session}
           pending={pending !== null}
           pendingLabel="Waiting for Google Drive…"
           onClick={() =>
@@ -134,7 +167,7 @@ function GrantAccess({ session, onGrant }: { session: ListSession; onGrant: (() 
           }
         >
           Grant access to this list
-        </Button>
+        </DriveButton>
       ) : (
         <p className="muted small">The Google Picker is not configured in this build.</p>
       )}
@@ -164,15 +197,15 @@ function Waiting({ session }: { session: ListSession }) {
         {myFingerprint(session)}
       </p>
       <p className="hint">This page checks for changes every few seconds.</p>
-      <Button
+      <DriveButton
+        session={session}
         className="secondary"
-        disabled={!session.canAct}
         pending={pending !== null}
         pendingLabel="Checking…"
         onClick={() => void run("check", () => session.sync())}
       >
         Check now
-      </Button>
+      </DriveButton>
     </section>
   );
 }
@@ -421,7 +454,8 @@ function Members({ session }: { session: ListSession }) {
         <p className="warn" data-testid="needs-network">
           {session.online
             ? "Reconnect Google to invite, admit, remove or change the owner."
-            : "Offline: inviting, admitting, removing members and changing the owner or the key need a connection to Google Drive."}
+            : "Offline: inviting, admitting, removing members and changing the owner or the key need a connection to Google Drive."}{" "}
+          {session.online && <DriveButton session={session} className="secondary" />}
         </p>
       )}
       <section className="card">
@@ -737,9 +771,9 @@ function SyncStatus({ session, onGrant }: { session: ListSession; onGrant: (() =
           </a>
         </dd>
       </dl>
-      <Button className="secondary" disabled={!session.canAct} pending={pending !== null} pendingLabel="Syncing…" onClick={syncNow}>
+      <DriveButton session={session} className="secondary" pending={pending !== null} pendingLabel="Syncing…" onClick={syncNow}>
         Sync now
-      </Button>
+      </DriveButton>
       {onGrant && (
         <p className="muted small">
           Missing a member's changes? Strandbox only sees the Drive folders you selected or it created.{" "}

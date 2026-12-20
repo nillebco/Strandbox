@@ -181,6 +181,10 @@ export class ListSession {
   get online(): boolean {
     return this.env.online() && !this.netDown;
   }
+  /** A valid Google session is available (no popup needed). */
+  get signedIn(): boolean {
+    return this.env.canSync();
+  }
   /** Network actions (invite, admission, removal, rotation, transfer, leave) are possible now. */
   get canAct(): boolean {
     return this.online && this.env.canSync();

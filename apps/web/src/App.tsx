@@ -284,6 +284,16 @@ export function App() {
     }
   };
 
+  /** Signs in to Google again from a click (banner, or a Drive action's button), then syncs the open list. */
+  const reconnect = () =>
+    auth.signIn("").then(
+      () => {
+        setAuthError(null);
+        return session?.sync();
+      },
+      (e) => setAuthError(describeError(e)),
+    );
+
   let body: React.ReactNode;
   if (!me && booting)
     body = (
@@ -325,22 +335,11 @@ export function App() {
   else if (session)
     body = (
       <>
-        {!signedIn && online && (
-          <ReconnectBanner
-            onReconnect={() =>
-              auth.signIn("").then(
-                () => {
-                  setAuthError(null);
-                  return session.sync();
-                },
-                (e) => setAuthError(describeError(e)),
-              )
-            }
-          />
-        )}
+        {!signedIn && online && <ReconnectBanner onReconnect={reconnect} />}
         <ListView
           session={session}
           onBack={() => setSession(null)}
+          onReconnect={reconnect}
           limitedScope={!auth.fullDrive}
           onGrant={
             canPick
