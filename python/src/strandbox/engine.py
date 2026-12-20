@@ -23,7 +23,7 @@ from .keys import (
     genesis_epoch_id,
     key_id,
     merge_epoch_id,
-    remove_epoch_id,
+    rotate_epoch_id,
     unwrap_epoch_key,
     wrap_epoch_key,
 )
@@ -37,7 +37,6 @@ from .log import (
     hash_line,
     initial_cursor,
     validate_log_file,
-    within,
 )
 from .members import (
     assert_app_supported,
@@ -106,6 +105,7 @@ class PendingMember:
 class SyncReport:
     epoch: str | None
     heads: list[str]
+    owner: str
     active: list[str]
     issues: list[Issue]
     pending: list[PendingMember]
@@ -341,6 +341,7 @@ class ListEngine:
 
         paths = sorted(self._eff)
         metas: list[EntryMeta] = []
+        line_of: dict[int, int] = {}
         for path in paths:
             kind, device = RE_FILE.match(path).groups()  # type: ignore[union-attr]
             if kind != "membership":
@@ -352,8 +353,13 @@ class ListEngine:
             valid = data[: r.cursor.offset]
             self._keep_local(path, valid)
             views[path] = _View(path, kind, device, valid, r.valid)
-            metas.extend(EntryMeta(v.line, device, v.hash) for v in r.valid)
+            for v in r.valid:
+                meta = EntryMeta(v.line, device, v.hash)
+                metas.append(meta)
+                line_of[id(meta)] = v.index
         self.ms = compute_membership(self.list_id, self.manifest["creator"], metas)
+        for meta, reason in self.ms.rejected:
+            issues.append(Issue(f"membership/{meta.device}.jsonl", reason, line_of[id(meta)]))
         self._load_keys()
 
         accepted: list[tuple[str, bytes]] = []
@@ -374,24 +380,21 @@ class ListEngine:
             views[path] = _View(path, kind, device, valid, r.valid)
 
             # § 9.3 acceptance
-            rs = [x for x in self.ms.removals if x.entry["member"] == owner[0]]
-            cut = max((x.entry["cutoff"].get(device, [0])[0] for x in rs), default=None) if rs else None
-            view: Heads = {}
+            if owner[0] not in self.ms.admitted:
+                continue  # waits for its admission
+            cuts = [x["cutoff"][owner[0]] for x in self.ms.rotations if owner[0] in x["cutoff"]]
+            cut = max(c.get(device, [0])[0] for c in cuts) if cuts else None
             for v in r.valid:
                 line = v.line
                 if cut is not None and line["seq"] > cut:
-                    issues.append(Issue(path, "beyond removal cutoff", v.index))
+                    issues.append(Issue(path, "beyond rotation cutoff", v.index))
                     break
                 if line["t"] == "cp":
-                    view = line["heads"]["membership"]
                     checkpoints.append(line)
                     continue
                 node = self.ms.nodes.get(line["epoch"])
-                if node is None or line["epoch"] in self.ms.ignored or owner[0] not in node.members:
+                if node is None or owner[0] in node.excluded:
                     break  # waits
-                if any(within(view, d, s) for d, s in self.ms.superseders.get(line["epoch"], [])):
-                    issues.append(Issue(path, "stale epoch", v.index))
-                    continue
                 key = self._keys.get(line["epoch"], {}).get(line["kid"])
                 if key is None:
                     break  # waits for the key
@@ -404,7 +407,7 @@ class ListEngine:
                     break
         self._views = views
 
-        # The accepted set can shrink (cutoff, stale epoch): rebuild the document then.
+        # The accepted set can shrink (a rotation cutoff read later): rebuild the document then.
         ids = {a[0] for a in accepted}
         if any(i not in ids for i in self._applied):
             self.doc = new_doc(self.app)
@@ -462,22 +465,21 @@ class ListEngine:
             except Exception:  # noqa: BLE001 - never any detail about the secret
                 self._bad_key_files.add(path)
                 continue
-            if by not in node.members:
+            if by not in self.ms.admitted or by in node.excluded:
                 continue  # the wrapper may be admitted by entries not read yet
             self._keys.setdefault(epoch, {})[kid] = key
 
     def report(self) -> SyncReport:
-        cur = self._node(self.ms.current)
         pending = []
-        if cur is not None:
-            for mid in sorted(self._members):
-                if mid not in cur.members:
-                    why = self._admissibility(mid)
-                    pending.append(PendingMember(mid, why is None, why or "ok"))
+        for mid in sorted(self._members):
+            if mid not in self.ms.members and mid not in self.ms.gone:
+                why = self._admissibility(mid)
+                pending.append(PendingMember(mid, why is None, why or "ok"))
         return SyncReport(
             epoch=self.ms.current,
             heads=list(self.ms.heads),
-            active=sorted(cur.members) if cur else [],
+            owner=self.ms.owner,
+            active=sorted(self.ms.members),
             issues=list(self._issues),
             pending=pending,
             access_without_key=self._access_warnings,
@@ -485,10 +487,9 @@ class ListEngine:
         )
 
     def check_access(self) -> list[dict[str, str]]:
-        cur = self._node(self.ms.current)
         known = {
             a["account_id"]
-            for mid in (cur.members if cur else set())
+            for mid in self.ms.members
             for a in (self._members[mid][0]["accounts"] if mid in self._members else [])
             if a["provider"] == self.adapter.provider
         }
@@ -550,34 +551,35 @@ class ListEngine:
         Declares the merge epoch when there are several heads, publishes a key for the current epoch if
         it holds none, and tops up key files of members.
         """
+        if self._my_id not in self.ms.members:
+            return
         merged = False
-        if self.ms.current is None and all(self._my_id in self.ms.nodes[h].members for h in self.ms.heads):
+        if self.ms.current is None:
             parents = list(self.ms.heads)
             self._append_membership(merge_epoch_id(self.list_id, parents), {"op": "merge", "parents": parents})
             merged = True
         cur = self._node(self.ms.current)
-        if cur is None or self._my_id not in cur.members:
+        if cur is None:
             return
         if not self._keys.get(cur.id):
-            self._publish_key(cur.id, generate_list_key(), cur.members)
+            self._publish_key(cur.id, generate_list_key(), self.ms.members)
         if merged:
             # a merge epoch gets a fresh ntfy topic, like any new epoch
             self._commit(cur, lambda d: set_settings(d, {"ntfy_topic": new_ntfy_topic(), "epoch": cur.id}))
         for epoch, ks in list(self._keys.items()):
             n = self.ms.nodes.get(epoch)
-            if n is not None and self._my_id in n.members:
+            if n is not None and self._my_id not in n.excluded:
                 for key in list(ks.values()):
-                    self._publish_key(epoch, key, n.members)
+                    self._publish_key(epoch, key, self.ms.members)
 
     # ------------------------------------------------------------ admission / members
     def _admissibility(self, member_id: str) -> str | None:
         """None if admissible, otherwise the reason for refusal."""
-        cur = self._node(self.ms.current)
         m = self._members.get(member_id)
-        if cur is None or m is None:
+        if m is None:
             return "document missing"
         doc, meta = m
-        if member_id in cur.removed:
+        if member_id in self.ms.gone:
             return "member removed"
         acct = next((a for a in doc["accounts"] if a["provider"] == self.adapter.provider), None)
         if acct is None:
@@ -588,9 +590,7 @@ class ListEngine:
         if mb.get("email") is not None and mb["email"].lower() != acct["email"].lower():
             return "modifiedBy.email ≠ declared email"
         if not any(
-            i.entry["by"] in cur.members
-            and i.entry["provider"] == self.adapter.provider
-            and i.entry["email"].lower() == acct["email"].lower()
+            i["provider"] == self.adapter.provider and i["email"].lower() == acct["email"].lower()
             for i in self.ms.invites
         ):
             return "no valid invitation for this email"
@@ -599,16 +599,39 @@ class ListEngine:
     def _require_current(self) -> EpochNode:
         self.maintain()
         cur = self._node(self.ms.current)
-        if cur is None or self._my_id not in cur.members:
+        if cur is None or self._my_id not in self.ms.members:
             raise PermissionError("you are not an active member of this list")
         return cur
+
+    def _require_owner(self) -> EpochNode:
+        cur = self._require_current()
+        if self.ms.owner != self._my_id:
+            raise PermissionError("only the owner can do this")
+        return cur
+
+    @property
+    def _gen(self) -> int:
+        """Current ownership generation."""
+        return len(self.ms.owners) - 1
+
+    @property
+    def owner(self) -> str:
+        """Member id of the current owner."""
+        return self.ms.owner
+
+    def _membership_heads_of(self, member_id: str, skip: str | None = None) -> Heads:
+        """Heads of the membership files of a member's devices (optionally all but one device)."""
+        heads = self._heads_of("membership")
+        m = self._members.get(member_id)
+        devices = [d["device_id"] for d in m[0]["devices"]] if m else []
+        return {d: heads[d] for d in devices if d in heads and d != skip}
 
     def admit_pending(self) -> list[str]:
         """Admits consistent invitees: wraps every key held, of every epoch, then writes an admit entry."""
         cur = self._require_current()
         done: list[str] = []
         for mid in sorted(self._members):
-            if mid in cur.members or self._admissibility(mid) is not None:
+            if mid in self.ms.members or self._admissibility(mid) is not None:
                 continue
             for epoch, ks in list(self._keys.items()):
                 for key in list(ks.values()):
@@ -622,30 +645,58 @@ class ListEngine:
         self.adapter.share(self.folder, email)
         self._append_membership(cur.id, {"op": "invite", "provider": self.adapter.provider, "email": email})
 
-    def remove(self, member_id: str) -> str:
-        """Removal: unshare, remove entry with `seen` and `cutoff`, key for the new epoch, new ntfy topic."""
-        cur = self._require_current()
-        if member_id not in cur.members:
+    def remove(self, member_id: str, rotate: bool = False) -> str | None:
+        """Owner only. Removal = provider unshare + signed entry; no key changes (FORMAT.md § 8.3).
+
+        With `rotate`, also starts a new epoch, which cuts the removed member off cryptographically.
+        Returns the new epoch id when rotating, None otherwise.
+        """
+        cur = self._require_owner()
+        if member_id == self._my_id:
+            raise ValueError("the owner cannot remove itself: transfer ownership first")
+        if member_id not in self.ms.members:
             raise ValueError("unknown or already removed member")
         target = self._members.get(member_id)
         for a in target[0]["accounts"] if target else []:
             if a["provider"] == self.adapter.provider:
                 self.adapter.unshare(self.folder, a["email"])
+        op = {"op": "remove", "gen": self._gen, "member": member_id, "seen": self._membership_heads_of(member_id)}
+        self._append_membership(cur.id, op)
+        return self.rotate() if rotate else None
+
+    def rotate(self) -> str:
+        """Owner only. New epoch and key for the current members; gone members are cut at the heads seen now."""
+        cur = self._require_owner()
         log_heads = self._heads_of("log")
-        cutoff: Heads = {}
-        for d in target[0]["devices"] if target else []:
-            did = d["device_id"]
-            cutoff[did] = log_heads.get(did) or [0, genesis_prev("log", self.list_id, did)]
-        op = {"op": "remove", "member": member_id, "seen": self._heads_of("membership"), "cutoff": cutoff}
-        raw = self._append_membership(cur.id, op)
-        epoch = remove_epoch_id(self.list_id, cur.id, hash_line(raw))
-        node = self._node(epoch)
-        self._publish_key(epoch, generate_list_key(), node.members if node else [])
+        cutoff: dict[str, Heads] = {}
+        for mid in sorted(self.ms.gone):
+            m = self._members.get(mid)
+            devices = [d["device_id"] for d in m[0]["devices"]] if m else []
+            cutoff[mid] = {d: log_heads[d] for d in devices if d in log_heads}
+        raw = self._append_membership(cur.id, {"op": "rotate", "gen": self._gen, "cutoff": cutoff})
+        epoch = rotate_epoch_id(self.list_id, cur.id, hash_line(raw))
+        self._publish_key(epoch, generate_list_key(), self.ms.members)
         self._recompute()
         node = self._node(epoch)
         if node is not None and self.ms.current == epoch:
             self._commit(node, lambda d: set_settings(d, {"ntfy_topic": new_ntfy_topic(), "epoch": epoch}))
         return epoch
+
+    def transfer(self, member_id: str) -> None:
+        """Owner only. Hands ownership to a current member."""
+        cur = self._require_owner()
+        if member_id == self._my_id or member_id not in self.ms.members:
+            raise ValueError("ownership can only be transferred to another current member")
+        seen = self._membership_heads_of(self._my_id, self.me.device.device_id)
+        self._append_membership(cur.id, {"op": "transfer", "gen": self._gen, "member": member_id, "seen": seen})
+
+    def leave(self) -> None:
+        """Any member except the owner."""
+        cur = self._require_current()
+        if self.ms.owner == self._my_id:
+            raise PermissionError("the owner cannot leave: transfer ownership first")
+        seen = self._membership_heads_of(self._my_id, self.me.device.device_id)
+        self._append_membership(cur.id, {"op": "leave", "seen": seen})
 
     # ------------------------------------------------------------ write
     def _own_checkpoint_state(self) -> tuple[dict[str, Any] | None, int]:
@@ -674,9 +725,7 @@ class ListEngine:
         heads = {"log": self._heads_of("log"), "membership": self._heads_of("membership")}
         last, ops = self._own_checkpoint_state()
         last_heads = last["heads"] if last else {"log": {}, "membership": {}}
-        due = heads["membership"] != last_heads["membership"] or (
-            ops >= CHECKPOINT_EVERY and heads["log"] != last_heads["log"]
-        )
+        due = ops >= CHECKPOINT_EVERY and heads != last_heads
 
         def build(seq: int, prev: str) -> list[str]:
             out: list[str] = []

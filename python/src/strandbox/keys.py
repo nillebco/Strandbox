@@ -257,9 +257,9 @@ def genesis_epoch_id(list_id: str) -> str:
     return _epoch_id({"kind": "genesis", "list_id": list_id})
 
 
-def remove_epoch_id(list_id: str, parent: str, entry: str) -> str:
-    """Epoch created by a remove entry: `entry` is the line hash of the entry."""
-    return _epoch_id({"entry": entry, "kind": "remove", "list_id": list_id, "parent": parent})
+def rotate_epoch_id(list_id: str, parent: str, entry: str) -> str:
+    """Epoch created by a rotate entry: `entry` is the line hash of the entry."""
+    return _epoch_id({"entry": entry, "kind": "rotate", "list_id": list_id, "parent": parent})
 
 
 def merge_epoch_id(list_id: str, parents: list[str]) -> str:

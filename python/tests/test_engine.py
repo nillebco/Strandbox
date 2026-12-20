@@ -85,7 +85,7 @@ def test_three_members_full_scenario(tmp_path):
 
     # removing Carol
     topic = A.state()["settings"]["ntfy_topic"]
-    epoch = A.remove(cm.identity.member_id)
+    epoch = A.remove(cm.identity.member_id, rotate=True)
     assert epoch.startswith("e_") and A.epoch == epoch
     assert A.state()["settings"]["ntfy_topic"] != topic
     with pytest.raises(StorageAccessError):

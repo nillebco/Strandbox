@@ -1,5 +1,5 @@
-/** Format v2 membership: entries, content-addressed epochs and the deterministic membership state (FORMAT.md § 8). */
-import { genesisEpochId, type MemberIdentity, mergeEpochId, removeEpochId, signObject, verifyObject } from "@strandbox/crypto";
+/** Format v2 membership: entries, owner role, content-addressed epochs and the deterministic state (FORMAT.md § 8). */
+import { genesisEpochId, type MemberIdentity, mergeEpochId, rotateEpochId, signObject, verifyObject } from "@strandbox/crypto";
 import { hasExactKeys, isHex64, isInt } from "./jsonl.js";
 import { type ChainCursor, type ChainResult, FORMAT_VERSION, type Heads, isHeads, validateChain, within } from "./log.js";
 
@@ -12,25 +12,39 @@ interface Base {
   by: string;
   sig: string;
 }
+/** `member-id → {device-id → head of its log/ file}` for every member gone at rotation time. */
+export type Cutoff = Record<string, Heads>;
 export type InviteEntry = Base & { op: "invite"; provider: string; email: string };
 export type AdmitEntry = Base & { op: "admit"; member: string };
-export type RemoveEntry = Base & { op: "remove"; member: string; seen: Heads; cutoff: Heads };
+export type LeaveEntry = Base & { op: "leave"; seen: Heads };
+export type RemoveEntry = Base & { op: "remove"; gen: number; member: string; seen: Heads };
+export type RotateEntry = Base & { op: "rotate"; gen: number; cutoff: Cutoff };
+export type TransferEntry = Base & { op: "transfer"; gen: number; member: string; seen: Heads };
 export type MergeEntry = Base & { op: "merge"; parents: string[] };
-export type MembershipEntry = InviteEntry | AdmitEntry | RemoveEntry | MergeEntry;
+export type MembershipEntry = InviteEntry | AdmitEntry | LeaveEntry | RemoveEntry | RotateEntry | TransferEntry | MergeEntry;
 
 export type MembershipOp =
   | { op: "invite"; provider: string; email: string }
   | { op: "admit"; member: string }
-  | { op: "remove"; member: string; seen: Heads; cutoff: Heads }
+  | { op: "leave"; seen: Heads }
+  | { op: "remove"; gen: number; member: string; seen: Heads }
+  | { op: "rotate"; gen: number; cutoff: Cutoff }
+  | { op: "transfer"; gen: number; member: string; seen: Heads }
   | { op: "merge"; parents: string[] };
 
 const BASE = ["v", "seq", "prev", "ts", "epoch", "by", "op", "sig"];
 const EXTRA: Record<string, string[]> = {
   invite: ["provider", "email"],
   admit: ["member"],
-  remove: ["member", "seen", "cutoff"],
+  leave: ["seen"],
+  remove: ["gen", "member", "seen"],
+  rotate: ["gen", "cutoff"],
+  transfer: ["gen", "member", "seen"],
   merge: ["parents"],
 };
+/** Issue reasons for entries that are chain-valid but have no effect (identical in TypeScript and Python). */
+export const NOT_OWNER = "not signed by the owner";
+export const OWNER_CANNOT_LEAVE = "the owner cannot leave";
 
 export function buildMembershipEntry(
   id: MemberIdentity,
@@ -43,6 +57,8 @@ export function buildMembershipEntry(
 export type AuthorResolver = (memberId: string) => { edPub: Uint8Array; deviceIds: Set<string> } | null;
 
 const isEpochId = (x: unknown): x is string => typeof x === "string" && /^e_[a-z2-7]{32}$/.test(x);
+const isCutoff = (x: unknown): x is Cutoff =>
+  typeof x === "object" && x !== null && !Array.isArray(x) && Object.entries(x).every(([k, v]) => /^[a-z2-7]+$/.test(k) && isHeads(v));
 
 export function checkMembershipEntry(o: Record<string, unknown>, deviceId: string, resolve: AuthorResolver): MembershipEntry {
   const extra = EXTRA[o.op as string];
@@ -52,8 +68,10 @@ export function checkMembershipEntry(o: Record<string, unknown>, deviceId: strin
   if (!isInt(o.seq, 1) || !isEpochId(o.epoch) || !isHex64(o.prev) || typeof o.ts !== "string" || typeof o.by !== "string")
     throw new Error("invalid fields");
   if (o.op === "invite" && (typeof o.provider !== "string" || typeof o.email !== "string")) throw new Error("invalid invite");
-  if ((o.op === "admit" || o.op === "remove") && typeof o.member !== "string") throw new Error("invalid member");
-  if (o.op === "remove" && !(isHeads(o.seen) && isHeads(o.cutoff))) throw new Error("invalid seen/cutoff");
+  if ("member" in o && typeof o.member !== "string") throw new Error("invalid member");
+  if ("gen" in o && !isInt(o.gen, 0)) throw new Error("invalid gen");
+  if ("seen" in o && !isHeads(o.seen)) throw new Error("invalid seen");
+  if (o.op === "rotate" && !isCutoff(o.cutoff)) throw new Error("invalid cutoff");
   if (o.op === "merge") {
     const p = o.parents;
     if (!Array.isArray(p) || p.length < 2 || !p.every(isEpochId) || p.some((x, i) => i > 0 && !((p[i - 1] as string) < x)))
@@ -83,178 +101,169 @@ export interface EntryMeta {
 
 export interface EpochNode {
   id: string;
-  kind: "genesis" | "remove" | "merge";
+  kind: "genesis" | "rotate" | "merge";
   parents: string[];
-  base: Set<string>;
-  members: Set<string>;
-  removed: Set<string>;
-  /** The remove entry that created the epoch. */
-  cause?: EntryMeta;
+  /** Members that were gone when the epoch (or one of its ancestors) was created by a rotation. */
+  excluded: Set<string>;
 }
 
 export interface MembershipState {
   genesis: string;
   nodes: Map<string, EpochNode>;
-  /** Epochs created by a void remove entry, and their descendants. */
-  ignored: Set<string>;
-  /** Non-ignored epochs that are not a parent of another non-ignored epoch, sorted. */
+  /** Epochs that are not a parent of another epoch, sorted. */
   heads: string[];
   /** The single head, or null while a merge is needed. */
   current: string | null;
-  /** Accepted invites. */
-  invites: { entry: InviteEntry; device: string }[];
-  /** Non-void remove entries. */
-  removals: (EntryMeta & { entry: RemoveEntry })[];
-  /** For each non-ignored epoch: the accepted entries that created a child of it. */
-  superseders: Map<string, { device: string; seq: number }[]>;
+  /** Owners by generation; the last one is the current owner. */
+  owners: string[];
+  owner: string;
+  /** Everyone ever admitted (members and gone members). */
+  admitted: Set<string>;
+  /** Removed members and members who left. */
+  gone: Set<string>;
+  members: Set<string>;
+  /** Invites whose author is a current member. */
+  invites: InviteEntry[];
+  /** Valid rotate entries. */
+  rotations: RotateEntry[];
+  /** Chain-valid entries that have no effect and must be reported. */
+  rejected: { meta: EntryMeta; reason: string }[];
 }
 
-const entryWithin = (m: EntryMeta, r: EntryMeta & { entry: RemoveEntry }): boolean =>
-  m.device === r.device ? m.entry.seq < r.entry.seq : within(r.entry.seen, m.device, m.entry.seq);
+type Limiter = EntryMeta & { entry: LeaveEntry | RemoveEntry | TransferEntry };
+/** Is `e` within `x` (an entry of the same member carrying `seen`)? FORMAT.md § 8.1. */
+const isWithin = (e: EntryMeta, x: Limiter): boolean =>
+  e.device === x.device ? e.entry.seq < x.entry.seq : within(x.entry.seen, e.device, e.entry.seq);
 
-/** Deterministic membership state: least fixed point of FORMAT.md § 8.2, then § 8.3 and § 8.4. */
+/** Deterministic membership state: a pure function of the set of chain-valid entries (FORMAT.md § 8.2, § 8.4). */
 export function computeMembership(listId: string, creator: string, metas: EntryMeta[]): MembershipState {
-  const genesis = genesisEpochId(listId);
-  const nodes = new Map<string, EpochNode>();
-  nodes.set(genesis, {
-    id: genesis,
-    kind: "genesis",
-    parents: [],
-    base: new Set([creator]),
-    members: new Set([creator]),
-    removed: new Set(),
-  });
-  const accepted = new Set<EntryMeta>();
-  const admitsAt = new Map<string, EntryMeta[]>();
+  const of = <K extends MembershipEntry["op"]>(op: K) =>
+    metas.filter((m) => m.entry.op === op) as (EntryMeta & { entry: Extract<MembershipEntry, { op: K }> })[];
+  const admits = of("admit");
+  const removes = of("remove");
+  const transfers = [...of("transfer")].sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0));
 
-  const recompute = () => {
-    for (const n of nodes.values()) {
-      if (n.kind === "remove") {
-        const r = n.cause as EntryMeta & { entry: RemoveEntry };
-        const p = nodes.get(n.parents[0] as string) as EpochNode;
-        n.base = new Set(p.base);
-        for (const a of admitsAt.get(p.id) ?? [])
-          if (entryWithin(a, r) && !p.removed.has((a.entry as AdmitEntry).member)) n.base.add((a.entry as AdmitEntry).member);
-        n.base.delete(r.entry.member);
-      } else if (n.kind === "merge") {
-        const ps = n.parents.map((id) => nodes.get(id) as EpochNode);
-        n.base = new Set([...(ps[0] as EpochNode).members].filter((m) => ps.every((p) => p.members.has(m))));
-      }
-      n.members = new Set(n.base);
-      for (const a of admitsAt.get(n.id) ?? [])
-        if (!n.removed.has((a.entry as AdmitEntry).member)) n.members.add((a.entry as AdmitEntry).member);
-    }
-  };
-
+  // admitted by someone, ignoring limits (used only to validate a transfer target)
+  const loose = new Set([creator]);
   for (let changed = true; changed; ) {
     changed = false;
-    for (const m of metas) {
-      if (accepted.has(m)) continue;
-      const e = m.entry;
-      if (e.op === "merge") {
-        const ps = e.parents.map((id) => nodes.get(id));
-        if (ps.some((p) => !p) || mergeEpochId(listId, e.parents) !== e.epoch) continue;
-        if (!ps.every((p) => (p as EpochNode).members.has(e.by))) continue;
-        accepted.add(m);
-        if (!nodes.has(e.epoch)) {
-          const removed = new Set<string>();
-          for (const p of ps) for (const x of (p as EpochNode).removed) removed.add(x);
-          nodes.set(e.epoch, { id: e.epoch, kind: "merge", parents: [...e.parents], base: new Set(), members: new Set(), removed });
-        }
-      } else {
-        const p = nodes.get(e.epoch);
-        if (!p?.members.has(e.by)) continue;
-        accepted.add(m);
-        if (e.op === "admit") admitsAt.set(p.id, [...(admitsAt.get(p.id) ?? []), m]);
-        else if (e.op === "remove") {
-          const id = removeEpochId(listId, e.epoch, m.hash);
-          nodes.set(id, {
-            id,
-            kind: "remove",
-            parents: [p.id],
-            base: new Set(),
-            members: new Set(),
-            removed: new Set([...p.removed, e.member]),
-            cause: m,
-          });
-        }
-      }
-      changed = true;
-    }
-    if (changed) recompute();
-  }
-
-  // Seniority (§ 8.3): admission depth from the creator, then member id. Smaller = more senior.
-  const depth = new Map<string, number>([[creator, 0]]);
-  for (let changed = true; changed; ) {
-    changed = false;
-    for (const m of accepted) {
-      if (m.entry.op !== "admit") continue;
-      const d = depth.get(m.entry.by);
-      if (d !== undefined && d + 1 < (depth.get(m.entry.member) ?? Number.POSITIVE_INFINITY)) {
-        depth.set(m.entry.member, d + 1);
+    for (const a of admits)
+      if (loose.has(a.entry.by) && !loose.has(a.entry.member)) {
+        loose.add(a.entry.member);
         changed = true;
       }
-    }
   }
-  const rank = (x: string): [number, string] => [depth.get(x) ?? Number.MAX_SAFE_INTEGER, x];
-  const senior = (a: string, b: string) => {
-    const [da, ia] = rank(a);
-    const [db, ib] = rank(b);
-    return da !== db ? da < db : ia < ib;
+
+  // owners and the transfer that ends each generation
+  const owners = [creator];
+  const ends: Limiter[] = [];
+  const ownerOk = (m: EntryMeta & { entry: RemoveEntry | RotateEntry | TransferEntry }, upTo = ends.length): boolean => {
+    const g = m.entry.gen;
+    if (g > upTo || owners[g] !== m.entry.by) return false;
+    const t = ends[g];
+    return !t || t === m || isWithin(m, t);
   };
-
-  // § 8.3: void the late removals of removed members; in a mutual removal the senior side wins.
-  const rems = [...nodes.values()].filter((n) => n.kind === "remove").map((n) => n.cause as EntryMeta & { entry: RemoveEntry });
-  const cuts = (r: (typeof rems)[number], e: (typeof rems)[number]) =>
-    r !== e && r.entry.member === e.entry.by && !entryWithin(e, r) && !(e.entry.member === r.entry.by && senior(e.entry.by, r.entry.by));
-  const valid = new Set<EntryMeta>();
-  const voided = new Set<EntryMeta>();
-  for (;;) {
-    const newValid: EntryMeta[] = [];
-    const newVoid: EntryMeta[] = [];
-    const undecided = rems.filter((e) => !valid.has(e) && !voided.has(e));
-    if (undecided.length === 0) break;
-    for (const e of undecided) {
-      const c = rems.filter((r) => !voided.has(r) && cuts(r, e));
-      if (c.length === 0) newValid.push(e);
-      else if (c.some((r) => valid.has(r))) newVoid.push(e);
-    }
-    if (newValid.length + newVoid.length === 0) {
-      // A ring of removals: the entry of the most senior author applies first.
-      newValid.push(
-        undecided.reduce((a, b) => {
-          if (a.entry.by !== b.entry.by) return senior(a.entry.by, b.entry.by) ? a : b;
-          return a.device !== b.device ? (a.device < b.device ? a : b) : a.entry.seq < b.entry.seq ? a : b;
-        }),
+  for (let g = 0; ; g++) {
+    const removedBefore = (t: Limiter) =>
+      new Set(
+        removes
+          .filter(
+            (r) =>
+              r.entry.member !== r.entry.by &&
+              (r.entry.gen < g ? ownerOk(r, g - 1) : r.entry.gen === g && r.entry.by === owners[g] && isWithin(r, t)),
+          )
+          .map((r) => r.entry.member),
       );
-    }
-    for (const e of newValid) valid.add(e);
-    for (const e of newVoid) voided.add(e);
+    const t = transfers.find(
+      (c) =>
+        c.entry.gen === g &&
+        c.entry.by === owners[g] &&
+        c.entry.member !== c.entry.by &&
+        loose.has(c.entry.member) &&
+        !removedBefore(c).has(c.entry.member),
+    );
+    if (!t) break;
+    ends.push(t);
+    owners.push(t.entry.member);
   }
-  const ignored = new Set<string>();
-  for (const n of nodes.values()) if ((n.cause && voided.has(n.cause)) || n.parents.some((p) => ignored.has(p))) ignored.add(n.id);
+  const owner = owners.at(-1) as string;
 
-  const superseders = new Map<string, { device: string; seq: number }[]>();
-  const hasChild = new Set<string>();
-  for (const n of nodes.values()) {
-    if (ignored.has(n.id)) continue;
-    for (const p of n.parents) hasChild.add(p);
+  const rejected: MembershipState["rejected"] = [];
+  const validRemoves = removes.filter((r) => ownerOk(r) && r.entry.member !== r.entry.by);
+  for (const m of [...removes, ...of("rotate"), ...transfers])
+    if (!ownerOk(m) || (m.entry.op === "remove" && m.entry.member === m.entry.by)) rejected.push({ meta: m, reason: NOT_OWNER });
+  const leaves = of("leave").filter((l) => {
+    if (l.entry.by !== owner) return true;
+    rejected.push({ meta: l, reason: OWNER_CANNOT_LEAVE });
+    return false;
+  });
+
+  // limits: entries of a gone member count only if within a removal / leave of that member
+  const limiters = new Map<string, Limiter[]>();
+  for (const r of validRemoves) limiters.set(r.entry.member, [...(limiters.get(r.entry.member) ?? []), r]);
+  for (const l of leaves) limiters.set(l.entry.by, [...(limiters.get(l.entry.by) ?? []), l]);
+  const counts = (m: EntryMeta): boolean => {
+    const ls = limiters.get(m.entry.by);
+    return !ls || ls.some((x) => x !== m && isWithin(m, x));
+  };
+  const admitted = new Set(owners); // an owner was chosen by its predecessor: it counts as admitted
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const a of admits)
+      if (admitted.has(a.entry.by) && !admitted.has(a.entry.member) && counts(a)) {
+        admitted.add(a.entry.member);
+        changed = true;
+      }
   }
-  for (const m of accepted) {
-    const e = m.entry;
-    const parents = e.op === "remove" && !voided.has(m) ? [e.epoch] : e.op === "merge" && !ignored.has(e.epoch) ? e.parents : [];
-    for (const p of parents) superseders.set(p, [...(superseders.get(p) ?? []), { device: m.device, seq: e.seq }]);
+  const gone = new Set([...limiters.keys()].filter((m) => admitted.has(m)));
+  const members = new Set([...admitted].filter((m) => !gone.has(m)));
+
+  // epochs
+  const genesis = genesisEpochId(listId);
+  const nodes = new Map<string, EpochNode>([[genesis, { id: genesis, kind: "genesis", parents: [], excluded: new Set() }]]);
+  const rotations = of("rotate").filter((r) => ownerOk(r));
+  const merges = of("merge").filter(
+    (m) => admitted.has(m.entry.by) && counts(m) && mergeEpochId(listId, m.entry.parents) === m.entry.epoch,
+  );
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const r of rotations) {
+      const id = rotateEpochId(listId, r.entry.epoch, r.hash);
+      const p = nodes.get(r.entry.epoch);
+      if (!p || nodes.has(id)) continue;
+      nodes.set(id, { id, kind: "rotate", parents: [p.id], excluded: new Set([...p.excluded, ...Object.keys(r.entry.cutoff)]) });
+      changed = true;
+    }
+    for (const m of merges) {
+      const ps = m.entry.parents.map((id) => nodes.get(id));
+      if (nodes.has(m.entry.epoch) || ps.some((p) => !p)) continue;
+      nodes.set(m.entry.epoch, {
+        id: m.entry.epoch,
+        kind: "merge",
+        parents: [...m.entry.parents],
+        excluded: new Set(ps.flatMap((p) => [...(p as EpochNode).excluded])),
+      });
+      changed = true;
+    }
   }
-  const heads = [...nodes.keys()].filter((id) => !ignored.has(id) && !hasChild.has(id)).sort();
+  const hasChild = new Set([...nodes.values()].flatMap((n) => n.parents));
+  const heads = [...nodes.keys()].filter((id) => !hasChild.has(id)).sort();
+  const cmp = (a: EntryMeta, b: EntryMeta) => (a.device !== b.device ? (a.device < b.device ? -1 : 1) : a.entry.seq - b.entry.seq);
   return {
     genesis,
     nodes,
-    ignored,
     heads,
     current: heads.length === 1 ? (heads[0] as string) : null,
-    invites: [...accepted].filter((m) => m.entry.op === "invite").map((m) => ({ entry: m.entry as InviteEntry, device: m.device })),
-    removals: rems.filter((r) => !voided.has(r)),
-    superseders,
+    owners,
+    owner,
+    admitted,
+    gone,
+    members,
+    invites: of("invite")
+      .filter((i) => members.has(i.entry.by))
+      .sort(cmp)
+      .map((i) => i.entry),
+    rotations: rotations.sort(cmp).map((r) => r.entry),
+    rejected: rejected.sort((a, b) => cmp(a.meta, b.meta)),
   };
 }

@@ -91,7 +91,7 @@ describe("3-member simulation on storage-memory", () => {
 
     // --- Alice removes Carol
     const topic1 = canonicalState(A.doc).settings.ntfy_topic;
-    const epoch = await A.remove(carol.me.identity.memberId);
+    const epoch = (await A.remove(carol.me.identity.memberId, { rotate: true })) as string;
     expect(epoch).toMatch(/^e_[a-z2-7]{32}$/);
     expect(canonicalState(A.doc).settings.ntfy_topic).not.toBe(topic1);
     await expect(C.sync()).rejects.toBeInstanceOf(StorageAccessError); // provider-side unshare
@@ -130,7 +130,7 @@ describe("3-member simulation on storage-memory", () => {
     const bad = r.issues.map((i) => `${i.path}:${i.line}:${i.reason}`);
     expect(bad).toContain(`${bobLog}:1:invalid signature`);
     expect(bad.some((b) => b.startsWith(`${aliceLog}:1:`))).toBe(true);
-    expect(titles(A2)).toEqual(["Bread"]); // only Carol's lines (genesis epoch, before the removal cutoff) remain valid
+    expect(titles(A2)).toEqual(["Bread"]); // only Carol's lines (genesis epoch, within the rotation cutoff) remain valid
     expect(cloud.rawFiles(A.folder.id).get(aliceLog)?.modifiedBy.accountId).toBe("acct-bob");
   });
 });

@@ -13,9 +13,9 @@ export const keyId = (key: Uint8Array): string => `k_${b32(sha256(concat(utf8("s
 
 const epochId = (desc: Record<string, unknown>): string => `e_${b32(h2("epoch", desc).slice(0, 20))}`;
 export const genesisEpochId = (listId: string): string => epochId({ kind: "genesis", list_id: listId });
-/** Epoch created by a remove entry: `entry` is the line hash of the entry. */
-export const removeEpochId = (listId: string, parent: string, entry: string): string =>
-  epochId({ entry, kind: "remove", list_id: listId, parent });
+/** Epoch created by a rotate entry: `entry` is the line hash of the entry. */
+export const rotateEpochId = (listId: string, parent: string, entry: string): string =>
+  epochId({ entry, kind: "rotate", list_id: listId, parent });
 /** Merge epoch: depends only on the sorted parents. */
 export const mergeEpochId = (listId: string, parents: string[]): string =>
   epochId({ kind: "merge", list_id: listId, parents: [...parents].sort() });

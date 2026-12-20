@@ -11,7 +11,7 @@ import {
   mergeEpochId,
   newListId,
   newNtfyTopic,
-  removeEpochId,
+  rotateEpochId,
   unwrapEpochKey,
   utf8,
   wrapEpochKey,
@@ -24,14 +24,12 @@ import {
   type CheckpointLine,
   decryptOpLine,
   genesisPrev,
-  type Head,
   type Heads,
   initialCursor,
   type LogLine,
   type OpLine,
   type ValidLine,
   validateLogFile,
-  within,
 } from "./log.js";
 import {
   assertAppSupported,
@@ -48,6 +46,7 @@ import {
 } from "./members.js";
 import {
   buildMembershipEntry,
+  type Cutoff,
   computeMembership,
   type EntryMeta,
   type EpochNode,
@@ -92,6 +91,8 @@ export interface SyncReport {
   /** Current epoch id, or null while several heads await a merge. */
   epoch: string | null;
   heads: string[];
+  /** Member id of the current owner. */
+  owner: string;
   active: string[];
   issues: Issue[];
   pending: PendingMember[];
@@ -330,6 +331,7 @@ export class ListEngine {
     };
     const paths = [...this.eff.keys()].sort();
     const metas: EntryMeta[] = [];
+    const lineOf = new Map<EntryMeta, number>();
     for (const path of paths) {
       const [, kind, device] = RE_FILE.exec(path) as unknown as [string, "log" | "membership", string];
       if (kind !== "membership") continue;
@@ -339,9 +341,15 @@ export class ListEngine {
       const valid = bytes.subarray(0, r.cursor.offset);
       await this.keepLocal(path, valid);
       views.set(path, { path, kind, device, bytes: valid, lines: r.valid });
-      for (const v of r.valid) metas.push({ entry: v.line, device, hash: v.hash });
+      for (const v of r.valid) {
+        const meta: EntryMeta = { entry: v.line, device, hash: v.hash };
+        metas.push(meta);
+        lineOf.set(meta, v.index);
+      }
     }
     this.ms = computeMembership(this.listId, this.manifest.creator, metas);
+    for (const x of this.ms.rejected)
+      issues.push({ path: `membership/${x.meta.device}.jsonl`, line: lineOf.get(x.meta) as number, reason: x.reason });
     await this.loadKeys();
 
     const accepted: { id: string; payload: Uint8Array }[] = [];
@@ -359,26 +367,21 @@ export class ListEngine {
       views.set(path, { path, kind, device, bytes: valid, lines: r.valid });
 
       // § 9.3 acceptance
-      const rs = this.ms.removals.filter((x) => x.entry.member === owner.memberId);
-      const cut = rs.length ? Math.max(...rs.map((x) => x.entry.cutoff[device]?.[0] ?? 0)) : Number.POSITIVE_INFINITY;
-      let view: Heads = {};
+      if (!this.ms.admitted.has(owner.memberId)) continue; // waits for its admission
+      const cuts = this.ms.rotations.filter((x) => Object.hasOwn(x.cutoff, owner.memberId));
+      const cut = cuts.length ? Math.max(...cuts.map((x) => x.cutoff[owner.memberId]?.[device]?.[0] ?? 0)) : Number.POSITIVE_INFINITY;
       for (const v of r.valid) {
         if (v.line.seq > cut) {
-          issues.push({ path, line: v.index, reason: "beyond removal cutoff" });
+          issues.push({ path, line: v.index, reason: "beyond rotation cutoff" });
           break;
         }
         if (v.line.t === "cp") {
-          view = v.line.heads.membership;
           checkpoints.push(v.line);
           continue;
         }
         const line: OpLine = v.line;
         const node = this.ms.nodes.get(line.epoch);
-        if (!node || this.ms.ignored.has(line.epoch) || !node.members.has(owner.memberId)) break; // waits
-        if ((this.ms.superseders.get(line.epoch) ?? []).some((s) => within(view, s.device, s.seq))) {
-          issues.push({ path, line: v.index, reason: "stale epoch" });
-          continue;
-        }
+        if (!node || node.excluded.has(owner.memberId)) break; // waits
         const key = this.keys.get(line.epoch)?.get(line.kid);
         if (!key) break; // waits for the key
         try {
@@ -391,7 +394,7 @@ export class ListEngine {
     }
     this.views = views;
 
-    // The accepted set can shrink (cutoff, stale epoch): rebuild the document then.
+    // The accepted set can shrink (a rotation cutoff read later): rebuild the document then.
     const ids = new Set(accepted.map((a) => a.id));
     if ([...this.applied].some((id) => !ids.has(id))) {
       this._doc = new Y.Doc();
@@ -446,7 +449,7 @@ export class ListEngine {
             return d ? fromB64(d.doc.ed25519_pub) : null;
           },
         );
-        if (!node.members.has(by)) continue; // the wrapper may be admitted by entries not read yet
+        if (!this.ms.admitted.has(by) || node.excluded.has(by)) continue; // the wrapper may be admitted by entries not read yet
         this.keys.set(epoch, new Map([...(this.keys.get(epoch) ?? []), [kid, key]]));
       } catch {
         this.badKeyFiles.add(path); // never any detail about the secret
@@ -455,18 +458,17 @@ export class ListEngine {
   }
 
   private report(): SyncReport {
-    const cur = this.node(this.ms.current);
     const pending: PendingMember[] = [];
-    if (cur)
-      for (const id of [...this.members.keys()].sort())
-        if (!cur.members.has(id)) {
-          const why = this.admissibility(id);
-          pending.push({ memberId: id, admissible: why === null, reason: why ?? "ok" });
-        }
+    for (const id of [...this.members.keys()].sort())
+      if (!this.ms.members.has(id) && !this.ms.gone.has(id)) {
+        const why = this.admissibility(id);
+        pending.push({ memberId: id, admissible: why === null, reason: why ?? "ok" });
+      }
     return {
       epoch: this.ms.current,
       heads: [...this.ms.heads],
-      active: cur ? [...cur.members].sort() : [],
+      owner: this.ms.owner,
+      active: [...this.ms.members].sort(),
       issues: [...this.issues],
       pending,
       accessWithoutKey: this.accessWarnings,
@@ -478,7 +480,7 @@ export class ListEngine {
   async checkAccess(): Promise<AccountRef[]> {
     const access = await this.adapter.listAccess(this.folder);
     const known = new Set<string>();
-    for (const id of this.node(this.ms.current)?.members ?? [])
+    for (const id of this.ms.members)
       for (const a of this.members.get(id)?.doc.accounts ?? []) if (a.provider === this.adapter.provider) known.add(a.account_id);
     this.accessWarnings = access.filter((a) => !known.has(a.accountId));
     return this.accessWarnings;
@@ -544,20 +546,21 @@ export class ListEngine {
    * several heads, publishes a key for the current epoch if it holds none, and tops up key files of members.
    */
   async maintain(): Promise<void> {
+    if (!this.ms.members.has(this.myId)) return;
     let merged = false;
-    if (!this.ms.current && this.ms.heads.every((h) => this.node(h)?.members.has(this.myId))) {
+    if (!this.ms.current) {
       const parents = [...this.ms.heads];
       await this.appendMembership(mergeEpochId(this.listId, parents), { op: "merge", parents });
       merged = true;
     }
     const cur = this.node(this.ms.current);
-    if (!cur?.members.has(this.myId)) return;
-    if (!this.keys.get(cur.id)?.size) await this.publishKey(cur.id, generateListKey(), cur.members);
+    if (!cur) return;
+    if (!this.keys.get(cur.id)?.size) await this.publishKey(cur.id, generateListKey(), this.ms.members);
     // a merge epoch gets a fresh ntfy topic, like any new epoch
     if (merged) await this.commit(cur, (d) => setSettings(d, { ntfy_topic: newNtfyTopic(), epoch: cur.id }));
     for (const [epoch, ks] of this.keys) {
-      const n = this.ms.nodes.get(epoch);
-      if (n?.members.has(this.myId)) for (const key of ks.values()) await this.publishKey(epoch, key, n.members);
+      if (this.ms.nodes.get(epoch)?.excluded.has(this.myId) === false)
+        for (const key of ks.values()) await this.publishKey(epoch, key, this.ms.members);
     }
   }
 
@@ -565,29 +568,47 @@ export class ListEngine {
 
   /** null if admissible, otherwise the reason for refusal. */
   private admissibility(memberId: string): string | null {
-    const cur = this.node(this.ms.current);
     const m = this.members.get(memberId);
-    if (!cur || !m) return "document missing";
-    if (cur.removed.has(memberId)) return "member removed";
+    if (!m) return "document missing";
+    if (this.ms.gone.has(memberId)) return "member removed";
     const acct = m.doc.accounts.find((a) => a.provider === this.adapter.provider);
     if (!acct) return "no account declared for this provider";
     const mb = m.meta.modifiedBy;
     if (!mb || mb.accountId !== acct.account_id) return "modifiedBy ≠ declared account";
     if (mb.email !== undefined && mb.email.toLowerCase() !== acct.email.toLowerCase()) return "modifiedBy.email ≠ declared email";
-    const invited = this.ms.invites.some(
-      (i) =>
-        cur.members.has(i.entry.by) &&
-        i.entry.provider === this.adapter.provider &&
-        i.entry.email.toLowerCase() === acct.email.toLowerCase(),
-    );
+    const invited = this.ms.invites.some((i) => i.provider === this.adapter.provider && i.email.toLowerCase() === acct.email.toLowerCase());
     return invited ? null : "no valid invitation for this email";
   }
 
   private async requireCurrent(): Promise<EpochNode> {
     await this.maintain();
     const cur = this.node(this.ms.current);
-    if (!cur?.members.has(this.myId)) throw new Error("you are not an active member of this list");
+    if (!cur || !this.ms.members.has(this.myId)) throw new Error("you are not an active member of this list");
     return cur;
+  }
+  private async requireOwner(): Promise<EpochNode> {
+    const cur = await this.requireCurrent();
+    if (this.ms.owner !== this.myId) throw new Error("only the owner can do this");
+    return cur;
+  }
+  /** Current ownership generation. */
+  private get gen(): number {
+    return this.ms.owners.length - 1;
+  }
+  /** Heads of the membership files of a member's devices (optionally all but one device). */
+  private membershipHeadsOf(memberId: string, except?: string): Heads {
+    const heads = this.headsOf("membership");
+    const out: Heads = {};
+    for (const d of this.members.get(memberId)?.doc.devices ?? []) {
+      const h = heads[d.device_id];
+      if (h && d.device_id !== except) out[d.device_id] = h;
+    }
+    return out;
+  }
+
+  /** Member id of the current owner. */
+  get owner(): string {
+    return this.ms.owner;
   }
 
   /** Admits consistent invitees: wraps every key held, of every epoch, then writes an admit entry. */
@@ -595,7 +616,7 @@ export class ListEngine {
     const cur = await this.requireCurrent();
     const done: string[] = [];
     for (const id of [...this.members.keys()].sort()) {
-      if (cur.members.has(id) || this.admissibility(id) !== null) continue;
+      if (this.ms.members.has(id) || this.admissibility(id) !== null) continue;
       for (const [epoch, ks] of this.keys) for (const key of ks.values()) await this.publishKey(epoch, key, [id]);
       await this.appendMembership(cur.id, { op: "admit", member: id });
       done.push(id);
@@ -609,23 +630,60 @@ export class ListEngine {
     await this.appendMembership(cur.id, { op: "invite", provider: this.adapter.provider, email });
   }
 
-  /** Removal: unshare, remove entry with `seen` and `cutoff`, key for the new epoch, new ntfy topic. Returns the new epoch id. */
-  async remove(memberId: string): Promise<string> {
-    const cur = await this.requireCurrent();
-    if (!cur.members.has(memberId)) throw new Error("unknown or already removed member");
-    const target = this.members.get(memberId);
-    for (const a of target?.doc.accounts ?? []) if (a.provider === this.adapter.provider) await this.adapter.unshare(this.folder, a.email);
+  /**
+   * Owner only. Removal = provider unshare + signed entry; no key changes (FORMAT.md § 8.3).
+   * With `rotate`, also starts a new epoch, which cuts the removed member off cryptographically.
+   * Returns the new epoch id when rotating, null otherwise.
+   */
+  async remove(memberId: string, opts: { rotate?: boolean } = {}): Promise<string | null> {
+    const cur = await this.requireOwner();
+    if (memberId === this.myId) throw new Error("the owner cannot remove itself: transfer ownership first");
+    if (!this.ms.members.has(memberId)) throw new Error("unknown or already removed member");
+    for (const a of this.members.get(memberId)?.doc.accounts ?? [])
+      if (a.provider === this.adapter.provider) await this.adapter.unshare(this.folder, a.email);
+    await this.appendMembership(cur.id, { op: "remove", gen: this.gen, member: memberId, seen: this.membershipHeadsOf(memberId) });
+    return opts.rotate ? this.rotate() : null;
+  }
+
+  /** Owner only. Starts a new epoch with a fresh key for the current members; gone members are cut at the heads seen now. */
+  async rotate(): Promise<string> {
+    const cur = await this.requireOwner();
     const logHeads = this.headsOf("log");
-    const cutoff: Heads = {};
-    for (const d of target?.doc.devices ?? [])
-      cutoff[d.device_id] = logHeads[d.device_id] ?? ([0, genesisPrev("log", this.listId, d.device_id)] as Head);
-    const raw = await this.appendMembership(cur.id, { op: "remove", member: memberId, seen: this.headsOf("membership"), cutoff });
-    const epoch = removeEpochId(this.listId, cur.id, hashLine(raw));
-    await this.publishKey(epoch, generateListKey(), this.node(epoch)?.members ?? []);
+    const cutoff: Cutoff = {};
+    for (const id of [...this.ms.gone].sort()) {
+      cutoff[id] = {};
+      for (const d of this.members.get(id)?.doc.devices ?? []) {
+        const h = logHeads[d.device_id];
+        if (h) (cutoff[id] as Heads)[d.device_id] = h;
+      }
+    }
+    const raw = await this.appendMembership(cur.id, { op: "rotate", gen: this.gen, cutoff });
+    const epoch = rotateEpochId(this.listId, cur.id, hashLine(raw));
+    await this.publishKey(epoch, generateListKey(), this.ms.members);
     await this.recompute();
     const node = this.node(epoch);
     if (node && this.ms.current === epoch) await this.commit(node, (d) => setSettings(d, { ntfy_topic: newNtfyTopic(), epoch }));
     return epoch;
+  }
+
+  /** Owner only. Hands ownership to a current member. */
+  async transfer(memberId: string): Promise<void> {
+    const cur = await this.requireOwner();
+    if (memberId === this.myId || !this.ms.members.has(memberId))
+      throw new Error("ownership can only be transferred to another current member");
+    await this.appendMembership(cur.id, {
+      op: "transfer",
+      gen: this.gen,
+      member: memberId,
+      seen: this.membershipHeadsOf(this.myId, this.me.device.deviceId),
+    });
+  }
+
+  /** Any member except the owner. */
+  async leave(): Promise<void> {
+    const cur = await this.requireCurrent();
+    if (this.ms.owner === this.myId) throw new Error("the owner cannot leave: transfer ownership first");
+    await this.appendMembership(cur.id, { op: "leave", seen: this.membershipHeadsOf(this.myId, this.me.device.deviceId) });
   }
 
   // ------------------------------------------------------------------ write
@@ -655,8 +713,7 @@ export class ListEngine {
     if (!payload) return false;
     const heads = { log: this.headsOf("log"), membership: this.headsOf("membership") };
     const { last, ops } = this.ownCheckpointState();
-    const membershipChanged = canonicalize(heads.membership) !== canonicalize(last?.heads.membership ?? {});
-    const due = membershipChanged || (ops >= CHECKPOINT_EVERY && canonicalize(heads.log) !== canonicalize(last?.heads.log ?? {}));
+    const due = ops >= CHECKPOINT_EVERY && canonicalize(heads) !== canonicalize(last?.heads ?? { log: {}, membership: {} });
     await this.append("log", (seq, prev) => {
       const out: string[] = [];
       if (due) out.push(buildCheckpointLine({ device: this.me.device, seq, prev, ts: this.now(), heads }));

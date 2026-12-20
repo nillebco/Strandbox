@@ -143,7 +143,7 @@ def sync(
     maintain: Annotated[bool, typer.Option("--maintain", help="Also merge sibling epochs and top up keys")] = False,
     recovery_file: RecOpt = None,
 ) -> None:
-    """Syncs and prints the report (epoch, issues, repaired files, pending invitees, access without a key)."""
+    """Syncs and prints the report (epoch, owner, issues, repaired files, pending invitees, access without a key)."""
     e = _open(home, recovery_file, lst)
     r = e.report()
     repaired = r.repaired
@@ -156,6 +156,7 @@ def sync(
         {
             "epoch": r.epoch,
             "heads": r.heads,
+            "owner": r.owner,
             "active": r.active,
             "issues": [i.as_dict() for i in r.issues],
             "repaired": repaired,
@@ -261,9 +262,35 @@ def admit(home: HomeOpt, lst: ListArg, recovery_file: RecOpt = None) -> None:
 
 
 @app.command()
-def remove(home: HomeOpt, lst: ListArg, member_id: str, recovery_file: RecOpt = None) -> None:
-    """Removes a member: new epoch (prints its id), new key for the remaining members."""
-    typer.echo(_open(home, recovery_file, lst).remove(member_id))
+def remove(
+    home: HomeOpt,
+    lst: ListArg,
+    member_id: str,
+    rotate: Annotated[bool, typer.Option("--rotate", help="Also rotate the key (new epoch)")] = False,
+    recovery_file: RecOpt = None,
+) -> None:
+    """Owner only. Removes a member: unshare + signed entry. Without --rotate the key does not change."""
+    epoch = _open(home, recovery_file, lst).remove(member_id, rotate=rotate)
+    if epoch:
+        typer.echo(epoch)
+
+
+@app.command()
+def rotate(home: HomeOpt, lst: ListArg, recovery_file: RecOpt = None) -> None:
+    """Owner only. Starts a new epoch with a fresh key for the current members (prints the epoch id)."""
+    typer.echo(_open(home, recovery_file, lst).rotate())
+
+
+@app.command()
+def transfer(home: HomeOpt, lst: ListArg, member_id: str, recovery_file: RecOpt = None) -> None:
+    """Owner only. Hands ownership of the list to another current member."""
+    _open(home, recovery_file, lst).transfer(member_id)
+
+
+@app.command()
+def leave(home: HomeOpt, lst: ListArg, recovery_file: RecOpt = None) -> None:
+    """Leaves the list (any member except the owner, who must transfer ownership first)."""
+    _open(home, recovery_file, lst).leave()
 
 
 if __name__ == "__main__":
