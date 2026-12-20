@@ -1,0 +1,12 @@
+{
+  "name": "Strandbox",
+  "short_name": "Strandbox",
+  "description": "End-to-end encrypted shared lists stored in your own Google Drive.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#2f5d50",
+  "theme_color": "#2f5d50",
+  "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

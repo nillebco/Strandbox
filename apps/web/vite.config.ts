@@ -1,8 +1,78 @@
+import { createHash } from "node:crypto";
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
+
+/**
+ * Emits /sw.js, a small hand-written service worker that precaches the built app shell (docs/proposals/0004).
+ * The cache name changes with the shell's content, so a deploy replaces the cache. Cross-origin requests (Google
+ * APIs, Identity Services, Picker) are never handled or cached.
+ */
+function serviceWorker(): Plugin {
+  return {
+    name: "strandbox-service-worker",
+    apply: "build",
+    generateBundle(_opts, bundle) {
+      const publicFiles = readdirSync(join(__dirname, "public")).filter((f) => !f.startsWith("_"));
+      const shell = ["/", ...Object.keys(bundle).map((f) => `/${f}`), ...publicFiles.map((f) => `/${f}`)].filter(
+        (f) => f !== "/index.html" && f !== "/sw.js",
+      );
+      shell.sort();
+      const hash = createHash("sha256");
+      for (const f of Object.keys(bundle).sort()) {
+        const o = bundle[f];
+        hash.update(f).update(o?.type === "chunk" ? o.code : o?.type === "asset" ? o.source : "");
+      }
+      const version = hash.digest("hex").slice(0, 16);
+      this.emitFile({ type: "asset", fileName: "sw.js", source: swSource(version, shell) });
+    },
+  };
+}
+
+const swSource = (
+  version: string,
+  shell: string[],
+) => `// Generated at build time by vite.config.ts (strandbox-service-worker). Do not edit.
+const CACHE = "strandbox-shell-${version}";
+const SHELL = ${JSON.stringify(shell)};
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches
+      .open(CACHE)
+      .then((c) => c.addAll(SHELL))
+      .then(() => self.skipWaiting()),
+  );
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith("strandbox-shell-") && k !== CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim()),
+  );
+});
+
+self.addEventListener("fetch", (event) => {
+  const req = event.request;
+  if (req.method !== "GET") return;
+  const url = new URL(req.url);
+  // only the app's own origin: Google API traffic never goes through this cache
+  if (url.origin !== self.location.origin) return;
+  if (req.mode === "navigate") {
+    // the single-page app: every navigation gets the cached shell, the network only if it is missing
+    event.respondWith(caches.match("/", { cacheName: CACHE }).then((r) => r || fetch(req)));
+    return;
+  }
+  if (!SHELL.includes(url.pathname)) return;
+  event.respondWith(caches.match(url.pathname, { cacheName: CACHE }).then((r) => r || fetch(req)));
+});
+`;
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), serviceWorker()],
   build: { outDir: "dist", target: "es2022", sourcemap: false, chunkSizeWarningLimit: 800 },
   server: { port: 5173, strictPort: true },
   preview: { port: 4173, strictPort: true },
