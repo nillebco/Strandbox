@@ -25,3 +25,4 @@
 - Format decisions taken so far: docs/FORMAT.md § 13 and docs/proposals/; status and open issues: REPORT.md.
 - A format change starts as a proposal in docs/proposals/ and an update of docs/FORMAT.md, then failing tests, then code.
 - The membership computation (`computeMembership` / `compute_membership`) must stay a pure function of the set of entries, identical in both languages; any change needs the order-independence property tests to pass.
+- Storage differences are expressed as adapter capabilities (`attestation`, `access_list`, `create_only`), never by testing a provider name. `LocalDirAdapter` / `MemoryAdapter` are the test doubles; `SyncedDirAdapter` is the real synced-folder adapter (Python).

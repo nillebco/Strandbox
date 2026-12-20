@@ -6,8 +6,8 @@ Last updated: 2026-12-21 (format v2, owner role). Scope: J0 and J1, entirely off
 
 | | Result |
 |---|---|
-| `pnpm test` | **88 Vitest tests green** (crypto 10, core 27, tasks 5, storage-memory 1, simulation 45 including the simulations with the Python agent) |
-| `cd python && uv run pytest` | **77 tests green** (including Hypothesis and the shared-vector tests, v1 and v2) |
+| `pnpm test` | **91 Vitest tests green** (crypto 10, core 29, tasks 5, storage-memory 1, simulation 46 including the simulations with the Python agent) |
+| `cd python && uv run pytest` | **91 tests green** (including Hypothesis and the shared-vector tests, v1 and v2) |
 | `pnpm typecheck`, `pnpm lint` (Biome), `ruff check`, `ruff format --check` | green |
 | TS ↔ Python interoperability | primitives and signed documents are **identical byte for byte**; lists written by one side are read by the other with an identical state, for two different domains; both sides reject tampered lines the same way |
 | File format | **v2** since the membership-hardening work (§ 3); v1 lists stay readable through a frozen read-only reader |
@@ -112,6 +112,19 @@ Proposal: `docs/proposals/0001-membership-hardening.md`. Normative text: `docs/F
 - Every sync recomputes membership and acceptance from all entries; the Python engine re-applies all accepted updates because of the pycrdt defect (§ 6).
 - Create-only is enforced by the test adapters; the mapping to real providers is to verify in J2.
 
+## 3b. Synced-folder storage (2026-12-20)
+
+Goal: a first real test with the Python CLI on a folder kept in sync by a desktop client. Design: [proposal 0002](docs/proposals/0002-synced-folder-storage.md), FORMAT.md § 8.5, § 9.2, § 10.4, § 10.5, decisions 29–32. Human guide: [docs/TESTING-synced-folder.md](docs/TESTING-synced-folder.md).
+
+- **Storage capabilities** (`attestation`, `access_list`, `create_only`) are declared by the adapter, in both languages; the kernel picks its rules from them. The test doubles declare all three and behave as before.
+- **`SyncedDirAdapter` (Python only)**: no `.meta`, lists only format paths, atomic writes (temporary file + rename; hard link for create-only), `share`/`unshare` do nothing and the CLI tells the user what to do in the provider's app, no access list (the report says `access list unavailable for this storage`).
+- **Admission without attestation**: an invite for the declared email is still required, and the admitting member must supply the invitee's six-word fingerprint, checked against the keys in the member document (`fingerprint confirmation required` / `fingerprint mismatch`). Never automatic.
+- **Trailing partial line**: not read and not an issue; the cursor stays before it. Real truncation is still caught by the local copy (§ 10.2).
+- **Conflict copies**: a non-format file in a format directory named `<stem><anything><extension>` of a format file is reported as issue `conflict copy` and never read; every other foreign name is ignored.
+- **Bug found and fixed**: `age_recipient` validation rejected about one valid X25519 recipient in 1024 (those starting with `age1pq`), which showed up as an intermittent test failure. Now an exact pattern (decision 32). The frozen v1 reader keeps the old rule.
+- **Tests**: unit tests for name filtering, partial line, conflict copies, admission by fingerprint; a three-machine simulation through the CLI (separate homes and separate copies of the list directory, a helper that copies like a sync client with a half-synced file and a conflict copy).
+- **Not done**: no TypeScript `SyncedDirAdapter` (the TS side has no file-system adapter or CLI yet; the kernel rules and capabilities are in TS and tested with the in-memory cloud). Nothing was run against a real sync client: see "Not verified offline" in the guide.
+
 ## 4. Results of the "to verify" items
 
 | Spec item | Result | How |
@@ -174,6 +187,7 @@ Accepted trade-offs (decided, not open): default removal does not change the key
 
 Still open:
 
+- **Synced-folder route**: conflict-copy naming of each provider's client, online-only placeholders, Windows and hard links are unverified; the frozen v1 reader still rejects X25519 recipients starting with `age1pq` (fixing it means touching frozen code).
 - **No cutoff on default removal** (proposal 0001, "Open question"). If a removed member regains write access before any rotation, its new lines are accepted by everyone. Recommended if this is not wanted: let every `remove` carry the log cutoff.
 - **Owner availability.** A lost owner blocks removals and rotations; there is no recovery path (a second owner or a quorum would be a format change).
 - **The owner's declarations are trusted** (`seen`, `cutoff`, the choice between two concurrent transfers).
