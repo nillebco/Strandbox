@@ -1035,6 +1035,19 @@ class ListEngine:
         else:
             self._append_membership(cur.id, {"op": "invite", "provider": p, "email": email})
 
+    def _account_shared_with_another(self, member_id: str, account_id: str) -> bool:
+        """Is this provider account also declared by another current member (an agent on its person's account)?
+        Then unsharing it would cut that member off too: the removal only takes the entry (and rotation) effect."""
+        for mid in self.ms.members:
+            if mid == member_id:
+                continue
+            ident = self._identity(mid)
+            if ident and any(
+                a["provider"] == self.adapter.provider and a["account_id"] == account_id for a in ident["accounts"]
+            ):
+                return True
+        return False
+
     def remove(self, member_id: str, rotate: bool = False) -> str | None:
         """Owner only. Removal = provider unshare + signed entry; no key changes (FORMAT.md § 8.3).
 
@@ -1047,7 +1060,8 @@ class ListEngine:
         if member_id not in self.ms.members:
             raise ValueError("unknown or already removed member")
         ident = self._identity(member_id)
-        if ident and any(a["provider"] == self.adapter.provider for a in ident["accounts"]):
+        acct = next((a for a in ident["accounts"] if a["provider"] == self.adapter.provider), None) if ident else None
+        if acct and not self._account_shared_with_another(member_id, acct["account_id"]):
             # version 2 documents carry no email: find it in the access list by account id
             if not self.email_of(member_id) and self.adapter.capabilities.access_list:
                 self.check_access()

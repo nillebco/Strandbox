@@ -452,3 +452,26 @@ def test_attestation_without_the_writers_email_falls_back_to_the_fingerprint():
         LA.admit(meC.identity.member_id, "wrong words here a b c")
     LA.admit(meC.identity.member_id, words(meC))
     assert meC.identity.member_id in LA.sync().active
+
+
+def test_agents_on_own_accounts_invitation_coverage_and_removal_keeps_the_members_access():
+    d = FakeDrive()
+    olivia = d.add_account("olivia@example.com")
+    alice = d.add_account("alice@example.com")
+    meO, meA, agentA, agentO = member(), member(), member(), member()
+    LO = ListEngine.create(adapter_for(d, olivia), meO, TASKS_APP, "L")
+    LO.invite("alice@example.com")
+    LA = ListEngine.open(adapter_for(d, alice), LO.folder, meA, TASKS_APP)
+    LO.sync()
+    assert LO.admit_pending() == [meA.identity.member_id]
+    ListEngine.open(adapter_for(d, alice), LO.folder, agentA, TASKS_APP)
+    ListEngine.open(adapter_for(d, olivia), LO.folder, agentO, TASKS_APP)
+    why = {p.member_id: p.reason for p in LO.sync().pending}
+    assert why == {agentA.identity.member_id: "ok", agentO.identity.member_id: "no valid invitation for this email"}
+    LO.invite("olivia@example.com")
+    assert sorted(LO.admit_pending()) == sorted([agentA.identity.member_id, agentO.identity.member_id])
+    LO.remove(agentA.identity.member_id, rotate=True)
+    access = sorted(x["accountId"] for x in adapter_for(d, olivia).list_access(LO.folder))
+    assert access == sorted([olivia.permission_id, alice.permission_id])
+    LA.sync()
+    assert LA.has_key() and agentA.identity.member_id not in LA.report().active

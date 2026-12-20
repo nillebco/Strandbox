@@ -185,6 +185,8 @@ The state is a pure function of the set of chain-valid entries; it does not depe
 
 To actually cut a member off, the owner **rotates** (§ 8.4), alone or as "remove and rotate".
 
+**Shared provider account.** Several members may declare the same provider account (an agent running on its person's own account, proposal 0007). Removing one of them does **not** unshare that account while another current member still declares it: only the entry (and the rotation, if any) takes effect. Such a member is only cut off by rotation.
+
 ### 8.4 Epochs, rotation and the merge rule
 
 **Epochs are content-addressed.** With `desc` the JCS object below, `epoch-id = "e_" + b32(H2("epoch", desc)[0:20])`:

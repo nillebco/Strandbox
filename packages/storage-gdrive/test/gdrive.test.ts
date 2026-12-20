@@ -382,6 +382,33 @@ describe("a shared task list on the fake Drive (kernel end to end)", () => {
     expect((await LA.sync()).active.sort()).toEqual([meA, meB, meC].map((m) => m.identity.memberId).sort());
   });
 
+  it("agents on members' own Google accounts: the member's invitation covers them, the creator invites itself; removal keeps the member's access", async () => {
+    const d = new FakeDrive();
+    const olivia = d.addAccount("olivia@example.com");
+    const alice = d.addAccount("alice@example.com");
+    const gen = async () => ({ identity: await generateIdentity(), device: generateDevice() });
+    const [meO, meA, agentA, agentO] = [await gen(), await gen(), await gen(), await gen()];
+    const LO = await ListEngine.create(adapterFor(d, olivia), meO, TASKS_APP, "L");
+    await LO.invite("alice@example.com");
+    const LA = await ListEngine.open(adapterFor(d, alice), LO.folder, meA, TASKS_APP);
+    await LO.sync();
+    expect(await LO.admitPending()).toEqual([meA.identity.memberId]);
+    // each agent writes its member document with its person's account (Drive attests both account and address)
+    await ListEngine.open(adapterFor(d, alice), LO.folder, agentA, TASKS_APP);
+    await ListEngine.open(adapterFor(d, olivia), LO.folder, agentO, TASKS_APP);
+    const why = Object.fromEntries((await LO.sync()).pending.map((p) => [p.memberId, p.reason]));
+    expect(why).toEqual({ [agentA.identity.memberId]: "ok", [agentO.identity.memberId]: "no valid invitation for this email" });
+    await LO.invite("olivia@example.com"); // the creator was never invited: it vouches for its agent with a self-invite
+    expect((await LO.admitPending()).sort()).toEqual([agentA.identity.memberId, agentO.identity.memberId].sort());
+    await LO.remove(agentA.identity.memberId, { rotate: true });
+    // Alice's account still belongs to a current member (Alice): it stays shared
+    expect((await adapterFor(d, olivia).listAccess(LO.folder)).map((x) => x.accountId).sort()).toEqual(
+      [olivia.permissionId, alice.permissionId].sort(),
+    );
+    await LA.sync();
+    expect([LA.hasKey(), LA.report().active.includes(agentA.identity.memberId)]).toEqual([true, false]);
+  });
+
   it("upgrade of a v2 list: own files are deleted, other members' files are taken out of the folder (proposal 0006)", async () => {
     const d = new FakeDrive();
     const alice = d.addAccount("alice@example.com");
