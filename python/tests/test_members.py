@@ -12,7 +12,7 @@ ACCOUNT = [{"provider": "synced", "account_id": "a", "email": "a@example.org"}]
 
 def _doc(recipient: str | None = None):
     ident = identity_from_secrets(PQ_LOOKALIKE, bytes(range(32)))
-    doc = build_member_doc(ident, ACCOUNT, [device_entry(generate_device(), "2026-01-01T00:00:00Z")])
+    doc = build_member_doc(ident, ACCOUNT, [device_entry(generate_device(), "2026-01-01T00:00:00Z")], 1)
     if recipient is not None:
         doc = {**doc, "age_recipient": recipient}
     return ident, doc

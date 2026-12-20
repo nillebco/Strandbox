@@ -1,10 +1,11 @@
-import { genesisEpochId, mergeEpochId, rotateEpochId, sha256Hex, utf8 } from "@strandbox/crypto";
+import { emailDigest, genesisEpochId, mergeEpochId, rotateEpochId, sha256Hex, utf8 } from "@strandbox/crypto";
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   computeMembership,
   type EntryMeta,
   type Heads,
+  inviteDigest,
   type MembershipEntry,
   type MembershipOp,
   type MembershipState,
@@ -62,6 +63,8 @@ const summary = (s: MembershipState) =>
     gone: [...s.gone].sort(),
     nodes: [...s.nodes.values()].map((n) => [n.id, [...n.excluded].sort()]).sort(),
     rejected: reasons(s),
+    upgraded: s.upgraded,
+    invites: s.invites.map((i) => `${i.by}:${inviteDigest(L, i)}`),
   });
 function family(): World {
   const w = new World();
@@ -208,7 +211,7 @@ describe("v2 membership state — owner role", () => {
     const step = fc.record({
       by: fc.nat(4),
       target: fc.nat(4),
-      kind: fc.constantFrom("admit", "remove", "rotate", "transfer", "leave", "merge", "forged"),
+      kind: fc.constantFrom("admit", "remove", "rotate", "transfer", "leave", "merge", "forged", "upgrade", "invite"),
       at: fc.nat(9),
       dev: fc.constantFrom("", "2"),
       lag: fc.boolean(),
@@ -220,7 +223,7 @@ describe("v2 membership state — owner role", () => {
         for (const st of steps) {
           const s = w.state();
           const by =
-            st.kind === "forged"
+            st.kind === "forged" || st.kind === "invite"
               ? (names[st.by] as string)
               : st.kind === "admit" || st.kind === "leave" || st.kind === "merge"
                 ? (names[st.by] as string)
@@ -230,6 +233,16 @@ describe("v2 membership state — owner role", () => {
           const ids = [...s.nodes.keys()];
           const parent = ids[st.at % ids.length] as string;
           if (st.kind === "admit") w.add(by, { op: "admit", member: target }, G, st.dev);
+          else if (st.kind === "invite")
+            w.add(
+              by,
+              st.lag
+                ? { op: "invite", provider: "p", email: `${target}@x` }
+                : { op: "invite", provider: "p", email_h: emailDigest(L, `${target}@x`) },
+              G,
+              st.dev,
+            );
+          else if (st.kind === "upgrade") w.add(st.lag ? (names[st.by] as string) : by, { op: "upgrade", gen }, G, st.dev);
           else if (st.kind === "leave")
             w.add(by, { op: "leave", seen: st.lag ? {} : w.seen(by, `d_${by.toLowerCase()}${st.dev}`) }, G, st.dev);
           else if (st.kind === "merge") {
@@ -250,6 +263,27 @@ describe("v2 membership state — owner role", () => {
       }),
       { numRuns: 400 },
     );
+  });
+
+  it("v3: only the owner upgrades; v2 and v3 invites stand for the same digest", () => {
+    const w = family();
+    w.add("B", { op: "upgrade", gen: 0 });
+    let s = w.state();
+    expect(s.upgraded).toBe(false);
+    expect(reasons(s)).toEqual(["B:upgrade:not signed by the owner"]);
+    w.add("A", { op: "upgrade", gen: 0 });
+    w.add("C", { op: "invite", provider: "p", email: " Eve@X.org" });
+    w.add("D", { op: "invite", provider: "p", email_h: emailDigest(L, "eve@x.org") });
+    w.add("Z", { op: "invite", provider: "p", email_h: emailDigest(L, "z@x.org") }); // not a member: does not count
+    s = w.state();
+    expect(s.upgraded).toBe(true);
+    expect(s.invites.map((i) => inviteDigest(L, i))).toEqual([emailDigest(L, "eve@x.org"), emailDigest(L, "eve@x.org")]);
+    // a former owner's upgrade after its transfer has no effect
+    const t = new World();
+    t.add("A", { op: "admit", member: "B" });
+    t.add("A", { op: "transfer", gen: 0, member: "B", seen: {} });
+    t.add("A", { op: "upgrade", gen: 0 });
+    expect(t.state().upgraded).toBe(false);
   });
 
   it("property: once the heads are merged one head remains, whoever merges and however many times", async () => {

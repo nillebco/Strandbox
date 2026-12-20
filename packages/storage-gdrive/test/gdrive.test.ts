@@ -318,10 +318,12 @@ describe("a shared task list on the fake Drive (kernel end to end)", () => {
     const LB = await ListEngine.open(B, LA.folder, meB, TASKS_APP);
     const r = await LA.sync();
     expect(r.pending).toEqual([
-      { memberId: meB.identity.memberId, admissible: false, reason: "fingerprint confirmation required", email: "bob@example.com" },
+      { memberId: meB.identity.memberId, admissible: false, reason: "fingerprint confirmation required", email: "" },
     ]);
     expect(r.accessWithoutKey).toEqual([]);
     expect(await LA.checkAccess()).toEqual([{ accountId: bob.permissionId, email: "bob@example.com" }]);
+    // the member document only holds a digest: the email shown comes from Drive's access list
+    expect(LA.report().pending[0]?.email).toBe("bob@example.com");
     await LA.admit(meB.identity.memberId, fingerprint(meB.identity.edPub, meB.identity.ageRecipient).join(" "));
     expect(await LA.checkAccess()).toEqual([]);
     await LB.sync();
@@ -337,7 +339,8 @@ describe("a shared task list on the fake Drive (kernel end to end)", () => {
       ["Bread", false],
     ]);
     // nothing in plaintext on Drive
-    for (const f of d.files.values()) expect(text(f.data)).not.toMatch(/Milk|Bread|Groceries/);
+    for (const f of d.files.values()) expect(text(f.data)).not.toMatch(/Milk|Bread|Groceries|@example\.com/);
+    expect(LA.emailOf(meB.identity.memberId)).toBe("bob@example.com");
     // a duplicate of Bob's log, added by someone with write access, is reported and ignored
     const bobLog = d.find(`${meB.device.deviceId}.jsonl`)[0];
     d.put(alice, bobLog?.parents[0] as string, `${meB.device.deviceId}.jsonl`, utf8("garbage\n"));

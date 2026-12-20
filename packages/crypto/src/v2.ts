@@ -54,6 +54,14 @@ export async function wrapEpochKey(
   return e.encrypt(canonicalBytes(env));
 }
 
+/** The envelope's signer is not known (yet): the key file may be read again later (FORMAT.md § 8.7). */
+export class UnknownWrapperError extends Error {
+  constructor() {
+    super("unknown list-key envelope signer");
+    this.name = "UnknownWrapperError";
+  }
+}
+
 /** Decrypts and checks everything except the wrapper's membership (returned as `by` for the caller to check). */
 export async function unwrapEpochKey(
   me: MemberIdentity,
@@ -66,9 +74,10 @@ export async function unwrapEpochKey(
   const env = JSON.parse(fromUtf8(await d.decrypt(data))) as KeyEnvelope;
   if (env.v !== 2 || env.list_id !== expect.listId || env.epoch !== expect.epoch || env.kid !== expect.kid || env.member !== me.memberId)
     throw new Error("inconsistent list-key envelope");
-  const pub = typeof env.by === "string" ? resolvePub(env.by) : null;
-  if (!pub || !verifyObject("listkey", env as unknown as Record<string, unknown>, pub, 2))
-    throw new Error("invalid list-key envelope signature");
+  if (typeof env.by !== "string") throw new Error("invalid list-key envelope signature");
+  const pub = resolvePub(env.by);
+  if (!pub) throw new UnknownWrapperError();
+  if (!verifyObject("listkey", env as unknown as Record<string, unknown>, pub, 2)) throw new Error("invalid list-key envelope signature");
   const key = fromB64(env.key);
   if (key.length !== KEY_LEN || keyId(key) !== env.kid) throw new Error("list key: key id mismatch");
   return { key, by: env.by };

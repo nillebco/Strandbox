@@ -7,8 +7,9 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from strandbox.keys import genesis_epoch_id, merge_epoch_id, rotate_epoch_id
-from strandbox.membership import NOT_OWNER, OWNER_CANNOT_LEAVE, EntryMeta, compute_membership
+from strandbox.membership import NOT_OWNER, OWNER_CANNOT_LEAVE, EntryMeta, compute_membership, invite_digest
 from strandbox.primitives import sha256_hex
+from strandbox.v3 import email_digest
 
 L = "list"
 G = genesis_epoch_id(L)
@@ -68,6 +69,8 @@ def summary(s):
             "gone": sorted(s.gone),
             "nodes": sorted([n.id, sorted(n.excluded)] for n in s.nodes.values()),
             "rejected": reasons(s),
+            "upgraded": s.upgraded,
+            "invites": [f"{i['by']}:{invite_digest(L, i)}" for i in s.invites],
         }
     )
 
@@ -163,10 +166,29 @@ def test_rotation_and_concurrent_rotations_merge():
     assert len(w.state().heads) == 1
 
 
+def test_v3_only_the_owner_upgrades_and_invites_stand_for_digests():
+    w = family()
+    w.add("B", {"op": "upgrade", "gen": 0})
+    s = w.state()
+    assert not s.upgraded and reasons(s) == ["B:upgrade:not signed by the owner"]
+    w.add("A", {"op": "upgrade", "gen": 0})
+    w.add("C", {"op": "invite", "provider": "p", "email": " Eve@X.org"})
+    w.add("D", {"op": "invite", "provider": "p", "email_h": email_digest(L, "eve@x.org")})
+    w.add("Z", {"op": "invite", "provider": "p", "email_h": email_digest(L, "z@x.org")})
+    s = w.state()
+    assert s.upgraded
+    assert [invite_digest(L, i) for i in s.invites] == [email_digest(L, "eve@x.org")] * 2
+    t = World()
+    t.add("A", {"op": "admit", "member": "B"})
+    t.add("A", {"op": "transfer", "gen": 0, "member": "B", "seen": {}})
+    t.add("A", {"op": "upgrade", "gen": 0})
+    assert not t.state().upgraded
+
+
 step = st.tuples(
     st.integers(0, 4),
     st.integers(0, 4),
-    st.sampled_from(["admit", "remove", "rotate", "transfer", "leave", "merge", "forged"]),
+    st.sampled_from(["admit", "remove", "rotate", "transfer", "leave", "merge", "forged", "upgrade", "invite"]),
     st.integers(0, 9),
     st.sampled_from(["", "2"]),
     st.booleans(),
@@ -182,7 +204,7 @@ def test_state_does_not_depend_on_reading_order(steps, rnd: random.Random):
         w.add("A", {"op": "admit", "member": m})
     for by_i, target_i, kind, at, dev, lag in steps:
         s = w.state()
-        by = names[by_i] if kind in ("forged", "admit", "leave", "merge") else s.owner
+        by = names[by_i] if kind in ("forged", "invite", "admit", "leave", "merge") else s.owner
         target = names[target_i]
         gen = at % 3 if kind == "forged" else len(s.owners) - 1
         ids = list(s.nodes)
@@ -190,6 +212,12 @@ def test_state_does_not_depend_on_reading_order(steps, rnd: random.Random):
         own = f"d_{by.lower()}{dev}"
         if kind == "admit":
             w.add(by, {"op": "admit", "member": target}, dev=dev)
+        elif kind == "invite":
+            mail = f"{target}@x"
+            op = {"email": mail} if lag else {"email_h": email_digest(L, mail)}
+            w.add(by, {"op": "invite", "provider": "p", **op}, dev=dev)
+        elif kind == "upgrade":
+            w.add(names[by_i] if lag else by, {"op": "upgrade", "gen": gen}, dev=dev)
         elif kind == "leave":
             w.add(by, {"op": "leave", "seen": {} if lag else w.seen(by, own)}, dev=dev)
         elif kind == "merge":

@@ -1,4 +1,4 @@
-import { buildMemberDoc, deviceEntry, ListEngine, StorageAccessError } from "@strandbox/core";
+import { buildMemberDoc, deviceEntry, digestAccount, ListEngine, StorageAccessError } from "@strandbox/core";
 import { canonicalize, generateDevice, generateIdentity, utf8 } from "@strandbox/crypto";
 import { canonicalState, createTask, setDone, setTaskField, TASKS_APP } from "@strandbox/tasks";
 import { describe, expect, it } from "vitest";
@@ -42,7 +42,7 @@ describe("3-member simulation on storage-memory", () => {
     const fakeId = await generateIdentity();
     const forged = buildMemberDoc(
       fakeId,
-      [{ provider: "memory", account_id: "acct-carol", email: "carol@example.com" }],
+      [digestAccount(A.listId, { provider: "memory", account_id: "acct-carol", email: "carol@example.com" })],
       [deviceEntry(mallory.me.device, "2026-12-19T10:00:00Z")],
     );
     await mallory.adapter.write(A.folder, `members/${fakeId.memberId}.json`, utf8(`${canonicalize(forged)}\n`));

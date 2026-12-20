@@ -61,6 +61,10 @@ class Flaky implements StorageAdapter {
     this.gate();
     return this.inner.list(folder, path);
   }
+  async remove(folder: FolderRef, path: string, cond?: { ifRev: string }) {
+    this.gate();
+    return this.inner.remove(folder, path, cond);
+  }
   async read(file: { folder: FolderRef; path: string }) {
     this.gate();
     this.reading++;

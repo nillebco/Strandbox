@@ -1,4 +1,4 @@
-"""Format v2 sync engine (FORMAT.md § 7–10). Mirrors packages/core/src/engine.ts.
+"""Format v2/v3 sync engine (FORMAT.md § 7–10). Mirrors packages/core/src/engine.ts.
 
 Generic over the Y.Doc: it never looks inside the application roots.
 """
@@ -19,6 +19,7 @@ from .jcs import canonicalize
 from .keys import (
     DeviceKey,
     MemberIdentity,
+    UnknownWrapperError,
     generate_list_key,
     genesis_epoch_id,
     key_id,
@@ -37,6 +38,8 @@ from .log import (
     genesis_prev,
     hash_line,
     initial_cursor,
+    is_b64,
+    parse_canonical,
     validate_log_file,
 )
 from .members import (
@@ -45,6 +48,7 @@ from .members import (
     build_member_doc,
     decrypt_list_name,
     device_entry,
+    digest_account,
     parse_manifest,
     validate_member_doc,
     verify_manifest,
@@ -55,9 +59,20 @@ from .membership import (
     MembershipState,
     build_membership_entry,
     compute_membership,
+    invite_digest,
     validate_membership_file,
 )
-from .storage import FileMeta, FolderRef, LocalStore, MemoryStore, StorageAdapter, StorageExistsError
+from .primitives import sha256
+from .storage import (
+    FileMeta,
+    FolderRef,
+    LocalStore,
+    MemoryStore,
+    StorageAdapter,
+    StorageConflictError,
+    StorageExistsError,
+)
+from .v3 import archive_id, email_digest, open_archive, seal_archive
 from .ydoc import AppSpec, apply_updates, capture_update, doc_state, doc_state_json, new_doc, set_settings
 
 DEFAULT_NTFY = "https://ntfy.sh"
@@ -65,6 +80,10 @@ CHECKPOINT_EVERY = 16
 RE_MEMBER = re.compile(r"^members/([a-z2-7]+)\.json$")
 RE_FILE = re.compile(r"^(log|membership)/(d_[a-z2-7]+)\.jsonl$")
 RE_KEY = re.compile(r"^keys/(e_[a-z2-7]{32})/(k_[a-z2-7]{16})/([a-z2-7]+)\.age$")
+RE_ARCHIVE = re.compile(r"^archive/(e_[a-z2-7]{32})/(k_[a-z2-7]{16})/(a_[a-z2-7]{26})\.json$")
+RE_DEVICE = re.compile(r"^d_[a-z2-7]+$")
+# Issue reason of an archive that fails validation (identical in TypeScript and Python).
+INVALID_ARCHIVE = "invalid archive"
 
 
 def iso_now() -> str:
@@ -73,6 +92,36 @@ def iso_now() -> str:
 
 def _enc(o: Any) -> bytes:
     return utf8(canonicalize(o) + "\n")
+
+
+def _lines(data: bytes) -> list[bytes]:
+    """Complete lines (without "\n")."""
+    return data.split(b"\n")[:-1]
+
+
+def _parsed(raw: bytes) -> Any:
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+def _has_v2_line(data: bytes) -> bool:
+    """Does a membership file hold an entry of version 2 (which may carry an email in clear)?"""
+    return any(
+        isinstance(o, dict) and o.get("v") == 2 and not isinstance(o.get("v"), bool) for o in map(_parsed, _lines(data))
+    )
+
+
+def _completed(data: bytes) -> bytes:
+    """Completed lines only (up to the last "\n")."""
+    return data[: data.rfind(b"\n") + 1]
+
+
+@dataclass
+class _Archive:
+    members: dict[str, dict[str, Any]]
+    membership: dict[str, bytes]
 
 
 @dataclass
@@ -100,7 +149,9 @@ class PendingMember:
     member_id: str
     admissible: bool
     reason: str
-    email: str = ""  # as declared by the member for this provider; not verified on a storage without attestation
+    # best known email for display (declared in clear by a version 1 document, or found through the access list or
+    # the attested writer); empty if unknown; not verified on a storage without attestation
+    email: str = ""
 
 
 @dataclass
@@ -113,6 +164,7 @@ class SyncReport:
     pending: list[PendingMember]
     access_without_key: list[dict[str, str]] | None  # None: access list unavailable for this storage
     repaired: list[str]
+    format: int = 2  # 3 when the list is in v3 mode (no email in clear, FORMAT.md § 5)
 
 
 @dataclass
@@ -133,8 +185,10 @@ class ListEngine:
         app: AppSpec,
         now: Callable[[], str] = iso_now,
         store: LocalStore | None = None,
+        auto_upgrade: bool = False,
     ):
         self.adapter = adapter
+        self.auto_upgrade = auto_upgrade  # the owner's client upgrades a v2 list at its sync (FORMAT.md § 8.7)
         self.folder = folder
         self.me = me
         self.app = app
@@ -157,6 +211,16 @@ class ListEngine:
         self._issues: list[Issue] = []
         self._repaired: list[str] = []
         self._access_warnings: list[dict[str, str]] | None = [] if adapter.capabilities.access_list else None
+        # every valid key envelope addressed to this member, by path, before the state is known (FORMAT.md § 8.7)
+        self._tentative: dict[str, tuple[str, str, bytes, str]] = {}
+        self._archives: dict[str, _Archive] = {}
+        self._bad_archives: set[str] = set()
+        self._prefixes: dict[str, bytes] = {}
+        self._prefix_issues: dict[str, Issue] = {}
+        self._unreadable_archives = False
+        self._access_all: list[dict[str, str]] | None = None
+        self._my_account: dict[str, str] | None = None
+        self.ms = MembershipState("", {}, [], None, [], "", set(), set(), set(), [], [], [])
 
     # ------------------------------------------------------------ properties
     @property
@@ -178,6 +242,51 @@ class ListEngine:
     def _node(self, epoch: str | None) -> EpochNode | None:
         return self.ms.nodes.get(epoch) if epoch else None
 
+    @property
+    def v3(self) -> bool:
+        """v3 mode (FORMAT.md § 5): no email in clear is written."""
+        return self.manifest.get("v") == 3 or self.ms.upgraded or any(RE_ARCHIVE.match(p) for p in self._paths)
+
+    @property
+    def _entry_versions(self) -> tuple[int, ...]:
+        return (3,) if self.manifest.get("v") == 3 else (2, 3)
+
+    def _archived_docs(self, member_id: str) -> list[dict[str, Any]]:
+        return [
+            self._archives[p].members[member_id]
+            for p in sorted(self._archives)
+            if member_id in self._archives[p].members
+        ]
+
+    def _identity(self, member_id: str) -> dict[str, Any] | None:
+        """A member's identity: its folder document, else an archived one; devices of all its documents (§ 8.7)."""
+        folder = self._members.get(member_id)
+        docs = ([folder[0]] if folder else []) + self._archived_docs(member_id)
+        if not docs:
+            return None
+        devices: dict[str, dict[str, str]] = {}
+        for d in docs:
+            for dv in d["devices"]:
+                devices.setdefault(dv["device_id"], dv)
+        first = docs[0]
+        return {
+            "ed25519_pub": from_b64(first["ed25519_pub"]),
+            "age_recipient": first["age_recipient"],
+            "devices": list(devices.values()),
+            "accounts": first["accounts"],
+        }
+
+    def _known_ids(self) -> list[str]:
+        ids = set(self._members)
+        for a in self._archives.values():
+            ids |= set(a.members)
+        return sorted(ids)
+
+    def _write_key(self, epoch: str) -> bytes | None:
+        """Lowest key id of an epoch among the keys held (FORMAT.md § 7)."""
+        ks = self._keys.get(epoch) or {}
+        return ks[min(ks)] if ks else None
+
     # ------------------------------------------------------------ create / open
     @classmethod
     def create(
@@ -188,13 +297,16 @@ class ListEngine:
         name: str,
         now: Callable[[], str] = iso_now,
         store: LocalStore | None = None,
+        auto_upgrade: bool = False,
+        create_version: int = 3,
     ) -> "ListEngine":
+        """`create_version` 2 makes the lists v2 clients made, for upgrade tests only."""
         folder = adapter.create_folder(name)
-        e = cls(adapter, folder, me, app, now, store)
+        e = cls(adapter, folder, me, app, now, store, auto_upgrade)
         list_id = new_list_id()
         genesis = genesis_epoch_id(list_id)
         key = generate_list_key()
-        e.manifest = build_manifest(me.identity, list_id, now(), name, key, app.id, app.schema)
+        e.manifest = build_manifest(me.identity, list_id, now(), name, key, app.id, app.schema, v=create_version)
         adapter.write(folder, "list.json", _enc(e.manifest), create_only=True)
         e._write_own_member_doc()
         wrapped = wrap_epoch_key(me.identity, me.identity.member_id, me.identity.age_recipient, list_id, genesis, key)
@@ -214,9 +326,10 @@ class ListEngine:
         app: AppSpec,
         now: Callable[[], str] = iso_now,
         store: LocalStore | None = None,
+        auto_upgrade: bool = False,
     ) -> "ListEngine":
-        """Opens a v2 list. Refuses (UnsupportedAppError), before any write, if the application or schema differs."""
-        e = cls(adapter, folder, me, app, now, store)
+        """Opens a v2 or v3 list. Refuses (UnsupportedAppError), before any write, if the app or schema differs."""
+        e = cls(adapter, folder, me, app, now, store, auto_upgrade)
         e.manifest = parse_manifest(json.loads(adapter.read(folder, "list.json")))
         assert_app_supported(e.manifest, app.id, app.schema)
         e.sync()
@@ -227,16 +340,26 @@ class ListEngine:
         return e
 
     def _write_own_member_doc(self) -> None:
+        """In v3 mode the document is of version 2 (digests); a version 1 document is removed first and created
+        again, never overwritten in place (the provider's revision history would keep the email, FORMAT.md § 6)."""
         acct = self.adapter.account()
+        self._my_account = acct
         existing = self._members.get(self._my_id)
+        v3 = self.v3
         accounts = [{"provider": self.adapter.provider, "account_id": acct["accountId"], "email": acct["email"]}] + [
             a for a in self.me.extra_accounts if a["provider"] != self.adapter.provider
         ]
-        devices = list(existing[0]["devices"]) if existing else []
+        if v3:
+            accounts = [digest_account(self.list_id, a) for a in accounts]
+        ident = self._identity(self._my_id)
+        devices = list(ident["devices"]) if ident else []
         if not any(d["device_id"] == self.me.device.device_id for d in devices):
             devices.append(device_entry(self.me.device, self.now()))
-        doc = build_member_doc(self.me.identity, accounts, devices)
+        doc = build_member_doc(self.me.identity, accounts, devices, 2 if v3 else 1)
         path = f"members/{self._my_id}.json"
+        if existing and v3 and existing[0]["v"] == 1:
+            self.adapter.remove(self.folder, path, existing[1].rev)
+            existing = None
         if existing:
             self.adapter.write(self.folder, path, _enc(doc), existing[1].rev)
         else:
@@ -245,18 +368,24 @@ class ListEngine:
     # ------------------------------------------------------------ sync
     def sync(self) -> SyncReport:
         """Reads the folder, reconciles it with the local copy (repairing own files) and recomputes everything."""
-        self._fetch()
-        self._recompute()
+        # v3 housekeeping (own member document, upgrade, cleanup) changes the folder: read it again after it
+        for _ in range(3):
+            self._fetch()
+            self._recompute()
+            if not self._migrate():
+                break
         return self.report()
 
     def _fetch(self) -> None:
         self._listing = self.adapter.list(self.folder, "")
         self._paths = {m.path for m in self._listing}
         self._load_members()
-        creator = self._members.get(self.manifest["creator"])
-        if creator is None:
+        self._read_archives()
+        creator = self._identity(self.manifest["creator"])
+        # FORMAT.md § 8.7: a client that cannot read the archives may not see the creator's document yet
+        if creator is None and not self._unreadable_archives:
             raise ValueError("list.json: creator's member document not found")
-        if not verify_manifest(self.manifest, from_b64(creator[0]["ed25519_pub"])):
+        if creator is not None and not verify_manifest(self.manifest, creator["ed25519_pub"]):
             raise ValueError("list.json: invalid signature")
 
         by_path = {m.path: m for m in self._listing}
@@ -266,7 +395,8 @@ class ListEngine:
         # § 10.4: conflict copies left by a sync client are reported and otherwise ignored
         for path in sorted(getattr(self.adapter, "conflict_copies", lambda _f: [])(self.folder)):
             self._fetch_issues.append(Issue(path, "conflict copy"))
-        for path in sorted({p for p in by_path if RE_FILE.match(p)} | set(local)):
+        archived = {f"membership/{d}.jsonl" for d in self._prefixes}
+        for path in sorted({p for p in by_path if RE_FILE.match(p)} | set(local) | archived):
             meta = by_path.get(path)
             r: bytes | None = None
             if meta is not None:
@@ -275,6 +405,7 @@ class ListEngine:
                 self._remote[path] = (meta.rev, r)
             else:
                 self._remote.pop(path, None)
+            r = self._logical(path, r)
             loc = self.store.get(f"raw/{path}") or b""
             reason: str | None = None
             if r is None:
@@ -288,13 +419,15 @@ class ListEngine:
             self._eff[path] = loc
             if RE_FILE.match(path).group(2) == self.me.device.device_id:  # type: ignore[union-attr]
                 # § 10.3: the owner rewrites its own file from its local copy.
+                up = self._to_folder(path, loc)
                 if meta is not None:
-                    w = self.adapter.write(self.folder, path, loc, meta.rev)
+                    w = self.adapter.write(self.folder, path, up, meta.rev)
                 else:
-                    w = self.adapter.write(self.folder, path, loc, create_only=True)
-                self._remote[path] = (w.rev, loc)
+                    w = self.adapter.write(self.folder, path, up, create_only=True)
+                self._remote[path] = (w.rev, up)
                 self._paths.add(path)
                 self._repaired.append(path)
+        self._fetch_issues.extend(self._prefix_issues.values())
 
     def _load_members(self) -> None:
         seen: set[str] = set()
@@ -322,9 +455,197 @@ class ListEngine:
             if path not in seen:
                 del self._bad_members[path]
 
+    # ------------------------------------------------------------ archives (FORMAT.md § 8.7)
+    def _read_archives(self) -> None:
+        """Tentative keys and archives, until no new identity or key appears; then the archived prefixes."""
+        key_paths = sorted(p for p in self._paths if (m := RE_KEY.match(p)) and m.group(3) == self._my_id)
+        arch_paths = sorted(p for p in self._paths if RE_ARCHIVE.match(p))
+        for p in list(self._archives):
+            if p not in self._paths:
+                del self._archives[p]
+
+        def pub_of(mid: str) -> bytes | None:
+            ident = self._identity(mid)
+            return ident["ed25519_pub"] if ident else None
+
+        changed = True
+        while changed:
+            changed = False
+            for path in key_paths:
+                if path in self._tentative or path in self._bad_key_files:
+                    continue
+                m = RE_KEY.match(path)
+                epoch, kid = m.group(1), m.group(2)  # type: ignore[union-attr]
+                try:
+                    data = self.adapter.read(self.folder, path)
+                    key, by = unwrap_epoch_key(self.me.identity, data, self.list_id, epoch, kid, pub_of)
+                except UnknownWrapperError:
+                    continue
+                except Exception:  # noqa: BLE001 - never any detail about the secret
+                    self._bad_key_files.add(path)
+                    continue
+                self._tentative[path] = (epoch, kid, key, by)
+                changed = True
+            for path in arch_paths:
+                if path in self._archives or path in self._bad_archives:
+                    continue
+                m = RE_ARCHIVE.match(path)
+                epoch, kid, aid = m.group(1), m.group(2), m.group(3)  # type: ignore[union-attr]
+                key = next((t[2] for t in self._tentative.values() if t[0] == epoch and t[1] == kid), None)
+                if key is None:
+                    continue
+                try:
+                    self._archives[path] = self._parse_archive(
+                        self.adapter.read(self.folder, path), epoch, kid, aid, key
+                    )
+                    changed = True
+                except Exception:  # noqa: BLE001
+                    self._bad_archives.add(path)
+        self._unreadable_archives = any(p not in self._archives and p not in self._bad_archives for p in arch_paths)
+        self._prefixes = {}
+        self._prefix_issues = {}
+        cands: dict[str, list[bytes]] = {}
+        for p in sorted(self._archives):
+            for d, b in self._archives[p].membership.items():
+                cands.setdefault(d, []).append(b)
+        for d, bs in cands.items():
+            ordered = sorted(bs, key=lambda b: (-len(b), b))
+            longest = ordered[0]
+            if any(not longest.startswith(b) for b in ordered):
+                path = f"membership/{d}.jsonl"
+                self._prefix_issues[path] = Issue(path, "chain diverged")
+            self._prefixes[d] = longest
+
+    def _parse_archive(self, data: bytes, epoch: str, kid: str, aid: str, key: bytes) -> _Archive:
+        if archive_id(data) != aid:
+            raise ValueError(INVALID_ARCHIVE)
+        env = parse_canonical(data.decode())
+        if set(env) != {"ct", "epoch", "kid", "list_id", "nonce", "v"} or env["v"] != 3:
+            raise ValueError(INVALID_ARCHIVE)
+        if (
+            env["epoch"] != epoch
+            or env["kid"] != kid
+            or env["list_id"] != self.list_id
+            or not is_b64(env["nonce"], 24)
+            or not is_b64(env["ct"])
+        ):
+            raise ValueError(INVALID_ARCHIVE)
+        plain = parse_canonical(open_archive(key, env).decode())
+        if set(plain) != {"members", "membership", "v"} or plain["v"] != 3:
+            raise ValueError(INVALID_ARCHIVE)
+        if not isinstance(plain["members"], dict) or not isinstance(plain["membership"], dict):
+            raise ValueError(INVALID_ARCHIVE)
+        out = _Archive({}, {})
+        for mid, text in plain["members"].items():
+            if not isinstance(text, str):
+                raise ValueError(INVALID_ARCHIVE)
+            out.members[mid] = validate_member_doc(json.loads(text), mid)
+        for d, text in plain["membership"].items():
+            if not isinstance(text, str) or not RE_DEVICE.match(d) or not text.endswith("\n"):
+                raise ValueError(INVALID_ARCHIVE)
+            out.membership[d] = utf8(text)
+        return out
+
+    def _logical(self, path: str, folder: bytes | None) -> bytes | None:
+        """Effective remote content of a log or membership file: archived prefix ‖ folder content (§ 8.7)."""
+        m = RE_FILE.match(path)
+        a = self._prefixes.get(m.group(2)) if m and m.group(1) == "membership" else None
+        if not a:
+            return folder
+        if folder is None or a.startswith(folder):
+            return a
+        if folder.startswith(a):
+            return folder
+        first = _parsed(_lines(folder)[0]) if _lines(folder) else None
+        prev = first.get("prev") if isinstance(first, dict) else None
+        last = _lines(a)[-1] if _lines(a) else None
+        if prev is not None and last is not None and prev == sha256(last).hex():
+            return a + folder
+        self._prefix_issues[path] = Issue(path, "chain diverged")
+        return a
+
+    def _to_folder(self, path: str, loc: bytes) -> bytes:
+        """Bytes to upload for an own file: the local copy minus the archived prefix."""
+        m = RE_FILE.match(path)
+        a = self._prefixes.get(m.group(2)) if m and m.group(1) == "membership" else None
+        return loc[len(a) :] if a and loc.startswith(a) else loc
+
+    # ------------------------------------------------------------ v3 housekeeping (FORMAT.md § 6, § 8.7)
+    def _migrate(self) -> bool:
+        """After a sync: the owner upgrades a v2 list (with `auto_upgrade`); in v3 mode, every member replaces a
+        version 1 member document, and the owner archives and removes plaintext-bearing files. True if it wrote."""
+        me = self._my_id
+        member = me in self.ms.members
+        cur = self._node(self.ms.current)
+        key = self._write_key(cur.id) if cur else None
+        wrote = False
+        if (
+            self.auto_upgrade
+            and member
+            and cur is not None
+            and key is not None
+            and self.ms.owner == me
+            and self.manifest["v"] == 2
+            and not self.ms.upgraded
+        ):
+            self._append_membership(cur.id, {"op": "upgrade", "gen": self._gen})
+            wrote = True
+        if not self.v3:
+            return wrote
+        own = self._members.get(me)
+        if (own is not None and own[0]["v"] == 1) or (own is None and self._identity(me) is not None):
+            self._write_own_member_doc()
+            wrote = True
+        if member and cur is not None and key is not None and self.ms.owner == me and self._cleanup(cur.id, key):
+            wrote = True
+        return wrote
+
+    def _cleanup(self, epoch: str, key: bytes) -> bool:
+        """Archives the plaintext-bearing files under a key of the current epoch, then removes them (§ 8.7)."""
+        docs: list[tuple[str, str, str]] = []  # (member id or device id, rev, text)
+        for mid in sorted(self._members):
+            doc, meta = self._members[mid]
+            text = self.adapter.read(self.folder, meta.path).decode() if doc["v"] == 1 else ""
+            if text and (_parsed(text.encode()) or {}).get("v") == 1:  # not replaced since the listing
+                docs.append((mid, meta.rev, text))
+        logs: list[tuple[str, str, str]] = []
+        for path in sorted(self._remote):
+            m = RE_FILE.match(path)
+            rev, data = self._remote[path]
+            if m and m.group(1) == "membership" and _has_v2_line(data):
+                logs.append((m.group(2), rev, _completed(self._logical(path, data) or b"").decode()))
+        if not docs and not logs:
+            return False
+        plain = utf8(
+            canonicalize({"members": {d[0]: d[2] for d in docs}, "membership": {lg[0]: lg[2] for lg in logs}, "v": 3})
+        )
+        kid = key_id(key)
+        data = utf8(canonicalize(seal_archive(key, list_id=self.list_id, epoch=epoch, kid=kid, plain=plain)))
+        with contextlib.suppress(StorageExistsError):
+            self.adapter.write(self.folder, f"archive/{epoch}/{kid}/{archive_id(data)}.json", data, create_only=True)
+        paths = [(f"members/{d[0]}.json", d[1]) for d in docs] + [(f"membership/{lg[0]}.jsonl", lg[1]) for lg in logs]
+        for path, rev in paths:
+            # changed since it was read: the next sync archives it
+            with contextlib.suppress(StorageConflictError):
+                self.adapter.remove(self.folder, path, rev)
+        return True
+
+    def upgrade(self) -> bool:
+        """Owner only: puts a list created in v2 in v3 mode now (§ 8.7), then syncs (which runs the cleanup).
+
+        Returns False if the list already is in v3 mode. `auto_upgrade` does the same at the owner's sync.
+        """
+        cur = self._require_owner()
+        if self.manifest["v"] == 3 or self.ms.upgraded:
+            return False
+        self._append_membership(cur.id, {"op": "upgrade", "gen": self._gen})
+        self.sync()
+        return True
+
     def _device_owner(self, device_id: str) -> tuple[str, bytes] | None:
-        for mid, (doc, _) in self._members.items():
-            for d in doc["devices"]:
+        for mid in self._known_ids():
+            ident = self._identity(mid)
+            for d in ident["devices"] if ident else []:
                 if d["device_id"] == device_id:
                     return mid, from_b64(d["ed25519_pub"])
         return None
@@ -336,13 +657,14 @@ class ListEngine:
     def _recompute(self) -> None:
         """Recomputes membership, keys, accepted lines and the document from the effective file contents."""
         issues: list[Issue] = [Issue(p, b[1]) for p, b in self._bad_members.items()] + list(self._fetch_issues)
+        issues += [Issue(p, INVALID_ARCHIVE) for p in sorted(self._bad_archives) if p in self._paths]
         views: dict[str, _View] = {}
 
         def resolve(by: str) -> tuple[bytes, set[str]] | None:
-            m = self._members.get(by)
-            if m is None:
+            ident = self._identity(by)
+            if ident is None:
                 return None
-            return from_b64(m[0]["ed25519_pub"]), {d["device_id"] for d in m[0]["devices"]}
+            return ident["ed25519_pub"], {d["device_id"] for d in ident["devices"]}
 
         paths = sorted(self._eff)
         metas: list[EntryMeta] = []
@@ -352,7 +674,13 @@ class ListEngine:
             if kind != "membership":
                 continue
             data = self._eff[path]
-            r = validate_membership_file(data, initial_cursor("membership", self.list_id, device), device, resolve)
+            start = initial_cursor("membership", self.list_id, device)
+            if self._unreadable_archives and data:
+                # FORMAT.md § 8.7: a file continuing an archive this client cannot read waits, silently
+                first = _parsed(_lines(data)[0]) if _lines(data) else None
+                if not isinstance(first, dict) or first.get("prev") != start.prev:
+                    continue
+            r = validate_membership_file(data, start, device, resolve, self._entry_versions)
             if r.issue:
                 issues.append(Issue(path, r.issue[1], r.issue[0]))
             valid = data[: r.cursor.offset]
@@ -450,41 +778,50 @@ class ListEngine:
         self._issues = [uniq[k] for k in sorted(uniq)]
 
     def _load_keys(self) -> None:
-        for path in sorted(self._paths):
-            m = RE_KEY.match(path)
-            if not m or m.group(3) != self._my_id or path in self._bad_key_files:
-                continue
-            epoch, kid = m.group(1), m.group(2)
+        """Keeps the tentative keys whose wrapper is admitted and not excluded from the epoch (FORMAT.md § 7)."""
+        for path in sorted(self._tentative):
+            epoch, kid, key, by = self._tentative[path]
             node = self.ms.nodes.get(epoch)
-            if node is None or kid in self._keys.get(epoch, {}):
-                continue
-            try:
-                key, by = unwrap_epoch_key(
-                    self.me.identity,
-                    self.adapter.read(self.folder, path),
-                    self.list_id,
-                    epoch,
-                    kid,
-                    lambda mid: from_b64(self._members[mid][0]["ed25519_pub"]) if mid in self._members else None,
-                )
-            except Exception:  # noqa: BLE001 - never any detail about the secret
-                self._bad_key_files.add(path)
+            if node is None or path not in self._paths or kid in self._keys.get(epoch, {}):
                 continue
             if by not in self.ms.admitted or by in node.excluded:
                 continue  # the wrapper may be admitted by entries not read yet
             self._keys.setdefault(epoch, {})[kid] = key
 
-    def _declared_email(self, member_id: str) -> str:
+    def email_of(self, member_id: str) -> str:
+        """Best known email of a member, for display only (FORMAT.md § 6): declared in clear by a version 1
+        document, this client's own account, the access list (last check_access()) by account id, or the attested
+        writer of its document when the digest matches. Empty if unknown."""
+        ident = self._identity(member_id)
+        acct = next((a for a in ident["accounts"] if a["provider"] == self.adapter.provider), None) if ident else None
+        if acct is None:
+            return ""
+        if "email" in acct:
+            return acct["email"]
+        if member_id == self._my_id and self._my_account:
+            return self._my_account["email"]
+        hit = next((a.get("email") for a in self._access_all or [] if a["accountId"] == acct["account_id"]), None)
+        if hit:
+            return hit
         m = self._members.get(member_id)
-        acct = next((a for a in m[0]["accounts"] if a["provider"] == self.adapter.provider), None) if m else None
-        return acct["email"] if acct else ""
+        mb = m[1].modified_by if m else None
+        if (
+            mb
+            and mb.get("accountId") == acct["account_id"]
+            and mb.get("email")
+            and email_digest(self.list_id, mb["email"]) == acct["email_h"]
+        ):
+            return mb["email"]
+        return ""
+
+    _declared_email = email_of
 
     def report(self) -> SyncReport:
         pending = []
         for mid in sorted(self._members):
             if mid not in self.ms.members and mid not in self.ms.gone:
                 why = self._admissibility(mid)
-                pending.append(PendingMember(mid, why is None, why or "ok", self._declared_email(mid)))
+                pending.append(PendingMember(mid, why is None, why or "ok", self.email_of(mid)))
         return SyncReport(
             epoch=self.ms.current,
             heads=list(self.ms.heads),
@@ -494,6 +831,7 @@ class ListEngine:
             pending=pending,
             access_without_key=self._access_warnings,
             repaired=list(self._repaired),
+            format=3 if self.v3 else 2,
         )
 
     def check_access(self) -> list[dict[str, str]] | None:
@@ -501,13 +839,19 @@ class ListEngine:
         if not self.adapter.capabilities.access_list:
             self._access_warnings = None
             return None
-        known = {
-            a["account_id"]
-            for mid in self.ms.members
-            for a in (self._members[mid][0]["accounts"] if mid in self._members else [])
-            if a["provider"] == self.adapter.provider
-        }
-        self._access_warnings = [a for a in self.adapter.list_access(self.folder) if a["accountId"] not in known]
+        known = set()
+        for mid in self.ms.members:
+            ident = self._identity(mid)
+            known |= (
+                {a["account_id"] for a in ident["accounts"] if a["provider"] == self.adapter.provider}
+                if ident
+                else set()
+            )
+        access = self.adapter.list_access(self.folder)
+        self._access_all = access
+        if self._my_account is None:
+            self._my_account = self.adapter.account()
+        self._access_warnings = [a for a in access if a["accountId"] not in known]
         return self._access_warnings
 
     # ------------------------------------------------------------ own files
@@ -529,19 +873,23 @@ class ListEngine:
         raws = build(seq, prev)
         data = (v.data if v else b"") + utf8("".join(r + "\n" for r in raws))
         remote = self._remote.get(path)
+        up = self._to_folder(path, data)  # a file with an archived prefix holds only what follows it (§ 8.7)
         if remote:
-            meta = self.adapter.write(self.folder, path, data, remote[0])
+            meta = self.adapter.write(self.folder, path, up, remote[0])
         else:
-            meta = self.adapter.write(self.folder, path, data, create_only=True)
-        self._remote[path] = (meta.rev, data)
+            meta = self.adapter.write(self.folder, path, up, create_only=True)
+        self._remote[path] = (meta.rev, up)
         self._paths.add(path)
         self._eff[path] = data
         self._recompute()
         return raws
 
     def _append_membership(self, epoch: str, op: dict[str, Any]) -> str:
+        # v2 entries in a v2 list not upgraded yet (v2 clients reject v3 entries); the upgrade entry is always v3
+        v = 3 if op["op"] == "upgrade" or self.v3 else 2
+
         def build(seq: int, prev: str) -> list[str]:
-            entry = build_membership_entry(self.me.identity, seq=seq, prev=prev, ts=self.now(), epoch=epoch, op=op)
+            entry = build_membership_entry(self.me.identity, seq=seq, prev=prev, ts=self.now(), epoch=epoch, op=op, v=v)
             return [canonicalize(entry)]
 
         return self._append("membership", build)[0]
@@ -550,10 +898,10 @@ class ListEngine:
         kid = key_id(key)
         for mid in sorted(members):
             path = f"keys/{epoch}/{kid}/{mid}.age"
-            m = self._members.get(mid)
-            if m is None or path in self._paths:
+            ident = self._identity(mid)
+            if ident is None or path in self._paths:
                 continue
-            data = wrap_epoch_key(self.me.identity, mid, m[0]["age_recipient"], self.list_id, epoch, key)
+            data = wrap_epoch_key(self.me.identity, mid, ident["age_recipient"], self.list_id, epoch, key)
             with contextlib.suppress(StorageExistsError):  # same path = same key: already done
                 self.adapter.write(self.folder, path, data, create_only=True)
             self._paths.add(path)
@@ -598,8 +946,9 @@ class ListEngine:
         acct = next((a for a in doc["accounts"] if a["provider"] == self.adapter.provider), None)
         if acct is None:
             return "no account declared for this provider"
+        declared = digest_account(self.list_id, acct)["email_h"]
         if not any(
-            i["provider"] == self.adapter.provider and i["email"].lower() == acct["email"].lower()
+            i["provider"] == self.adapter.provider and invite_digest(self.list_id, i) == declared
             for i in self.ms.invites
         ):
             return "no valid invitation for this email"
@@ -612,7 +961,7 @@ class ListEngine:
         mb = meta.modified_by
         if not mb or mb.get("accountId") != acct["account_id"]:
             return "modifiedBy ≠ declared account"
-        if mb.get("email") is not None and mb["email"].lower() != acct["email"].lower():
+        if mb.get("email") is not None and email_digest(self.list_id, mb["email"]) != declared:
             return "modifiedBy.email ≠ declared email"
         return None
 
@@ -642,8 +991,8 @@ class ListEngine:
     def _membership_heads_of(self, member_id: str, skip: str | None = None) -> Heads:
         """Heads of the membership files of a member's devices (optionally all but one device)."""
         heads = self._heads_of("membership")
-        m = self._members.get(member_id)
-        devices = [d["device_id"] for d in m[0]["devices"]] if m else []
+        ident = self._identity(member_id)
+        devices = [d["device_id"] for d in ident["devices"]] if ident else []
         return {d: heads[d] for d in devices if d in heads and d != skip}
 
     def admit_pending(self, fingerprints: dict[str, str] | None = None) -> list[str]:
@@ -677,7 +1026,13 @@ class ListEngine:
     def invite(self, email: str) -> None:
         cur = self._require_current()
         self.adapter.share(self.folder, email)
-        self._append_membership(cur.id, {"op": "invite", "provider": self.adapter.provider, "email": email})
+        p = self.adapter.provider
+        if self.v3:
+            self._append_membership(
+                cur.id, {"op": "invite", "provider": p, "email_h": email_digest(self.list_id, email)}
+            )
+        else:
+            self._append_membership(cur.id, {"op": "invite", "provider": p, "email": email})
 
     def remove(self, member_id: str, rotate: bool = False) -> str | None:
         """Owner only. Removal = provider unshare + signed entry; no key changes (FORMAT.md § 8.3).
@@ -690,10 +1045,14 @@ class ListEngine:
             raise ValueError("the owner cannot remove itself: transfer ownership first")
         if member_id not in self.ms.members:
             raise ValueError("unknown or already removed member")
-        target = self._members.get(member_id)
-        for a in target[0]["accounts"] if target else []:
-            if a["provider"] == self.adapter.provider:
-                self.adapter.unshare(self.folder, a["email"])
+        ident = self._identity(member_id)
+        if ident and any(a["provider"] == self.adapter.provider for a in ident["accounts"]):
+            # version 2 documents carry no email: find it in the access list by account id
+            if not self.email_of(member_id) and self.adapter.capabilities.access_list:
+                self.check_access()
+            email = self.email_of(member_id)
+            if email:
+                self.adapter.unshare(self.folder, email)
         op = {"op": "remove", "gen": self._gen, "member": member_id, "seen": self._membership_heads_of(member_id)}
         self._append_membership(cur.id, op)
         return self.rotate() if rotate else None
@@ -704,8 +1063,8 @@ class ListEngine:
         log_heads = self._heads_of("log")
         cutoff: dict[str, Heads] = {}
         for mid in sorted(self.ms.gone):
-            m = self._members.get(mid)
-            devices = [d["device_id"] for d in m[0]["devices"]] if m else []
+            ident = self._identity(mid)
+            devices = [d["device_id"] for d in ident["devices"]] if ident else []
             cutoff[mid] = {d: log_heads[d] for d in devices if d in log_heads}
         raw = self._append_membership(cur.id, {"op": "rotate", "gen": self._gen, "cutoff": cutoff})
         epoch = rotate_epoch_id(self.list_id, cur.id, hash_line(raw))
@@ -749,10 +1108,9 @@ class ListEngine:
         return self._commit(self._require_current(), fn)
 
     def _commit(self, cur: EpochNode, fn: Callable[[pycrdt.Doc], Any]) -> bool:
-        ks = self._keys.get(cur.id) or {}
-        if not ks:
+        key = self._write_key(cur.id)
+        if key is None:
             raise PermissionError("key for the current epoch unavailable: cannot write")
-        key = ks[min(ks)]
         payload = capture_update(self.doc, fn)
         if payload is None:
             return False
@@ -802,13 +1160,13 @@ class ListEngine:
             raise ValueError("restore refused: not a log or membership file")
         loc = self.store.get(f"raw/{path}") or b""
         meta = next((m for m in self.adapter.list(self.folder, path.split("/")[0]) if m.path == path), None)
-        r = self.adapter.read(self.folder, path) if meta else b""
+        r = self._logical(path, self.adapter.read(self.folder, path) if meta else None) or b""
         if not (loc.startswith(r) and len(loc) > len(r)):
             raise ValueError("restore refused: the remote file is not a strict prefix of the local copy")
         if meta:
-            self.adapter.write(self.folder, path, loc, meta.rev)
+            self.adapter.write(self.folder, path, self._to_folder(path, loc), meta.rev)
         else:
-            self.adapter.write(self.folder, path, loc, create_only=True)
+            self.adapter.write(self.folder, path, self._to_folder(path, loc), create_only=True)
 
     # ------------------------------------------------------------ read
     def state(self) -> dict[str, Any]:
@@ -826,5 +1184,9 @@ class ListEngine:
         return decrypt_list_name(self.manifest, self._keys[self.ms.genesis][self.manifest["name"]["kid"]])
 
     def member_doc(self, member_id: str) -> dict[str, Any] | None:
+        """The member's document in the folder, else an archived one."""
         m = self._members.get(member_id)
-        return m[0] if m else None
+        if m:
+            return m[0]
+        docs = self._archived_docs(member_id)
+        return docs[0] if docs else None

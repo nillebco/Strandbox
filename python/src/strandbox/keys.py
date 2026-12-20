@@ -346,6 +346,13 @@ def wrap_epoch_key(
     return pyrage.encrypt(canonical_bytes(env), [pyrage.x25519.Recipient.from_str(recipient_age)])
 
 
+class UnknownWrapperError(ValueError):
+    """The envelope's signer is not known (yet): the key file may be read again later (FORMAT.md § 8.7)."""
+
+    def __init__(self) -> None:
+        super().__init__("unknown list-key envelope signer")
+
+
 def unwrap_epoch_key(
     me: MemberIdentity,
     data: bytes,
@@ -366,8 +373,12 @@ def unwrap_epoch_key(
     ):
         raise ValueError("inconsistent list-key envelope")
     by = env.get("by")
-    pub = resolve_pub(by) if isinstance(by, str) else None
-    if pub is None or not verify_object("listkey", env, pub, 2):
+    if not isinstance(by, str):
+        raise ValueError("invalid list-key envelope signature")
+    pub = resolve_pub(by)
+    if pub is None:
+        raise UnknownWrapperError()
+    if not verify_object("listkey", env, pub, 2):
         raise ValueError("invalid list-key envelope signature")
     key = from_b64(env["key"])
     if len(key) != KEY_LEN or key_id(key) != env["kid"]:

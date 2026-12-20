@@ -1,7 +1,10 @@
-/** Format v2 sync engine (FORMAT.md § 7–10). Generic over the Y.Doc: it never looks inside the application roots. */
+/** Format v2/v3 sync engine (FORMAT.md § 7–10). Generic over the Y.Doc: it never looks inside the application roots. */
 import {
+  type ArchiveEnvelope,
+  archiveId,
   canonicalize,
   type DeviceKey,
+  emailDigest,
   fromB64,
   fromUtf8,
   generateListKey,
@@ -12,13 +15,16 @@ import {
   mergeEpochId,
   newListId,
   newNtfyTopic,
+  openArchive,
   rotateEpochId,
+  sealArchive,
+  UnknownWrapperError,
   unwrapEpochKey,
   utf8,
   wrapEpochKey,
 } from "@strandbox/crypto";
 import * as Y from "yjs";
-import { hashLine } from "./jsonl.js";
+import { hasExactKeys, hashLine, isB64, parseCanonical, splitLines } from "./jsonl.js";
 import {
   buildCheckpointLine,
   buildOpLine,
@@ -38,8 +44,10 @@ import {
   buildMemberDoc,
   decryptListName,
   deviceEntry,
+  digestAccount,
   type ListManifest,
   type MemberAccount,
+  type MemberDevice,
   type MemberDoc,
   parseManifest,
   validateMemberDoc,
@@ -50,7 +58,9 @@ import {
   type Cutoff,
   computeMembership,
   type EntryMeta,
+  type EntryVersion,
   type EpochNode,
+  inviteDigest,
   type MembershipEntry,
   type MembershipOp,
   type MembershipState,
@@ -88,7 +98,10 @@ export interface PendingMember {
   memberId: string;
   admissible: boolean;
   reason: string;
-  /** As declared by the member for this provider; not verified on a storage without attestation. */
+  /**
+   * Best known email for display: declared in clear (version 1 document), or found through the access list or the
+   * attested writer (version 2 documents only declare a digest). Empty if unknown. Not verified without attestation.
+   */
   email: string;
 }
 export interface SyncReport {
@@ -104,6 +117,8 @@ export interface SyncReport {
   accessWithoutKey: AccountRef[] | null;
   /** Own files rewritten from the local copy during this sync. */
   repaired: string[];
+  /** 3 when the list is in v3 mode (no email in clear, FORMAT.md § 5), 2 for a v2 list not upgraded yet. */
+  format: 2 | 3;
 }
 export interface EngineOptions {
   now?: () => string;
@@ -116,6 +131,10 @@ export interface EngineOptions {
   deferWrites?: boolean;
   /** Maximum number of concurrent downloads during a sync (default 6). */
   concurrency?: number;
+  /** The owner's client upgrades a v2 list to v3 mode at its sync (FORMAT.md § 8.7). Default false. */
+  autoUpgrade?: boolean;
+  /** Format of a list made by `create` (default 3). 2 makes the lists v2 clients made, for upgrade tests only. */
+  createVersion?: 2 | 3;
 }
 interface FileView {
   path: string;
@@ -138,9 +157,33 @@ const startsWith = (a: Uint8Array, prefix: Uint8Array) => a.length >= prefix.len
 const RE_FILE = /^(log|membership)\/(d_[a-z2-7]+)\.jsonl$/;
 const RE_KEY = /^keys\/(e_[a-z2-7]{32})\/(k_[a-z2-7]{16})\/([a-z2-7]+)\.age$/;
 const RE_MEMBER = /^members\/[a-z2-7]+\.json$/;
+const RE_ARCHIVE = /^archive\/(e_[a-z2-7]{32})\/(k_[a-z2-7]{16})\/(a_[a-z2-7]{26})\.json$/;
+/** Issue reason of an archive that fails validation (identical in TypeScript and Python). */
+export const INVALID_ARCHIVE = "invalid archive";
 const EMPTY = new Uint8Array(0);
 const NL = 10;
 const countLines = (b: Uint8Array) => b.reduce((n, x) => (x === NL ? n + 1 : n), 0);
+const parsedLines = (b: Uint8Array): unknown[] =>
+  splitLines(b).lines.map((l) => {
+    try {
+      return JSON.parse(l.raw) as unknown;
+    } catch {
+      return null;
+    }
+  });
+/** Does a membership file hold an entry of version 2 (which may carry an email in clear)? */
+const hasV2Line = (b: Uint8Array) => parsedLines(b).some((o) => (o as { v?: unknown } | null)?.v === 2);
+/** Line hash of the last complete line. */
+const lastLineHash = (b: Uint8Array): string | null => {
+  const last = splitLines(b).lines.at(-1);
+  return last ? hashLine(last.raw) : null;
+};
+/** Completed lines only (up to the last "\n"). */
+const completed = (b: Uint8Array) => b.subarray(0, b.lastIndexOf(NL) + 1);
+interface Archive {
+  members: Map<string, MemberDoc>;
+  membership: Map<string, Uint8Array>;
+}
 
 /** Runs `fn` on every item with at most `n` calls in flight. */
 async function pool<T>(items: T[], n: number, fn: (item: T) => Promise<void>): Promise<void> {
@@ -189,6 +232,19 @@ export class ListEngine {
   private issues: Issue[] = [];
   private repaired: string[] = [];
   private accessWarnings: AccountRef[] | null = [];
+  private readonly autoUpgrade: boolean;
+  /** Every valid key envelope addressed to this member, by path, before the state is known (FORMAT.md § 8.7). */
+  private tentative = new Map<string, { epoch: string; kid: string; key: Uint8Array; by: string }>();
+  private archives = new Map<string, Archive>();
+  private badArchives = new Set<string>();
+  /** Longest archived prefix of each device's membership file. */
+  private prefixes = new Map<string, Uint8Array>();
+  private prefixIssues = new Map<string, Issue>();
+  /** Some archive cannot be decrypted with the keys held (an invitee before admission). */
+  private unreadableArchives = false;
+  /** Full access list from the last checkAccess(), to show emails (FORMAT.md § 6). */
+  private accessAll: AccountRef[] | null = null;
+  private myAccount: { accountId: string; email: string } | null = null;
 
   private constructor(
     readonly adapter: StorageAdapter,
@@ -202,6 +258,7 @@ export class ListEngine {
     this.now = opts.now ?? isoNow;
     this.deferWrites = opts.deferWrites ?? false;
     this.concurrency = opts.concurrency ?? 6;
+    this.autoUpgrade = opts.autoUpgrade ?? false;
     if (!adapter.capabilities.accessList) this.accessWarnings = null;
   }
 
@@ -225,6 +282,43 @@ export class ListEngine {
   private node(id: string | null): EpochNode | undefined {
     return id ? this.ms.nodes.get(id) : undefined;
   }
+  /** v3 mode (FORMAT.md § 5): no email in clear is written. */
+  get v3(): boolean {
+    return this.manifest.v === 3 || (this.ms?.upgraded ?? false) || [...this.paths].some((p) => RE_ARCHIVE.test(p));
+  }
+  private get entryVersions(): readonly EntryVersion[] {
+    return this.manifest.v === 3 ? [3] : [2, 3];
+  }
+  private archivedDocs(id: string): MemberDoc[] {
+    return [...this.archives.keys()]
+      .sort()
+      .map((p) => this.archives.get(p)?.members.get(id))
+      .filter((d): d is MemberDoc => d !== undefined);
+  }
+  /** A member's identity: its folder document, else an archived one; devices of all its documents (FORMAT.md § 8.7). */
+  private identity(id: string): { edPub: Uint8Array; ageRecipient: string; devices: MemberDevice[]; accounts: MemberAccount[] } | null {
+    const folder = this.members.get(id)?.doc;
+    const docs = folder ? [folder, ...this.archivedDocs(id)] : this.archivedDocs(id);
+    const first = docs[0];
+    if (!first) return null;
+    const devices = new Map<string, MemberDevice>();
+    for (const d of docs) for (const dv of d.devices) if (!devices.has(dv.device_id)) devices.set(dv.device_id, dv);
+    return {
+      edPub: fromB64(first.ed25519_pub),
+      ageRecipient: first.age_recipient,
+      devices: [...devices.values()],
+      accounts: first.accounts,
+    };
+  }
+  private knownIds(): string[] {
+    const ids = new Set(this.members.keys());
+    for (const a of this.archives.values()) for (const id of a.members.keys()) ids.add(id);
+    return [...ids].sort();
+  }
+  /** Lowest key id of an epoch among the keys held (FORMAT.md § 7). */
+  private writeKey(epoch: string): Uint8Array | undefined {
+    return [...(this.keys.get(epoch) ?? [])].sort(([a], [b]) => (a < b ? -1 : 1))[0]?.[1];
+  }
 
   // ------------------------------------------------------------------ create / open
 
@@ -234,7 +328,7 @@ export class ListEngine {
     const listId = newListId();
     const genesis = genesisEpochId(listId);
     const key = generateListKey();
-    e.manifest = buildManifest(me.identity, listId, e.now(), name, key, app);
+    e.manifest = buildManifest(me.identity, listId, e.now(), name, key, app, undefined, opts.createVersion ?? 3);
     const manifestBytes = enc(e.manifest);
     const keyPath = `keys/${genesis}/${keyId(key)}/${me.identity.memberId}.age`;
     const keyBytes = await wrapEpochKey(me.identity, me.identity, listId, genesis, key);
@@ -309,19 +403,31 @@ export class ListEngine {
   }
 
   /** Writes members/<me>.json (adding this device); returns its listing entry. */
+  /**
+   * In v3 mode the document is of version 2 (digests); a version 1 document is removed first and created again, never
+   * overwritten in place (the provider's revision history would keep the email, FORMAT.md § 6).
+   */
   private async writeOwnMemberDoc(): Promise<FileMeta> {
     const acct = await this.adapter.account();
+    this.myAccount = acct;
     const existing = this.members.get(this.myId);
-    const accounts: MemberAccount[] = [
+    const v3 = this.v3;
+    let accounts: MemberAccount[] = [
       { provider: this.adapter.provider, account_id: acct.accountId, email: acct.email },
       ...(this.me.extraAccounts ?? []).filter((a) => a.provider !== this.adapter.provider),
     ];
-    const devices = existing ? [...existing.doc.devices] : [];
+    if (v3) accounts = accounts.map((a) => digestAccount(this.listId, a));
+    const devices = [...(this.identity(this.myId)?.devices ?? [])];
     if (!devices.some((d) => d.device_id === this.me.device.deviceId)) devices.push(deviceEntry(this.me.device, this.now()));
-    const doc = buildMemberDoc(this.me.identity, accounts, devices);
+    const doc = buildMemberDoc(this.me.identity, accounts, devices, v3 ? 2 : 1);
     const path = `members/${this.myId}.json`;
     const bytes = enc(doc);
-    const meta = await this.adapter.write(this.folder, path, bytes, existing ? { ifRev: existing.meta.rev } : CREATE_ONLY);
+    let cond: { ifRev: string } | typeof CREATE_ONLY = existing ? { ifRev: existing.meta.rev } : CREATE_ONLY;
+    if (existing && v3 && existing.doc.v === 1) {
+      await this.adapter.remove(this.folder, path, { ifRev: existing.meta.rev });
+      cond = CREATE_ONLY;
+    }
+    const meta = await this.adapter.write(this.folder, path, bytes, cond);
     await this.cacheFile(path, meta.rev, bytes);
     return meta;
   }
@@ -378,7 +484,7 @@ export class ListEngine {
 
   /** Files the engine downloads: member documents, log and membership files, key files addressed to this member. */
   private wanted(path: string): boolean {
-    return RE_MEMBER.test(path) || RE_FILE.test(path) || RE_KEY.exec(path)?.[3] === this.myId;
+    return RE_MEMBER.test(path) || RE_FILE.test(path) || RE_ARCHIVE.test(path) || RE_KEY.exec(path)?.[3] === this.myId;
   }
 
   private async ackedOf(path: string): Promise<number | undefined> {
@@ -412,9 +518,13 @@ export class ListEngine {
    * then flushes own files: pending lines and repairs (FORMAT.md § 10.3).
    */
   async sync(): Promise<SyncReport> {
-    const snap = await this.download();
-    await this.exclusive(() => this.apply(snap.listing, snap.conflicts));
-    await this.flush();
+    // v3 housekeeping (own member document, upgrade, cleanup) changes the folder: read it again after it
+    for (let round = 0; round < 3; round++) {
+      const snap = await this.download();
+      await this.exclusive(() => this.apply(snap.listing, snap.conflicts));
+      await this.flush();
+      if (!(await this.migrate())) break;
+    }
     return this.report();
   }
 
@@ -436,19 +546,22 @@ export class ListEngine {
     this.conflicts = conflicts;
     this.paths = new Set(listing.map((m) => m.path));
     this.loadMembers();
-    const creator = this.members.get(this.manifest.creator);
-    if (!creator) throw new Error("list.json: creator's member document not found");
-    if (!verifyManifest(this.manifest, fromB64(creator.doc.ed25519_pub))) throw new Error("list.json: invalid signature");
+    await this.readArchives();
+    const creator = this.identity(this.manifest.creator);
+    // FORMAT.md § 8.7: a client that cannot read the archives may not see the creator's document yet
+    if (!creator && !this.unreadableArchives) throw new Error("list.json: creator's member document not found");
+    if (creator && !verifyManifest(this.manifest, creator.edPub)) throw new Error("list.json: invalid signature");
 
     const listed = new Set(listing.map((m) => m.path).filter((p) => RE_FILE.test(p)));
     const local = (await this.store.keys("raw/")).map((k) => k.slice(4));
-    const all = [...new Set([...listed, ...local])].sort();
+    const archived = [...this.prefixes.keys()].map((d) => `membership/${d}.jsonl`);
+    const all = [...new Set([...listed, ...local, ...archived])].sort();
     this.fetchIssues = conflicts.map((path) => ({ path, reason: "conflict copy" }));
     this.repaired = [];
     this.repairDue.clear();
     for (const path of all) {
       if (!listed.has(path)) this.files.delete(path);
-      const r = listed.has(path) ? (this.files.get(path)?.bytes ?? null) : null;
+      const r = this.logical(path, listed.has(path) ? (this.files.get(path)?.bytes ?? null) : null);
       const l = (await this.store.get(`raw/${path}`)) ?? EMPTY;
       const own = (RE_FILE.exec(path) as RegExpExecArray)[2] === this.me.device.deviceId;
       // own files: lines beyond what the storage is known to hold are pending, not truncated (proposal 0004)
@@ -466,6 +579,7 @@ export class ListEngine {
       this.fetchIssues.push({ path, reason });
       if (own) this.repairDue.add(path); // § 10.3: the owner rewrites its own file from its local copy (at the flush)
     }
+    this.fetchIssues.push(...this.prefixIssues.values());
     await this.saveListing();
     await this.recompute();
   }
@@ -496,6 +610,195 @@ export class ListEngine {
     for (const path of [...this.badMembers.keys()]) if (!seen.has(path)) this.badMembers.delete(path);
   }
 
+  // ------------------------------------------------------------------ archives (FORMAT.md § 8.7)
+
+  /** Tentative keys and archives, until no new identity or key appears; then the archived prefixes. */
+  private async readArchives(): Promise<void> {
+    const keyPaths = [...this.paths].filter((p) => RE_KEY.exec(p)?.[3] === this.myId).sort();
+    const archPaths = [...this.paths].filter((p) => RE_ARCHIVE.test(p)).sort();
+    for (const p of [...this.archives.keys()]) if (!this.paths.has(p)) this.archives.delete(p);
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (const path of keyPaths) {
+        const file = this.files.get(path);
+        if (this.tentative.has(path) || this.badKeyFiles.has(path) || !file) continue;
+        const [, epoch, kid] = RE_KEY.exec(path) as unknown as [string, string, string];
+        try {
+          const { key, by } = await unwrapEpochKey(
+            this.me.identity,
+            file.bytes,
+            { listId: this.listId, epoch, kid },
+            (id) => this.identity(id)?.edPub ?? null,
+          );
+          this.tentative.set(path, { epoch, kid, key, by });
+          changed = true;
+        } catch (e) {
+          if (!(e instanceof UnknownWrapperError)) this.badKeyFiles.add(path); // never any detail about the secret
+        }
+      }
+      for (const path of archPaths) {
+        const file = this.files.get(path);
+        if (this.archives.has(path) || this.badArchives.has(path) || !file) continue;
+        const [, epoch, kid, aid] = RE_ARCHIVE.exec(path) as unknown as [string, string, string, string];
+        const key = [...this.tentative.values()].find((t) => t.epoch === epoch && t.kid === kid)?.key;
+        if (!key) continue;
+        try {
+          this.archives.set(path, this.parseArchive(file.bytes, epoch, kid, aid, key));
+          changed = true;
+        } catch {
+          this.badArchives.add(path);
+        }
+      }
+    }
+    this.unreadableArchives = archPaths.some((p) => !this.archives.has(p) && !this.badArchives.has(p));
+    this.prefixes.clear();
+    this.prefixIssues.clear();
+    const cands = new Map<string, Uint8Array[]>();
+    for (const p of [...this.archives.keys()].sort())
+      for (const [d, b] of (this.archives.get(p) as Archive).membership) cands.set(d, [...(cands.get(d) ?? []), b]);
+    for (const [d, bs] of cands) {
+      const cmpBytes = (a: Uint8Array, b: Uint8Array) => {
+        for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return (a[i] as number) - (b[i] as number);
+        return a.length - b.length;
+      };
+      const sorted = [...bs].sort((a, b) => b.length - a.length || cmpBytes(a, b));
+      const longest = sorted[0] as Uint8Array;
+      if (sorted.some((b) => !startsWith(longest, b)))
+        this.prefixIssues.set(`membership/${d}.jsonl`, { path: `membership/${d}.jsonl`, reason: "chain diverged" });
+      this.prefixes.set(d, longest);
+    }
+  }
+
+  private parseArchive(bytes: Uint8Array, epoch: string, kid: string, aid: string, key: Uint8Array): Archive {
+    if (archiveId(bytes) !== aid) throw new Error(INVALID_ARCHIVE);
+    const env = parseCanonical(fromUtf8(bytes));
+    if (!hasExactKeys(env, ["ct", "epoch", "kid", "list_id", "nonce", "v"]) || env.v !== 3) throw new Error(INVALID_ARCHIVE);
+    if (env.epoch !== epoch || env.kid !== kid || env.list_id !== this.listId || !isB64(env.nonce, 24) || !isB64(env.ct))
+      throw new Error(INVALID_ARCHIVE);
+    const plain = parseCanonical(fromUtf8(openArchive(key, env as unknown as ArchiveEnvelope)));
+    if (!hasExactKeys(plain, ["members", "membership", "v"]) || plain.v !== 3) throw new Error(INVALID_ARCHIVE);
+    const isMap = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
+    if (!isMap(plain.members) || !isMap(plain.membership)) throw new Error(INVALID_ARCHIVE);
+    const out: Archive = { members: new Map(), membership: new Map() };
+    for (const [id, text] of Object.entries(plain.members)) {
+      if (typeof text !== "string") throw new Error(INVALID_ARCHIVE);
+      out.members.set(id, validateMemberDoc(JSON.parse(text), id));
+    }
+    for (const [d, text] of Object.entries(plain.membership)) {
+      if (typeof text !== "string" || !/^d_[a-z2-7]+$/.test(d) || !text.endsWith("\n")) throw new Error(INVALID_ARCHIVE);
+      out.membership.set(d, utf8(text));
+    }
+    return out;
+  }
+
+  /** Effective remote content of a log or membership file: archived prefix ‖ folder content (FORMAT.md § 8.7). */
+  private logical(path: string, folder: Uint8Array | null): Uint8Array | null {
+    const m = RE_FILE.exec(path);
+    const a = m?.[1] === "membership" ? this.prefixes.get(m[2] as string) : undefined;
+    if (!a) return folder;
+    if (folder === null || startsWith(a, folder)) return a;
+    if (startsWith(folder, a)) return folder;
+    const first = splitLines(folder).lines[0]?.raw;
+    let prev: unknown = null;
+    try {
+      prev = first === undefined ? null : (JSON.parse(first) as { prev?: unknown }).prev;
+    } catch {
+      prev = null;
+    }
+    if (prev !== null && prev === lastLineHash(a)) return cat(a, folder);
+    this.prefixIssues.set(path, { path, reason: "chain diverged" });
+    return a;
+  }
+  /** Bytes to upload for an own file: the local copy minus the archived prefix. */
+  private toFolder(path: string, l: Uint8Array): Uint8Array {
+    const m = RE_FILE.exec(path);
+    const a = m?.[1] === "membership" ? this.prefixes.get(m[2] as string) : undefined;
+    return a && startsWith(l, a) ? l.subarray(a.length) : l;
+  }
+
+  // ------------------------------------------------------------------ v3 housekeeping (FORMAT.md § 6, § 8.7)
+
+  /**
+   * After a sync: the owner upgrades a v2 list (with `autoUpgrade`); in v3 mode, every member replaces a version 1
+   * member document, and the owner archives and removes plaintext-bearing files. Returns true if it wrote anything.
+   */
+  private async migrate(): Promise<boolean> {
+    const me = this.myId;
+    const member = this.ms.members.has(me);
+    const cur = this.node(this.ms.current);
+    const key = cur ? this.writeKey(cur.id) : undefined;
+    let wrote = false;
+    if (this.autoUpgrade && member && cur && key && this.ms.owner === me && this.manifest.v === 2 && !this.ms.upgraded) {
+      await this.appendMembership(cur.id, { op: "upgrade", gen: this.gen });
+      wrote = true;
+    }
+    if (!this.v3) return wrote;
+    const own = this.members.get(me);
+    if ((own && own.doc.v === 1) || (!own && this.identity(me))) {
+      await this.writeOwnMemberDoc();
+      wrote = true;
+    }
+    if (member && cur && key && this.ms.owner === me && (await this.cleanup(cur.id, key))) wrote = true;
+    return wrote;
+  }
+
+  /** Archives the plaintext-bearing files under a key of the current epoch, then removes them (FORMAT.md § 8.7). */
+  private async cleanup(epoch: string, key: Uint8Array): Promise<boolean> {
+    const docs: { id: string; meta: FileMeta; text: string }[] = [];
+    for (const [id, m] of [...this.members].sort(([a], [b]) => (a < b ? -1 : 1))) {
+      const f = this.files.get(m.meta.path);
+      // the cached bytes may already be a replacement written by this client since the listing
+      if (m.doc.v === 1 && f && (parsedLines(f.bytes)[0] as { v?: unknown } | null)?.v === 1)
+        docs.push({ id, meta: m.meta, text: fromUtf8(f.bytes) });
+    }
+    const logs: { device: string; meta: FileMeta; text: string }[] = [];
+    for (const meta of this.listing) {
+      const m = RE_FILE.exec(meta.path);
+      const f = this.files.get(meta.path);
+      if (m?.[1] !== "membership" || !f || !hasV2Line(f.bytes)) continue;
+      const l = completed(this.logical(meta.path, f.bytes) as Uint8Array);
+      logs.push({ device: m[2] as string, meta, text: fromUtf8(l) });
+    }
+    if (!docs.length && !logs.length) return false;
+    const plain = utf8(
+      canonicalize({
+        members: Object.fromEntries(docs.map((d) => [d.id, d.text])),
+        membership: Object.fromEntries(logs.map((l) => [l.device, l.text])),
+        v: 3,
+      }),
+    );
+    const kid = keyId(key);
+    const bytes = utf8(canonicalize(sealArchive(key, { listId: this.listId, epoch, kid }, plain)));
+    const path = `archive/${epoch}/${kid}/${archiveId(bytes)}.json`;
+    try {
+      const meta = await this.adapter.write(this.folder, path, bytes, CREATE_ONLY);
+      await this.cacheFile(path, meta.rev, bytes);
+      await this.noteWritten(meta);
+    } catch (e) {
+      if (!(e instanceof StorageExistsError)) throw e;
+    }
+    for (const { meta } of [...docs, ...logs]) {
+      try {
+        await this.adapter.remove(this.folder, meta.path, { ifRev: meta.rev });
+      } catch (e) {
+        if (!(e instanceof StorageConflictError)) throw e; // changed since it was read: the next sync archives it
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Owner only: puts a list created in v2 in v3 mode now (FORMAT.md § 8.7), then syncs (which runs the cleanup).
+   * Returns false if the list already is in v3 mode. `autoUpgrade` does the same at the owner's sync.
+   */
+  async upgrade(): Promise<boolean> {
+    const cur = await this.requireOwner();
+    if (this.manifest.v === 3 || this.ms.upgraded) return false;
+    await this.appendMembership(cur.id, { op: "upgrade", gen: this.gen });
+    await this.sync();
+    return true;
+  }
+
   // ------------------------------------------------------------------ flush (proposal 0004)
 
   /**
@@ -514,29 +817,33 @@ export class ListEngine {
   private async flushFile(path: string): Promise<number> {
     const l = (await this.store.get(`raw/${path}`)) ?? EMPTY;
     const known = this.files.get(path);
+    const knownLogical = this.logical(path, known?.bytes ?? null);
     // nothing to upload when the storage already holds the whole local copy (extra remote lines, valid or not, are
     // the sync's business: adopted, or reported and ignored)
-    if (!l.length || (known && startsWith(known.bytes, l))) return 0;
-    let before = known?.bytes ?? EMPTY;
+    if (!l.length || (knownLogical && startsWith(knownLogical, l))) return 0;
+    let before = knownLogical ?? EMPTY;
+    // a membership file with an archived prefix holds only what follows it (FORMAT.md § 8.7)
+    const up = this.toFolder(path, l);
     let meta: FileMeta;
     try {
-      meta = await this.adapter.write(this.folder, path, l, known ? { ifRev: known.rev } : CREATE_ONLY);
+      meta = await this.adapter.write(this.folder, path, up, known ? { ifRev: known.rev } : CREATE_ONLY);
     } catch (e) {
       if (!(e instanceof StorageConflictError)) throw e;
       // our view of the file is stale: typically an earlier upload landed but its response was lost
       const fresh = (await this.adapter.list(this.folder, path.split("/")[0] as string)).find((m) => m.path === path);
       const r = fresh ? await this.adapter.read({ folder: this.folder, path }) : null;
-      if (fresh && r && startsWith(r, l)) {
+      const rl = this.logical(path, r);
+      if (fresh && r && rl && startsWith(rl, l)) {
         await this.cacheFile(path, fresh.rev, r);
         await this.noteWritten(fresh);
         await this.setAcked(path, l.length);
         this.repairDue.delete(path);
         return 0;
       }
-      before = r && startsWith(l, r) ? r : EMPTY;
-      meta = await this.adapter.write(this.folder, path, l, fresh ? { ifRev: fresh.rev } : CREATE_ONLY);
+      before = rl && startsWith(l, rl) ? rl : EMPTY;
+      meta = await this.adapter.write(this.folder, path, up, fresh ? { ifRev: fresh.rev } : CREATE_ONLY);
     }
-    await this.cacheFile(path, meta.rev, l);
+    await this.cacheFile(path, meta.rev, up);
     await this.noteWritten(meta);
     await this.setAcked(path, Math.max(l.length, this.acked.get(path) ?? 0));
     if (this.repairDue.delete(path)) this.repaired.push(path);
@@ -544,8 +851,8 @@ export class ListEngine {
   }
 
   private deviceOwner(deviceId: string): { memberId: string; pub: Uint8Array } | null {
-    for (const [memberId, { doc }] of this.members) {
-      const d = doc.devices.find((x) => x.device_id === deviceId);
+    for (const memberId of this.knownIds()) {
+      const d = this.identity(memberId)?.devices.find((x) => x.device_id === deviceId);
       if (d) return { memberId, pub: fromB64(d.ed25519_pub) };
     }
     return null;
@@ -558,11 +865,15 @@ export class ListEngine {
 
   /** Recomputes membership, keys, accepted lines and the document from the effective file contents. No listing. */
   private async recompute(): Promise<void> {
-    const issues: Issue[] = [...this.memberIssues, ...this.fetchIssues];
+    const issues: Issue[] = [
+      ...this.memberIssues,
+      ...this.fetchIssues,
+      ...[...this.badArchives].filter((p) => this.paths.has(p)).map((path) => ({ path, reason: INVALID_ARCHIVE })),
+    ];
     const views = new Map<string, FileView>();
     const resolve = (by: string) => {
-      const m = this.members.get(by);
-      return m ? { edPub: fromB64(m.doc.ed25519_pub), deviceIds: new Set(m.doc.devices.map((d) => d.device_id)) } : null;
+      const m = this.identity(by);
+      return m ? { edPub: m.edPub, deviceIds: new Set(m.devices.map((d) => d.device_id)) } : null;
     };
     const paths = [...this.eff.keys()].sort();
     const metas: EntryMeta[] = [];
@@ -571,7 +882,13 @@ export class ListEngine {
       const [, kind, device] = RE_FILE.exec(path) as unknown as [string, "log" | "membership", string];
       if (kind !== "membership") continue;
       const bytes = this.eff.get(path) as Uint8Array;
-      const r = validateMembershipFile(bytes, initialCursor("membership", this.listId, device), device, resolve);
+      const start = initialCursor("membership", this.listId, device);
+      if (this.unreadableArchives && bytes.length) {
+        // FORMAT.md § 8.7: a file continuing an archive this client cannot read waits, silently
+        const first = parsedLines(bytes)[0] as { prev?: unknown } | null | undefined;
+        if (first?.prev !== start.prev) continue;
+      }
+      const r = validateMembershipFile(bytes, start, device, resolve, this.entryVersions);
       if (r.issue) issues.push({ path, ...r.issue });
       const valid = bytes.subarray(0, r.cursor.offset);
       await this.keepLocal(path, valid);
@@ -585,7 +902,7 @@ export class ListEngine {
     this.ms = computeMembership(this.listId, this.manifest.creator, metas);
     for (const x of this.ms.rejected)
       issues.push({ path: `membership/${x.meta.device}.jsonl`, line: lineOf.get(x.meta) as number, reason: x.reason });
-    await this.loadKeys();
+    this.loadKeys();
 
     const accepted: { id: string; payload: Uint8Array }[] = [];
     const checkpoints: CheckpointLine[] = [];
@@ -667,24 +984,14 @@ export class ListEngine {
     this.issues = [...unique.values()].sort((a, b) => cmp(a.path, b.path) || (a.line ?? 0) - (b.line ?? 0) || cmp(a.reason, b.reason));
   }
 
-  private async loadKeys() {
-    for (const path of [...this.paths].sort()) {
-      const m = RE_KEY.exec(path);
-      if (!m || m[3] !== this.myId || this.badKeyFiles.has(path)) continue;
-      const [, epoch, kid] = m as unknown as [string, string, string];
-      const node = this.ms.nodes.get(epoch);
-      const file = this.files.get(path); // downloaded by download(); never read here, so that this works offline
-      if (!node || !file || this.keys.get(epoch)?.has(kid)) continue;
-      try {
-        const { key, by } = await unwrapEpochKey(this.me.identity, file.bytes, { listId: this.listId, epoch, kid }, (id) => {
-          const d = this.members.get(id);
-          return d ? fromB64(d.doc.ed25519_pub) : null;
-        });
-        if (!this.ms.admitted.has(by) || node.excluded.has(by)) continue; // the wrapper may be admitted by entries not read yet
-        this.keys.set(epoch, new Map([...(this.keys.get(epoch) ?? []), [kid, key]]));
-      } catch {
-        this.badKeyFiles.add(path); // never any detail about the secret
-      }
+  /** Keeps the tentative keys whose wrapper is admitted and not excluded from the epoch (FORMAT.md § 7). */
+  private loadKeys() {
+    for (const path of [...this.tentative.keys()].sort()) {
+      const t = this.tentative.get(path);
+      const node = t ? this.ms.nodes.get(t.epoch) : undefined;
+      if (!t || !node || !this.paths.has(path) || this.keys.get(t.epoch)?.has(t.kid)) continue;
+      if (!this.ms.admitted.has(t.by) || node.excluded.has(t.by)) continue; // the wrapper may be admitted by entries not read yet
+      this.keys.set(t.epoch, new Map([...(this.keys.get(t.epoch) ?? []), [t.kid, t.key]]));
     }
   }
 
@@ -694,8 +1001,7 @@ export class ListEngine {
     for (const id of [...this.members.keys()].sort())
       if (!this.ms.members.has(id) && !this.ms.gone.has(id)) {
         const why = this.admissibility(id);
-        const email = this.members.get(id)?.doc.accounts.find((a) => a.provider === this.adapter.provider)?.email ?? "";
-        pending.push({ memberId: id, admissible: why === null, reason: why ?? "ok", email });
+        pending.push({ memberId: id, admissible: why === null, reason: why ?? "ok", email: this.emailOf(id) });
       }
     return {
       epoch: this.ms.current,
@@ -706,7 +1012,25 @@ export class ListEngine {
       pending,
       accessWithoutKey: this.accessWarnings,
       repaired: [...this.repaired],
+      format: this.v3 ? 3 : 2,
     };
+  }
+
+  /**
+   * Best known email of a member, for display only (FORMAT.md § 6): declared in clear by a version 1 document, this
+   * client's own account, the provider's access list (from the last checkAccess()) by account id, or the attested
+   * writer of its document when the digest matches. Empty if unknown.
+   */
+  emailOf(memberId: string): string {
+    const acct = this.identity(memberId)?.accounts.find((a) => a.provider === this.adapter.provider);
+    if (!acct) return "";
+    if ("email" in acct) return acct.email;
+    if (memberId === this.myId && this.myAccount) return this.myAccount.email;
+    const hit = this.accessAll?.find((a) => a.accountId === acct.account_id)?.email;
+    if (hit) return hit;
+    const mb = this.members.get(memberId)?.meta.modifiedBy;
+    if (mb?.accountId === acct.account_id && mb.email && emailDigest(this.listId, mb.email) === acct.email_h) return mb.email;
+    return "";
   }
 
   /** Compares listAccess() with the accounts declared by active members for this provider. */
@@ -716,9 +1040,11 @@ export class ListEngine {
       return null;
     }
     const access = await this.adapter.listAccess(this.folder);
+    this.accessAll = access;
+    this.myAccount ??= await this.adapter.account();
     const known = new Set<string>();
     for (const id of this.ms.members)
-      for (const a of this.members.get(id)?.doc.accounts ?? []) if (a.provider === this.adapter.provider) known.add(a.account_id);
+      for (const a of this.identity(id)?.accounts ?? []) if (a.provider === this.adapter.provider) known.add(a.account_id);
     this.accessWarnings = access.filter((a) => !known.has(a.accountId));
     return this.accessWarnings;
   }
@@ -747,7 +1073,8 @@ export class ListEngine {
       const out = build((last?.line.seq ?? 0) + 1, last?.hash ?? genesisPrev(kind, this.listId, this.me.device.deviceId));
       const base = v?.bytes ?? EMPTY;
       const bytes = cat(base, utf8(out.map((r) => `${r}\n`).join("")));
-      if ((await this.ackedOf(path)) === undefined) await this.setAcked(path, this.files.get(path)?.bytes.length ?? 0);
+      if ((await this.ackedOf(path)) === undefined)
+        await this.setAcked(path, this.logical(path, this.files.get(path)?.bytes ?? null)?.length ?? 0);
       await this.store.put(`raw/${path}`, bytes);
       this.eff.set(path, bytes);
       await this.recompute();
@@ -758,8 +1085,10 @@ export class ListEngine {
   }
 
   private async appendMembership(epoch: string, op: MembershipOp): Promise<string> {
+    // v2 entries in a v2 list not upgraded yet (v2 clients reject v3 entries); the upgrade entry is always v3
+    const v: EntryVersion = op.op === "upgrade" || this.v3 ? 3 : 2;
     const raws = await this.append("membership", (seq, prev) => [
-      canonicalize(buildMembershipEntry(this.me.identity, { seq, prev, ts: this.now(), epoch }, op)),
+      canonicalize(buildMembershipEntry(this.me.identity, { seq, prev, ts: this.now(), epoch, v }, op)),
     ]);
     return raws[0] as string;
   }
@@ -768,10 +1097,10 @@ export class ListEngine {
     const kid = keyId(key);
     for (const id of [...members].sort()) {
       const path = `keys/${epoch}/${kid}/${id}.age`;
-      const m = this.members.get(id);
+      const m = this.identity(id);
       if (!m || this.paths.has(path)) continue;
       try {
-        const bytes = await wrapEpochKey(this.me.identity, { memberId: id, ageRecipient: m.doc.age_recipient }, this.listId, epoch, key);
+        const bytes = await wrapEpochKey(this.me.identity, { memberId: id, ageRecipient: m.ageRecipient }, this.listId, epoch, key);
         const meta = await this.adapter.write(this.folder, path, bytes, CREATE_ONLY);
         if (id === this.myId) await this.cacheFile(path, meta.rev, bytes);
         await this.noteWritten(meta);
@@ -815,7 +1144,8 @@ export class ListEngine {
     if (this.ms.gone.has(memberId)) return "member removed";
     const acct = m.doc.accounts.find((a) => a.provider === this.adapter.provider);
     if (!acct) return "no account declared for this provider";
-    if (!this.ms.invites.some((i) => i.provider === this.adapter.provider && i.email.toLowerCase() === acct.email.toLowerCase()))
+    const declared = digestAccount(this.listId, acct).email_h;
+    if (!this.ms.invites.some((i) => i.provider === this.adapter.provider && inviteDigest(this.listId, i) === declared))
       return "no valid invitation for this email";
     if (!this.adapter.capabilities.attestation) {
       // no provider attestation: the admitting member vouches for the identity, out of band
@@ -825,7 +1155,7 @@ export class ListEngine {
     }
     const mb = m.meta.modifiedBy;
     if (!mb || mb.accountId !== acct.account_id) return "modifiedBy ≠ declared account";
-    if (mb.email !== undefined && mb.email.toLowerCase() !== acct.email.toLowerCase()) return "modifiedBy.email ≠ declared email";
+    if (mb.email !== undefined && emailDigest(this.listId, mb.email) !== declared) return "modifiedBy.email ≠ declared email";
     return null;
   }
 
@@ -848,7 +1178,7 @@ export class ListEngine {
   private membershipHeadsOf(memberId: string, except?: string): Heads {
     const heads = this.headsOf("membership");
     const out: Heads = {};
-    for (const d of this.members.get(memberId)?.doc.devices ?? []) {
+    for (const d of this.identity(memberId)?.devices ?? []) {
       const h = heads[d.device_id];
       if (h && d.device_id !== except) out[d.device_id] = h;
     }
@@ -889,7 +1219,11 @@ export class ListEngine {
   async invite(email: string): Promise<void> {
     const cur = await this.requireCurrent();
     await this.adapter.share(this.folder, email);
-    await this.appendMembership(cur.id, { op: "invite", provider: this.adapter.provider, email });
+    const provider = this.adapter.provider;
+    await this.appendMembership(
+      cur.id,
+      this.v3 ? { op: "invite", provider, email_h: emailDigest(this.listId, email) } : { op: "invite", provider, email },
+    );
   }
 
   /**
@@ -901,8 +1235,12 @@ export class ListEngine {
     const cur = await this.requireOwner();
     if (memberId === this.myId) throw new Error("the owner cannot remove itself: transfer ownership first");
     if (!this.ms.members.has(memberId)) throw new Error("unknown or already removed member");
-    for (const a of this.members.get(memberId)?.doc.accounts ?? [])
-      if (a.provider === this.adapter.provider) await this.adapter.unshare(this.folder, a.email);
+    if (this.identity(memberId)?.accounts.some((a) => a.provider === this.adapter.provider)) {
+      // version 2 documents carry no email: find it in the access list by account id
+      if (!this.emailOf(memberId) && this.adapter.capabilities.accessList) await this.checkAccess();
+      const email = this.emailOf(memberId);
+      if (email) await this.adapter.unshare(this.folder, email);
+    }
     await this.appendMembership(cur.id, { op: "remove", gen: this.gen, member: memberId, seen: this.membershipHeadsOf(memberId) });
     return opts.rotate ? this.rotate() : null;
   }
@@ -914,7 +1252,7 @@ export class ListEngine {
     const cutoff: Cutoff = {};
     for (const id of [...this.ms.gone].sort()) {
       cutoff[id] = {};
-      for (const d of this.members.get(id)?.doc.devices ?? []) {
+      for (const d of this.identity(id)?.devices ?? []) {
         const h = logHeads[d.device_id];
         if (h) (cutoff[id] as Heads)[d.device_id] = h;
       }
@@ -975,7 +1313,7 @@ export class ListEngine {
   }
 
   private async commit(cur: EpochNode, fn: (doc: Y.Doc) => void): Promise<boolean> {
-    const key = [...(this.keys.get(cur.id) ?? [])].sort(([a], [b]) => (a < b ? -1 : 1))[0]?.[1];
+    const key = this.writeKey(cur.id);
     if (!key) throw new Error("key for the current epoch unavailable: cannot write");
     const payload = captureUpdate(this._doc, fn);
     if (!payload) return false;
@@ -1017,10 +1355,10 @@ export class ListEngine {
     if (!RE_FILE.test(path)) throw new Error("restore refused: not a log or membership file");
     const l = (await this.store.get(`raw/${path}`)) ?? EMPTY;
     const meta = (await this.adapter.list(this.folder, path.split("/")[0] as string)).find((m) => m.path === path);
-    const r = meta ? await this.adapter.read({ folder: this.folder, path }) : EMPTY;
+    const r = this.logical(path, meta ? await this.adapter.read({ folder: this.folder, path }) : null) ?? EMPTY;
     if (!(startsWith(l, r) && l.length > r.length))
       throw new Error("restore refused: the remote file is not a strict prefix of the local copy");
-    await this.adapter.write(this.folder, path, l, meta ? { ifRev: meta.rev } : CREATE_ONLY);
+    await this.adapter.write(this.folder, path, this.toFolder(path, l), meta ? { ifRev: meta.rev } : CREATE_ONLY);
   }
 
   // ------------------------------------------------------------------ read
@@ -1038,7 +1376,8 @@ export class ListEngine {
     if (!k) throw new Error("key unavailable");
     return decryptListName(this.manifest, k);
   }
+  /** The member's document in the folder, else an archived one. */
   memberDoc(id: string): MemberDoc | undefined {
-    return this.members.get(id)?.doc;
+    return this.members.get(id)?.doc ?? this.archivedDocs(id)[0];
   }
 }

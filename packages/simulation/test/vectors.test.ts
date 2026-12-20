@@ -78,14 +78,14 @@ describe("v2 primitive vectors (identical TS ↔ Python)", () => {
     expect(r.issue).toBeUndefined();
     let last = "";
     for (const m of P.membership_entry) {
-      expect(canonicalize(buildMembershipEntry(ident, { seq: m.seq, prev: m.prev, ts: m.ts, epoch: m.epoch }, m.op as MembershipOp))).toBe(
-        m.raw,
-      );
+      expect(
+        canonicalize(buildMembershipEntry(ident, { seq: m.seq, prev: m.prev, ts: m.ts, epoch: m.epoch, v: 2 }, m.op as MembershipOp)),
+      ).toBe(m.raw);
       if (m.op.op === "rotate") last = rotateEpochId(L, m.epoch, hashLine(m.raw));
     }
     expect(last).toBe(P.rotate_epoch);
     const m = P.manifest;
-    expect(canonicalize(buildManifest(ident, L, m.created, m.name, fromHex(m.key_hex), m.app, fromHex(m.nonce_hex)))).toBe(m.raw);
+    expect(canonicalize(buildManifest(ident, L, m.created, m.name, fromHex(m.key_hex), m.app, fromHex(m.nonce_hex), 2))).toBe(m.raw);
     const parsed = parseManifest(JSON.parse(m.raw));
     expect(verifyManifest(parsed, ident.edPub)).toBe(true);
     expect(decryptListName(parsed, fromHex(m.key_hex))).toBe(m.name);

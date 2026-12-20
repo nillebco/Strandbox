@@ -111,7 +111,7 @@ def test_admission_needs_the_fingerprint_when_the_storage_has_no_attestation(tmp
     sync.sync()
     r = A.sync()
     assert [(p.member_id, p.email, p.admissible, p.reason) for p in r.pending] == [
-        (bm.identity.member_id, "bob@example.com", False, "fingerprint confirmation required")
+        (bm.identity.member_id, "", False, "fingerprint confirmation required")
     ]
     assert r.access_without_key is None and A.check_access() is None  # unavailable, not "nobody"
     assert A.admit_pending() == []  # never automatic
@@ -257,8 +257,8 @@ def test_three_machines_on_a_synced_folder(tmp_path):
     report = alice.report()
     assert report["access_without_key"] == "access list unavailable for this storage"
     assert {p["member_id"]: (p["email"], p["reason"]) for p in report["pending"]} == {
-        bob.member_id: ("bob@example.com", "fingerprint confirmation required"),
-        carol.member_id: ("carol@example.com", "fingerprint confirmation required"),
+        bob.member_id: ("", "fingerprint confirmation required"),
+        carol.member_id: ("", "fingerprint confirmation required"),
     }
     assert bob.fingerprint not in json.dumps(report)  # never shown to the admitter by its own client
 
