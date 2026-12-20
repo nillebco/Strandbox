@@ -1,16 +1,16 @@
 # Strandbox POC report — milestones J0, J1 and J4 (Google Drive, first web app)
 
-Last updated: 2026-12-20 (Python agent on Google Drive with an MCP server, proposal 0007; format v3, no email address in clear, proposal 0006; persistent session, proposal 0005). Scope: J0 and J1 offline; J4 (Google Drive) and a first web app, tested against a fake Drive only. **Milestone order changed: J4 (Google Drive) now comes before J2 (Dropbox)**, because the first real two-person test uses two Google accounts on <https://strandbox.app>. Dropbox and ntfy are still out of scope; the MCP server exists for the Python agent on Drive (§ 3h).
+Last updated: 2026-12-20 (web app on `drive.file` + `drive.appdata`, proposal 0008; Python agent on Google Drive with an MCP server, proposal 0007; format v3, no email address in clear, proposal 0006; persistent session, proposal 0005). Scope: J0 and J1 offline; J4 (Google Drive) and a first web app, tested against a fake Drive only. **Milestone order changed: J4 (Google Drive) now comes before J2 (Dropbox)**, because the first real two-person test uses two Google accounts on <https://strandbox.app>. Dropbox and ntfy are still out of scope; the MCP server exists for the Python agent on Drive (§ 3h).
 
 ## Summary
 
 | | Result |
 |---|---|
-| `pnpm test` | **201 Vitest tests green** (worker 12, crypto 15, core 31, tasks 5, storage-memory 1, simulation 82, storage-gdrive 25, web 30) |
-| `cd apps/web && npx playwright test` | **14 Playwright tests green** (Chromium, virtual WebAuthn authenticator with and without PRF, Google mocked: GIS stub + fake Drive; one test reloads the app with no network; the two-account test checks that no file on Drive holds an email) |
+| `pnpm test` | **217 Vitest tests green** (worker 12, crypto 15, core 31, tasks 5, storage-memory 1, simulation 82, storage-gdrive 27, web 44) |
+| `cd apps/web && npx playwright test` | **20 Playwright tests green** (Chromium, virtual WebAuthn authenticator with and without PRF, Google mocked: GIS stub + fake Drive; one test reloads the app with no network; the two-account test checks that no file on Drive holds an email) |
 | `cd python && uv run pytest` | **173 tests green** (including Hypothesis, the shared-vector tests v1, v2 and v3, the Drive adapter on a fake Drive, the agent and the MCP tools) |
 | `pnpm typecheck`, `pnpm lint` (Biome), `ruff check`, `ruff format --check` | green (Biome: 5 style warnings in web files, no error) |
-| Real Google | **not run**: no test against the real Drive API, GIS or the Picker yet — see § 3c and [docs/TESTING-google-drive.md](docs/TESTING-google-drive.md) |
+| Real Google | **partly run**: checks V6 and V6b (`drive.file` + a folder picked in the Picker reaches every member's files, from the owner's and from an invitee's side) passed on real Drive (§ 3i); the rest of [docs/TESTING-google-drive.md](docs/TESTING-google-drive.md) is still to run |
 | TS ↔ Python interoperability | primitives and signed documents are **identical byte for byte**; lists written by one side are read by the other with an identical state, for two different domains; both sides reject tampered lines the same way |
 | File format | **v3** since 2026-12-20: no email address in clear in a list folder (§ 3f); v2 lists stay readable and writable and are upgraded in place by their owner; v1 lists stay readable through a frozen read-only reader |
 | Upstream defect found | **pycrdt 0.14.13 (yrs)** loses updates received out of order when several are waiting for their dependencies. Hypothesis found it; it is worked around and covered by a regression test (§ 6) |
@@ -142,7 +142,7 @@ Design: [proposal 0003](docs/proposals/0003-google-drive.md), FORMAT.md § 3, §
 
 - Nothing ran against real Google (Drive API, GIS popup, Picker, CSP in production): the manual test is the next step.
 - Attestation stays off until V1 of the testing guide is answered; then `attestation: true` removes the six-word step. If attestation is on and `lastModifyingUser` is missing for a member document, admission fails with `modifiedBy ≠ declared account` (a per-file fallback to the fingerprint would be a kernel change in both languages — open question).
-- `drive.file` is untested (experiment in the guide); the full `drive` scope is only acceptable in OAuth Testing mode.
+- ~~`drive.file` is untested~~ — verified (V6/V6b) and adopted by the web app (§ 3i, proposal 0008).
 - ~~No 500 ms write debounce, no offline queue, no PWA/service worker~~ — see § 3d (writes are local and flushed in the background; consecutive writes made during a flush go up in the next one). Still no Yjs state cache: the document is rebuilt from the cached lines at each open.
 - Two devices of one member updating `members/<id>.json` at once can lose one device until its next open (proposal 0002/0003).
 - The Picker origins in the CSP are taken from Google's scripts' documented hosts, not observed in production (V5).
@@ -256,6 +256,23 @@ Design and threat model: [proposal 0007](docs/proposals/0007-python-agent.md). *
 - The single-writer rule across machines is documented, not enforced: the same agent key on two machines at once can lose writes.
 - `agent join` takes an explicit folder link; finding folders shared with the agent's account (`sharedWithMe`) is an open question in the proposal.
 
+## 3i. The web app on `drive.file` (2026-12-20)
+
+Design: [proposal 0008](docs/proposals/0008-drive-file-scope.md). **No format change.** Goal: drop the restricted `drive` scope so the app can leave OAuth Testing mode without a security assessment.
+
+- **Real-Drive result.** V6 (owner picks the folder) and V6b (an invitee picks a folder owned by someone else) both answered "Yes: drive.file covers other members' files in a picked folder". Proposal 0003 item 2 is closed.
+- **Scopes**: `DEFAULT_SCOPES` = `drive.file` + `drive.appdata` (`VITE_GOOGLE_SCOPES` still overrides). `GoogleAuth` records the granted scopes (`scope` of token, exchange and refresh responses), seals them with the token, and exposes `fullDrive`; old full-`drive` grants keep working.
+- **Opening a shared list** always goes through the Picker. A pasted link opens it narrowed to that folder (`DocsView.setFileIds`, <https://developers.google.com/workspace/drive/picker/reference/picker.docsview.setfileids>); a cancelled Picker opens nothing and says why. Without Picker configuration the link is opened directly (full `drive` only).
+- **Grant access to this list**: when Drive answers 404/403 for the list folder itself, the list shows a card with the button (narrowed Picker, then sync), polling pauses meanwhile; known lists without a local copy go through the same Picker on open; while the token lacks full `drive`, the Sync tab offers the same button (covers V6c if it fails).
+- **Change detection**: `changes.list` stays; without full `drive` a full sync also runs every 30 s (`FALLBACK_SYNC_MS`), since `changes.list` under `drive.file` is undocumented (V6d).
+- **Fake Drive**: `useFileScope(account)` / `grant(account, id)` model a `drive.file` token: reachable = picked or created by the account, or below such an item; the change feed only reports the account's own files and picked items (pessimistic V6d). A `POST /__fake/pick` hook lets the browser Picker stub grant. Not in `dump()` (it models the token, not the Drive state); the Python fake is unchanged.
+- **Worker unavailable** (real incident: the Worker lost `GOOGLE_CLIENT_SECRET`, users with a refresh token were stuck on "The Google token service could not be reached"): `refresh` or `token` answering 503 `not_configured`, or `status` answering `available: false`, switches to the token model for the page load, asks to sign in from a click, keeps the refresh token sealed for the next load and shows a discreet note.
+- **Drive actions never sit disabled without a reason**: *Sync now*, *Check now*, *Grant access* read **Offline** (disabled) offline and **Reconnect Google** (signs in from the click) without a Google session; the Members warning carries the same Reconnect button.
+- **Completed tasks** are hidden by default behind **Show completed (n)** / **Hide completed**, remembered per list on this device (sealed in the vault, nothing in `localStorage`).
+- **Tests added**: web unit (default scopes, granted-scope tracking and restore, token-model scope, Worker `not_configured` on refresh / exchange / status, fallback-sync rule, folder-unreachable rule), storage-gdrive (invitee reaches a list only after picking it, both directions readable; change feed blind to other members under `drive.file`), Playwright (pasted link → narrowed Picker → admitted, and the creator sees the invitee's writes through the fallback sync; cancelled Picker; known list losing access → Grant access; Worker without secret → token model, refresh token reused once it is back; Sync now → Reconnect Google / Offline; Show completed in the smoke test). The screenshot spec's Bob now hides his address so the six-words screen is still captured (it broke when attestation became the default).
+
+**Not done / to verify.** V6c, V6d, V6e (TESTING-google-drive.md § 4); the agent's dedicated mode still requests `drive` (separate account; it needs to stay a test user once `drive` is removed from Data Access, or use own mode); GIS `include_granted_scopes` defaults to true, so users who granted `drive` before may keep it until they revoke Strandbox; if V6d is ✘, propagation between members is ~30 s instead of ~5 s (J4 criterion "under 10 s"): lower `FALLBACK_SYNC_MS` or accept.
+
 ## 4. Results of the "to verify" items
 
 | Spec item | Result | How |
@@ -265,7 +282,8 @@ Design and threat model: [proposal 0007](docs/proposals/0007-python-agent.md). *
 | Playwright E2E: PRF in Chromium's virtual authenticator | **Verified at the CDP level** | `WebAuthn.addVirtualAuthenticator` with `hasPrf: true` (Chrome 158): `prf.enabled = true` at creation, stable 32-byte output for a given salt; with `hasPrf: false`: `enabled = false`, no result. Playwright is not installed here, but it drives the same CDP: feasible. |
 | Dropbox: quotas and "development" status, sharing outside the app folder | **Not verified** | No access to those websites from the build environment. To do before J2 (official docs, URL cited in the PR). |
 | Drive: create-only, revision checks, author fields, ownership transfer, change notifications, quotas | **Verified in the documentation** | Proposal 0003 (URLs cited): no create-only, no `If-Match`, `lastModifyingUser` only, `pendingOwner`/`transferOwnership`, `changes.list` polling |
-| Drive: `drive.file` on a shared folder opened through the Picker; visibility of `lastModifyingUser` to other users; owner of collaborator-created files | **Not verified** (undocumented) | Manual two-account checks V1–V5 and the `drive.file` experiment in docs/TESTING-google-drive.md |
+| Drive: `drive.file` on a shared folder opened through the Picker | **Verified on real Drive** (V6 owner side, V6b invitee side, 2026-12-20) | `/drive-file-test.html`, docs/TESTING-google-drive.md § 4. Still to verify: V6c (app-created folder never picked), V6d (`changes.list` under `drive.file`), V6e (Picker narrowed with `setFileIds`) |
+| Drive: visibility of `lastModifyingUser` to other users; owner of collaborator-created files | **Not verified** (undocumented) | Manual two-account checks V1–V5 in docs/TESTING-google-drive.md |
 
 ## 5. Deviations from the spec
 
@@ -332,7 +350,7 @@ Still open:
 
 ## 8. Suggested next steps
 
-**Now (J4 — Google Drive, with real accounts):** run [docs/TESTING-google-drive.md](docs/TESTING-google-drive.md) locally and on strandbox.app, then the agent setup of the README with a dedicated Google account (§ 3h); record V1–V5 and the `drive.file` result here; enable attestation if V1 allows it; decide the scope before leaving OAuth Testing mode; then J3 (ntfy) and the items below.
+**Now (J4 — Google Drive, with real accounts):** run [docs/TESTING-google-drive.md](docs/TESTING-google-drive.md) locally and on strandbox.app, then the agent setup of the README with a dedicated Google account (§ 3h); record V1–V5 and V6c–V6e here; enable attestation if V1 allows it; remove `drive` from the consent screen's Data Access and leave OAuth Testing mode (proposal 0008); then J3 (ntfy) and the items below.
 
 **Then (J2 — Dropbox MVP), unchanged from the previous plan:**
 

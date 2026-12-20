@@ -45,5 +45,5 @@ test("agent sign-in, own account: drive.file only, then the Picker grants the ch
     const w = window as unknown as { __gisScope: string; __picker: { features: string[]; appId: string | null } };
     return { scope: w.__gisScope, picker: w.__picker };
   });
-  expect(seen).toEqual({ scope: "https://www.googleapis.com/auth/drive.file", picker: { features: ["multi"], appId: "123" } });
+  expect(seen).toEqual({ scope: "https://www.googleapis.com/auth/drive.file", picker: { features: ["multi"], appId: "123", fileIds: [] } });
 });

@@ -9,9 +9,9 @@ Everything described here has been exercised automatically only against a **fake
 In the Google Cloud project `83519627408`:
 
 1. **APIs**: enable the *Google Drive API* and the *Google Picker API*.
-2. **OAuth consent screen**: publishing status *Testing*; add both Google accounts as **test users** (Testing mode allows up to 100; consent expires after 7 days, then the app simply asks again). Scopes: `.../auth/drive` and `.../auth/drive.appdata`.
+2. **OAuth consent screen**: publishing status *Testing*; add both Google accounts as **test users** (Testing mode allows up to 100; consent expires after 7 days, then the app simply asks again). Scopes (*Data Access*): `.../auth/drive.file` and `.../auth/drive.appdata` ([proposal 0008](proposals/0008-drive-file-scope.md)); `.../auth/drive` is no longer requested by the web app (keep it declared only while a dedicated-mode agent account still needs it, § 4a).
 3. **OAuth client** (type *Web application*, id `83519627408-s5mdr4n1s5itd0efc3uc1j3lt9bqgmqd.apps.googleusercontent.com`): *Authorized JavaScript origins* `http://localhost:5173`, `http://localhost:4173` and `https://strandbox.app`. *Authorized redirect URIs* (redirect sign-in, proposal 0005): `https://strandbox.app/auth/google`, `http://localhost:5173/auth/google`, `http://localhost:4173/auth/google`. Copy the client **secret** into the Worker secret `GOOGLE_CLIENT_SECRET` (README § "Google refresh tokens"); without it the app uses the token model (a popup every hour).
-4. **API key** (optional, for the Picker): *Credentials → Create credentials → API key*, restrict it to *HTTP referrers* `http://localhost:5173/*` and `https://strandbox.app/*` and to the *Google Picker API*. Without a key the app still opens a list from its Drive folder link.
+4. **Picker**: the build variable `VITE_GOOGLE_APP_ID` (project number) is **required** under `drive.file` (it is how a picked folder is granted to the app). **API key** (recommended): *Credentials → Create credentials → API key*, restrict it to *HTTP referrers* `http://localhost:5173/*` and `https://strandbox.app/*` and to the *Google Picker API*. Without Picker configuration the app can only open a pasted link with a token that has full `drive`.
 
 ## 1. Run locally
 
@@ -40,7 +40,7 @@ Write down what you see at each ✔ (it goes into REPORT.md).
 ### Bob
 
 6. Open the app in his own profile, create his identity (passkey), **Sign in with Google** with Bob's account.
-7. **Open a shared list**: **Choose a folder in Google Drive** (the Picker, tab *Shared with me*) or paste the folder link from the email → **Open**.
+7. **Open a shared list**: **Choose a folder in Google Drive** (the Picker, tab *Shared with me*), or paste the folder link from the email → **Open** → ✔ the Picker opens showing only that folder (V6e) → **Select**.
 8. ✔ Bob sees **Waiting for admission** and six words.
 
 ### Admission (automatic, or out of band)
@@ -84,6 +84,8 @@ On strandbox.app with `GOOGLE_CLIENT_SECRET` set (`POST /api/google/status` answ
 6. Revoke Strandbox at <https://myaccount.google.com/permissions>, then add a task: ✔ within a sync the app shows **Reconnect Google** (refresh refused with `invalid_grant`); after reconnecting, syncing resumes. (In OAuth *Testing* mode the same happens by itself after 7 days.)
 7. iPhone: Safari → strandbox.app → Share → *Add to Home Screen*; open it from the Home Screen, create or restore the identity, **Sign in with Google**. ✔ The app goes to Google's page and comes back to Strandbox (to `/auth/google`, then the address is cleaned) signed in. Record whether the return happens inside the installed app or in Safari, and any message shown (a sign-in failure is always shown, never silent).
 8. DevTools → Application → IndexedDB → `strandbox` → `kv`: ✔ `remember/key` is a `CryptoKey` (extractable: false), `remember/session` holds binary `iv`/`ct` only; ✔ *Local storage* is empty; ✔ *Cache storage* has no `/api/` URL.
+9. Worker without its secret (proposal 0008; the real incident): on a test deployment, remove `GOOGLE_CLIENT_SECRET`, wait an hour (or clear the sealed access token by signing in on another day), reload. ✔ The app asks to **Sign in with Google** / **Reconnect Google** instead of "The Google token service could not be reached"; after it, ✔ a small note says Google may ask every hour, and syncing works (token model). Put the secret back, reload after the token's hour: ✔ no popup, the kept refresh token works again.
+10. With a list open and the Google session ended (step 6), **Sync** tab: ✔ the button reads **Reconnect Google** and signs in from the click; offline it reads **Offline** (disabled).
 
 ## 3. Checks that settle the "to verify" items (proposal 0003)
 
@@ -97,22 +99,24 @@ Use the API Explorer ("Try this method") on <https://developers.google.com/works
 | V4 | Can a writer list the folder's permissions? | step 13 on **Bob's** side, before step 18 | list shown, or "Access list unavailable" |
 | V5 | Content Security Policy | on strandbox.app, DevTools console during sign-in, Picker and sync | any "Refused to …" message, with the blocked URL |
 
-## 4. The `drive.file` experiment
+## 4. The `drive.file` scope (proposal 0008)
 
-Goal: find out whether the narrow `drive.file` scope is enough, so the app can leave Testing mode without Google's restricted-scope verification.
+The web app now asks for `drive.file` + `drive.appdata` only. Results so far, from `/drive-file-test.html` (token model, `drive.file` only, nothing stored, contents never shown: it picks a folder, lists it recursively and reads one byte of each file):
 
-1. Both accounts: revoke Strandbox at <https://myaccount.google.com/permissions>.
-2. In `apps/web/.env.local` set
-   `VITE_GOOGLE_SCOPES=https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.appdata`
-   and restart `pnpm --filter @strandbox/web dev`. Also add `drive.file` to the consent screen scopes.
-3. Alice creates a **new** list and invites Bob (files created by the app are always accessible to it under `drive.file`).
-4. Bob opens it **through the Picker** (pasting the link cannot grant `drive.file` access). Record:
-   - ✔/✘ the list opens (Bob can list and read `list.json`, `members/`, Alice's `log/`);
-   - ✔/✘ Bob can write his member document and log;
-5. Alice syncs: ✔/✘ she can read **Bob's** files (she never picked them; they were created by the app under Bob's account).
-6. After admission, both add tasks: ✔/✘ changes propagate both ways (also check that `changes.list` reports the other account's files).
+| # | Question | Result |
+|---|---|---|
+| V6 | The folder's **owner** picks the list folder: are files **other members** created in it listable and readable? | ✔ **verified 2026-12-20** ("Yes: drive.file covers other members' files in a picked folder") |
+| V6b | An **invitee** picks a list folder **owned by someone else**: same question | ✔ **verified 2026-12-20** (same answer, run from the invited account on the owner's folder) |
+| V6c | A list folder the app **created** and its creator **never picked**: does the creator see files other members later create in it? | to verify — steps 1–4 below |
+| V6d | Does `changes.list` with a `drive.file` token report changes to other members' files in a picked folder? | to verify — step 5 below (the app does not depend on it: a full sync runs every 30 s without full `drive`) |
+| V6e | Does the Picker narrowed to one folder (`DocsView.setFileIds`, pasted link / *Grant access to this list*) show that folder and let the user select it? | to verify — step 3 below |
 
-If any ✘ appears, keep the full `drive` scope (the current default). Record the result in REPORT.md § "Google Drive".
+1. Both accounts: revoke Strandbox at <https://myaccount.google.com/permissions> (otherwise `include_granted_scopes` may bring the old full `drive` grant back), then reload strandbox.app and sign in again. ✔ The consent screen only mentions "the specific Google Drive files you use with this app".
+2. Alice creates a **new** list (never picks it) and invites Bob.
+3. Bob pastes the folder link → **Open**: ✔/✘ the Picker shows just that folder (V6e); **Select** → *Waiting for admission*.
+4. ✔/✘ Alice is told *Admitted automatically: bob@…* (or sees him waiting for six words) within about 30 s, and later sees Bob's tasks (V6c). If ✘: on Alice's side, **Sync** tab → **Grant access to this list**, select the folder, and record whether that fixes it.
+5. Both add tasks; time the propagation. ✔ about 5 s means `changes.list` reports the other account's files (V6d ✔); about 30 s means only the fallback full sync sees them (V6d ✘). Record which.
+6. A list Bob opened **by link before** this change (old full-`drive` token), after the revoke of step 1: ✔/✘ opening it shows **Grant access to this list**; after selecting the folder in the Picker it syncs.
 
 ## 4a. The agent (proposal 0007)
 
@@ -132,10 +136,10 @@ Needs the Worker and the web build deployed with this branch (`/agent-login.html
 
 | # | Question | How | Record |
 |---|---|---|---|
-| V6 | With `drive.file`, does picking a **folder** give the token access to the files **other accounts** created in it? (undocumented: the Picker docs only say picking grants access to the picked items) | step 5–6 on the list Bob created, and on Alice's list once Bob has written to it | ✔ the agent reads Bob's member document and log / ✘ the agent stops with "Google Drive does not give this agent the files other members wrote…" |
+| V6 (agent) | With `drive.file`, does picking a **folder** give the token access to the files **other accounts** created in it? | step 5–6 on the list Bob created, and on Alice's list once Bob has written to it | expected ✔ since V6/V6b passed for the web app (§ 4): the agent reads Bob's member document and log |
 | V7 | Is the popup `redirect_uri` of the agent page accepted (`postmessage`)? | step 1 | ✔, or `redirect_uri_mismatch` (then retry with `/agent-login.html?redirect_uri=origin`) |
 
-If V6 is ✘, own mode only works for lists whose files were all created by the user's own Strandbox (lists the user created, before anyone else writes): use the dedicated mode for shared lists.
+Dedicated mode still signs the agent's own Google account in with the full `drive` scope: once `drive` is removed from the consent screen's *Data Access*, that account must be a test user (or use own mode, which V6/V6b make sufficient).
 
 ## 4b. Offline check (proposal 0004)
 
@@ -164,4 +168,4 @@ Then repeat section 2 with Alice and Bob on two different computers, and run V5.
 
 ## What to send back
 
-The ✔/✘ of sections 2–4b (including 2b and 4a), the V1–V7 answers, the propagation time measured at step 12, and any message from the *Sync* tab's issue list or from the browser console (they never contain keys or task content).
+The ✔/✘ of sections 2–4b (including 2b and 4a), the V1–V7 answers (V6c–V6e included), the propagation time measured at step 12, and any message from the *Sync* tab's issue list or from the browser console (they never contain keys or task content).

@@ -1,6 +1,6 @@
 import { fingerprint } from "@strandbox/crypto";
 import { createTask, deleteTask, listTasks, setDone, setTaskField, type Task } from "@strandbox/tasks";
-import { useEffect, useReducer, useRef, useState } from "react";
+import { type ComponentProps, createContext, useContext, useEffect, useReducer, useRef, useState } from "react";
 import { describeError } from "../errors.js";
 import { Button, ProgressBar, useAction, useToast } from "../feedback.js";
 import type { ListSession } from "../session.js";
@@ -26,6 +26,37 @@ import {
 
 type Tab = "tasks" | "members" | "sync";
 
+/** Signs in to Google again; must run from a click (it may open a popup). */
+const ReconnectContext = createContext<(() => Promise<unknown>) | undefined>(undefined);
+
+/**
+ * A button for an action that needs Google Drive. It never sits disabled without saying why: offline it reads
+ * "Offline" (disabled); without a Google session it becomes "Reconnect Google", which signs in from the click.
+ */
+function DriveButton({ session, disabled, ...props }: ComponentProps<typeof Button> & { session: ListSession }) {
+  const reconnect = useContext(ReconnectContext);
+  const { run, pending } = useAction();
+  if (!session.online)
+    return (
+      <Button className={props.className} disabled title="Needs a connection to Google Drive">
+        Offline
+      </Button>
+    );
+  if (!session.signedIn)
+    return (
+      <Button
+        className={props.className}
+        disabled={!reconnect}
+        pending={pending !== null}
+        pendingLabel="Reconnecting…"
+        onClick={() => reconnect && void run("reconnect", reconnect)}
+      >
+        Reconnect Google
+      </Button>
+    );
+  return <Button {...props} disabled={disabled} />;
+}
+
 function useSession(s: ListSession) {
   const [, bump] = useReducer((x: number) => x + 1, 0);
   useEffect(() => s.subscribe(bump), [s]);
@@ -33,7 +64,18 @@ function useSession(s: ListSession) {
 
 const myFingerprint = (s: ListSession) => fingerprint(s.engine.me.identity.edPub, s.engine.me.identity.ageRecipient).join(" ");
 
-export function ListView({ session, onBack }: { session: ListSession; onBack: () => void }) {
+interface ListViewProps {
+  session: ListSession;
+  onBack: () => void;
+  /** The Google token has no full `drive` scope (proposal 0008). */
+  limitedScope?: boolean;
+  /** Opens the Google Picker on this list's folder and syncs; false when the user did not select it. */
+  onGrant?: (() => Promise<boolean>) | undefined;
+  /** Signs in to Google again (from a click). */
+  onReconnect?: (() => Promise<unknown>) | undefined;
+}
+
+export function ListView({ session, onBack, limitedScope = false, onGrant, onReconnect }: ListViewProps) {
   useSession(session);
   const [tab, setTab] = useState<Tab>("tasks");
   let name = "Strandbox list";
@@ -47,7 +89,7 @@ export function ListView({ session, onBack }: { session: ListSession; onBack: ()
   const tone = syncTone(session.status);
   const toneIcon = { ok: <IconCheck />, busy: <IconSync />, offline: <IconCloudOff />, attention: <IconAlert /> }[tone];
   return (
-    <>
+    <ReconnectContext.Provider value={onReconnect}>
       <header className="listhead">
         <div className="bar">
           <button type="button" className="link back" onClick={onBack}>
@@ -67,6 +109,7 @@ export function ListView({ session, onBack }: { session: ListSession; onBack: ()
           {session.error}
         </p>
       )}
+      {session.noAccess && <GrantAccess session={session} onGrant={onGrant} />}
       {!session.isMember ? (
         <Waiting session={session} />
       ) : (
@@ -91,10 +134,50 @@ export function ListView({ session, onBack }: { session: ListSession; onBack: ()
           </nav>
           {tab === "tasks" && <Tasks session={session} />}
           {tab === "members" && <Members session={session} />}
-          {tab === "sync" && <SyncStatus session={session} />}
+          {tab === "sync" && <SyncStatus session={session} onGrant={limitedScope ? onGrant : undefined} />}
         </>
       )}
-    </>
+    </ReconnectContext.Provider>
+  );
+}
+
+/** Drive refuses the list folder (proposal 0008): under drive.file, one selection in the Picker gives access back. */
+function GrantAccess({ session, onGrant }: { session: ListSession; onGrant: (() => Promise<boolean>) | undefined }) {
+  const { run, pending, error } = useAction();
+  const [declined, setDeclined] = useState(false);
+  return (
+    <section className="card attention" data-testid="grant-access">
+      <h3 className="section-title">
+        <IconAlert />
+        Google Drive does not give Strandbox this list
+      </h3>
+      <p className="muted">
+        Strandbox only sees the Drive folders it created or that you selected. Select this list's folder once to give it access. If you were
+        removed from the list, or its folder was deleted, this cannot help.
+      </p>
+      {onGrant ? (
+        <DriveButton
+          session={session}
+          pending={pending !== null}
+          pendingLabel="Waiting for Google Drive…"
+          onClick={() =>
+            void run("grant", async () => {
+              setDeclined(!(await onGrant()));
+            })
+          }
+        >
+          Grant access to this list
+        </DriveButton>
+      ) : (
+        <p className="muted small">The Google Picker is not configured in this build.</p>
+      )}
+      {declined && <p className="hint">The folder was not selected: nothing changed.</p>}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </section>
   );
 }
 
@@ -114,15 +197,15 @@ function Waiting({ session }: { session: ListSession }) {
         {myFingerprint(session)}
       </p>
       <p className="hint">This page checks for changes every few seconds.</p>
-      <Button
+      <DriveButton
+        session={session}
         className="secondary"
-        disabled={!session.canAct}
         pending={pending !== null}
         pendingLabel="Checking…"
         onClick={() => void run("check", () => session.sync())}
       >
         Check now
-      </Button>
+      </DriveButton>
     </section>
   );
 }
@@ -132,7 +215,20 @@ type Act = (fn: (doc: ListSession["doc"]) => void) => Promise<void>;
 function Tasks({ session }: { session: ListSession }) {
   const [title, setTitle] = useState("");
   const [open, setOpen] = useState<string | null>(null);
-  const [showDone, setShowDone] = useState(true);
+  // completed tasks are hidden unless this device chose to show them for this list
+  const [showDone, setShowDone] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void session.showCompleted().then((v) => live && setShowDone(v));
+    return () => {
+      live = false;
+    };
+  }, [session]);
+  const toggleDone = () => {
+    const v = !showDone;
+    setShowDone(v);
+    void session.setShowCompleted(v);
+  };
   const tasks: Task[] = listTasks(session.doc);
   // applied locally at once, uploaded in the background (proposal 0004)
   const act: Act = (fn) => session.write(fn).catch(() => undefined);
@@ -220,13 +316,13 @@ function Tasks({ session }: { session: ListSession }) {
           {todo.length === 0 && <p className="all-done">All done. Nice work.</p>}
           <ul className="tasks">{todo.map(row)}</ul>
           {done.length > 0 && (
-            <details className="completed" open={showDone} onToggle={(e) => setShowDone(e.currentTarget.open)}>
-              <summary>
+            <div className="completed">
+              <button type="button" className="completed-toggle" aria-expanded={showDone} onClick={toggleDone}>
                 <IconChevronDown size={18} />
-                Completed ({done.length})
-              </summary>
-              <ul className="tasks">{done.map(row)}</ul>
-            </details>
+                {showDone ? "Hide completed" : `Show completed (${done.length})`}
+              </button>
+              {showDone && <ul className="tasks">{done.map(row)}</ul>}
+            </div>
           )}
         </>
       )}
@@ -371,7 +467,8 @@ function Members({ session }: { session: ListSession }) {
         <p className="warn" data-testid="needs-network">
           {session.online
             ? "Reconnect Google to invite, admit, remove or change the owner."
-            : "Offline: inviting, admitting, removing members and changing the owner or the key need a connection to Google Drive."}
+            : "Offline: inviting, admitting, removing members and changing the owner or the key need a connection to Google Drive."}{" "}
+          {session.online && <DriveButton session={session} className="secondary" />}
         </p>
       )}
       <section className="card">
@@ -654,7 +751,7 @@ function Members({ session }: { session: ListSession }) {
   );
 }
 
-function SyncStatus({ session }: { session: ListSession }) {
+function SyncStatus({ session, onGrant }: { session: ListSession; onGrant: (() => Promise<boolean>) | undefined }) {
   const r = session.report;
   const { run, pending } = useAction();
   const notify = useToast();
@@ -687,9 +784,22 @@ function SyncStatus({ session }: { session: ListSession }) {
           </a>
         </dd>
       </dl>
-      <Button className="secondary" disabled={!session.canAct} pending={pending !== null} pendingLabel="Syncing…" onClick={syncNow}>
+      <DriveButton session={session} className="secondary" pending={pending !== null} pendingLabel="Syncing…" onClick={syncNow}>
         Sync now
-      </Button>
+      </DriveButton>
+      {onGrant && (
+        <p className="muted small">
+          Missing a member's changes? Strandbox only sees the Drive folders you selected or it created.{" "}
+          <button
+            type="button"
+            className="link"
+            disabled={!session.canAct || pending !== null}
+            onClick={() => void run("grant", () => onGrant().then(() => notify("Access checked.")))}
+          >
+            Grant access to this list
+          </button>
+        </p>
+      )}
       <h4>Access without a key</h4>
       {session.access === null ? (
         <p className="muted">Access list unavailable.</p>

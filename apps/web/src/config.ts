@@ -2,7 +2,15 @@
 
 export const PRODUCTION_RP_ID = "strandbox.app";
 
-export const DEFAULT_SCOPES = ["https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/drive.appdata"];
+/** The restricted full-Drive scope: never requested by default, but tokens granted it earlier keep working. */
+export const DRIVE_FULL_SCOPE = "https://www.googleapis.com/auth/drive";
+
+/**
+ * Non-sensitive scopes only (docs/proposals/0008-drive-file-scope.md): the files the app creates or the user picks in
+ * the Google Picker, plus the hidden app-data folder for the identity backup.
+ * https://developers.google.com/workspace/drive/api/guides/api-specific-auth
+ */
+export const DEFAULT_SCOPES = ["https://www.googleapis.com/auth/drive.file", "https://www.googleapis.com/auth/drive.appdata"];
 
 /**
  * How the app gets Google tokens (proposal 0005): `code` = Identity Services code model + the Worker's /api/google

@@ -215,3 +215,77 @@ test("redirect UX without a remembered device, and as the fallback when the popu
   });
   await expect(page).toHaveURL("http://localhost:4173/");
 });
+
+test("the Worker loses its client secret: a remembered refresh token falls back to the token model instead of blocking, and is kept", async ({
+  page,
+  context,
+}) => {
+  const drive = new FakeDrive();
+  drive.addAccount("alice@example.com");
+  await mockGoogle(context, drive, "token-1", { tokenExpiresIn: 61 });
+  const api = await mockApi(context, { token: "token-1", expiresIn: 61 });
+  await withAuthenticator(page, true);
+  await createIdentity(page);
+  await page.getByRole("button", { name: "Sign in with Google" }).click();
+  await expect(page.getByText("alice@example.com")).toBeVisible();
+
+  // the access token expires, and meanwhile the Worker's secret disappears
+  api.state.notConfigured = true;
+  await page.waitForTimeout(1100);
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Your lists" })).toBeVisible();
+  // the identity backup sync tries a refresh at load: 503 not_configured → sign in again, with a discreet note
+  await expect(page.getByRole("button", { name: "Sign in with Google" })).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("could not be reached")).toHaveCount(0);
+  await page.getByRole("button", { name: "Sign in with Google" }).click();
+  await expect(page.getByText("alice@example.com")).toBeVisible();
+  await expect(page.getByTestId("token-service-note")).toBeVisible();
+  // the token model was used (no code exchange)
+  expect(await gisCount(page)).toEqual({ token: 1, code: 0 });
+
+  // the Worker is fixed: the next page load refreshes with the refresh token that was kept, no popup
+  api.state.notConfigured = false;
+  api.state.expiresIn = 3599;
+  const refreshes = api.count("refresh");
+  await page.waitForTimeout(1100);
+  await page.reload();
+  await expect(page.getByText("alice@example.com")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByRole("button", { name: "Sign in with Google" })).toHaveCount(0);
+  await expect(page.getByTestId("token-service-note")).toHaveCount(0);
+  expect(api.count("refresh")).toBeGreaterThan(refreshes);
+});
+
+test("Sync now says why it cannot run: Reconnect Google (a click signs in) without a Google session, Offline without a network", async ({
+  page,
+  context,
+}) => {
+  const drive = new FakeDrive();
+  drive.addAccount("alice@example.com");
+  await mockGoogle(context, drive);
+  const api = await mockApi(context, { token: "token-1", expiresIn: 61 });
+  await withAuthenticator(page, true);
+  await createIdentity(page);
+  await page.getByRole("button", { name: "Sign in with Google" }).click();
+  await page.getByLabel("List name").fill("Groceries");
+  await page.getByRole("button", { name: "Create" }).click();
+  await expect(page.getByTestId("sync-state")).toHaveText("Synced", { timeout: 15_000 });
+  await page.getByRole("button", { name: "Sync", exact: true }).click();
+  const card = page.locator("section.card").filter({ has: page.getByRole("heading", { name: "Sync", exact: true }) });
+
+  // the Google session ends: the card's button becomes "Reconnect Google", and a click signs in
+  api.state.refreshError = "invalid_grant";
+  await page.waitForTimeout(1100);
+  await expect(page.getByTestId("sync-state")).toHaveText("Reconnect Google", { timeout: 15_000 });
+  await expect(card.getByRole("button", { name: "Sync now" })).toHaveCount(0);
+  api.state.refreshError = null;
+  api.state.expiresIn = 3599;
+  await card.getByRole("button", { name: "Reconnect Google" }).click();
+  await expect(page.getByTestId("sync-state")).toHaveText("Synced", { timeout: 15_000 });
+  await expect(card.getByRole("button", { name: "Sync now" })).toBeEnabled();
+
+  // offline: disabled, and it says so
+  await context.setOffline(true);
+  await expect(card.getByRole("button", { name: "Offline" })).toBeDisabled();
+  await context.setOffline(false);
+  await expect(card.getByRole("button", { name: "Sync now" })).toBeEnabled({ timeout: 15_000 });
+});

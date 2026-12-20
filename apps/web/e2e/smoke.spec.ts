@@ -30,7 +30,12 @@ test("create an identity with a passkey, create a list on (fake) Drive, add a ta
   await page.getByRole("button", { name: "Add" }).click();
   await expect(page.getByRole("button", { name: "Milk", exact: true })).toBeVisible();
   await page.getByLabel("Done: Milk").click();
+  // completed tasks are hidden by default, behind a small toggle
+  await expect(page.getByRole("button", { name: "Milk", exact: true })).toHaveCount(0);
+  await expect(page.getByText("All done. Nice work.")).toBeVisible();
+  await page.getByRole("button", { name: "Show completed (1)" }).click();
   await expect(page.getByLabel("Done: Milk")).toBeChecked();
+  await expect(page.getByRole("button", { name: "Hide completed" })).toBeVisible();
 
   // only ciphertext on Drive; the folder is named after the list so people can find it
   const names = [...drive.files.values()].map((f) => f.name);
@@ -43,6 +48,7 @@ test("create an identity with a passkey, create a list on (fake) Drive, add a ta
   await page.getByRole("button", { name: "Lock" }).click();
   await page.getByRole("button", { name: "Unlock with passkey" }).click();
   await page.getByRole("button", { name: /Groceries/ }).click();
+  // the choice to show completed tasks is remembered for this list on this device
   await expect(page.getByRole("button", { name: "Milk", exact: true })).toBeVisible();
 
   // "Remember this device" is on by default: a reload lands in the lists with no passkey prompt, and the Google token

@@ -1547,25 +1547,29 @@ main:has(> .listhead) {
   margin: 0;
   border-top: 1px solid var(--border);
 }
-.completed > summary {
-  display: flex;
+.completed > .completed-toggle {
+  display: inline-flex;
   align-items: center;
-  gap: var(--s2);
-  min-height: 48px;
+  gap: var(--s1);
+  min-height: 44px;
   padding: 0 var(--s4);
-  list-style: none;
+  border: 0;
+  background: none;
+  box-shadow: none;
   color: var(--text-2);
   font-size: var(--fs-sm);
-  font-weight: 650;
+  font-weight: 600;
+  cursor: pointer;
 }
-.completed > summary::-webkit-details-marker {
-  display: none;
+.completed > .completed-toggle:hover {
+  color: var(--text);
+  background: none;
 }
-.completed > summary .ic {
+.completed > .completed-toggle .ic {
   transition: transform var(--t-med) var(--ease);
   transform: rotate(-90deg);
 }
-.completed[open] > summary .ic {
+.completed > .completed-toggle[aria-expanded="true"] .ic {
   transform: rotate(0deg);
 }
 .completed .tasks > li:first-child {

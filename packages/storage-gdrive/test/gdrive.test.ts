@@ -466,6 +466,57 @@ describe("a shared task list on the fake Drive (kernel end to end)", () => {
   });
 });
 
+describe("drive.file scope (proposal 0008)", () => {
+  it("an invitee reaches the list only after picking it; then every member's files are readable both ways", async () => {
+    const d = new FakeDrive();
+    const alice = d.addAccount("alice@example.com");
+    const bob = d.addAccount("bob@example.com");
+    d.useFileScope(alice);
+    d.useFileScope(bob);
+    const A = adapterFor(d, alice);
+    const B = adapterFor(d, bob);
+    const meA = { identity: await generateIdentity(), device: generateDevice() };
+    const meB = { identity: await generateIdentity(), device: generateDevice() };
+    const LA = await ListEngine.create(A, meA, TASKS_APP, "Groceries");
+    await LA.transact((doc) => {
+      createTask(doc, { title: "Milk" });
+    });
+    await LA.invite("bob@example.com");
+    // shared with Bob, but his drive.file token cannot reach a folder he never picked
+    await expect(ListEngine.open(B, LA.folder, meB, TASKS_APP)).rejects.toBeInstanceOf(StorageNotFoundError);
+    d.grant(bob, LA.folder.id);
+    const LB = await ListEngine.open(B, LA.folder, meB, TASKS_APP);
+    // the creator reads the files Bob created in her folder (V6c, assumed) and admits him automatically
+    expect((await LA.sync()).pending.map((p) => [p.memberId, p.admissible])).toEqual([[meB.identity.memberId, true]]);
+    expect(await LA.admitPending()).toEqual([meB.identity.memberId]);
+    await LB.sync();
+    expect(listTasks(LB.doc).map((t) => t.title)).toEqual(["Milk"]);
+    await LB.transact((doc) => {
+      createTask(doc, { title: "Bread" });
+    });
+    await LA.sync();
+    expect(listTasks(LA.doc).map((t) => t.title)).toEqual(["Milk", "Bread"]);
+  });
+
+  it("changes.list may not report other members' files to a drive.file token: the client cannot rely on it alone", async () => {
+    const d = new FakeDrive();
+    const alice = d.addAccount("alice@example.com");
+    const bob = d.addAccount("bob@example.com");
+    d.useFileScope(alice);
+    const A = adapterFor(d, alice);
+    const B = adapterFor(d, bob);
+    const meA = { identity: await generateIdentity(), device: generateDevice() };
+    const meB = { identity: await generateIdentity(), device: generateDevice() };
+    const LA = await ListEngine.create(A, meA, TASKS_APP, "Groceries");
+    await LA.invite("bob@example.com");
+    await A.pollChanges(LA.folder);
+    await ListEngine.open(B, LA.folder, meB, TASKS_APP);
+    // Bob wrote his member document and log in Alice's folder: a full sync sees them, the change feed does not
+    expect(await A.pollChanges(LA.folder)).toBe(false);
+    expect((await LA.sync()).pending.map((p) => p.memberId)).toEqual([meB.identity.memberId]);
+  });
+});
+
 describe("default fetch", () => {
   it("calls the global fetch with the global object as receiver (browsers throw 'Illegal invocation' otherwise)", async () => {
     const original = globalThis.fetch;

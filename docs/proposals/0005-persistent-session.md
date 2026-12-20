@@ -85,6 +85,7 @@ Web app: `GoogleAuth` gets two modes. **Code mode** (Worker available): sign-in 
 | Secret missing (fresh deployment, local dev) | `status` says `available: false`: token mode, exactly today's behaviour. |
 | Offline | Silent unlock works offline (it is local). The access token is not refreshed; lists open from the local store and writes queue; refresh happens at the next sync once online. |
 | Worker down or returning 5xx | Refresh fails as a network error: the refresh token is kept and the next attempt retries; the banner offers a reconnect popup only if the user wants to. |
+| Worker without its secret (`refresh`/`token` → 503 `not_configured`) | *Amended by [proposal 0008](0008-drive-file-scope.md):* token model for this page load (one-hour tokens, popup at the next user gesture) with a discreet note; the refresh token is kept sealed and tried again at the next page load. Before, the user was stuck on "The Google token service could not be reached". |
 | IndexedDB cleared / private window | No record: normal unlock. |
 | Browser cannot store a `CryptoKey` in IndexedDB or lacks AES-GCM | Saving the record fails silently and the app behaves as if the box was unticked. |
 | Popup cannot open, or installed iOS web app | Redirect UX (above). A state that does not match, a cancelled consent or a refused exchange is shown to the user; a sign-in never fails silently. |

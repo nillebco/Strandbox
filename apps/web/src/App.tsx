@@ -5,7 +5,7 @@ import { DifferentIdentityError, IDENTITY_BACKUP, syncIdentityBackup } from "./b
 import { readConfig, rpIdFor } from "./config.js";
 import { describeError, isNetworkError } from "./errors.js";
 import { Button, useAction } from "./feedback.js";
-import { GoogleAuth, pickFolder, REDIRECT_PATH, type SavedToken } from "./google.js";
+import { GoogleAuth, pickFolder, pickFolders, REDIRECT_PATH, type SavedToken } from "./google.js";
 import { kv } from "./idb.js";
 import { addPasskey, remembered, removePasskey, reRegisterPasskey, saveIdentityFile, type Unlocked, unlockRemembered } from "./identity.js";
 import { Lists } from "./screens/Lists.js";
@@ -13,13 +13,15 @@ import { ListView } from "./screens/ListView.js";
 import { PasskeyOffer, Passkeys } from "./screens/Passkeys.js";
 import { Unlock } from "./screens/Unlock.js";
 import { Vault } from "./sealed.js";
-import { ListSession, type SessionEnv } from "./session.js";
+import { isFolderUnreachable, ListSession, type SessionEnv } from "./session.js";
 import { IconAlert, IconLock, Logo } from "./ui.js";
 
 // visible to Google and to collaborators, so people can tell their lists apart in Drive (proposal 0003 § amendment)
 const GOOGLE_TOKEN = "google/token";
 const driveFolderName = (listName: string) => `Strandbox – ${listName.trim().slice(0, 100) || "list"}`;
 const cfg = readConfig(import.meta.env as Record<string, string | undefined>);
+/** The Google Picker is configured: under drive.file it is the only way to reach a folder the app did not create. */
+const canPick = Boolean(cfg.apiKey || cfg.appId);
 
 function rp(): { rpId: string | null; rpError: string | null } {
   try {
@@ -115,13 +117,21 @@ export function App() {
   const lock = useDeviceLock(me?.device.deviceId ?? null);
   const online = useOnline();
   const vault = useMemo(() => (me ? new Vault(me.identity, kv) : null), [me]);
-  const env: SessionEnv = useMemo(() => ({ canSync: () => auth.signedIn, online: () => navigator.onLine }), [auth]);
+  const env: SessionEnv = useMemo(
+    () => ({ canSync: () => auth.signedIn, online: () => navigator.onLine, fullDrive: () => auth.fullDrive }),
+    [auth],
+  );
 
   /** A Google sign-in that failed, shown until dismissed (a sign-in never fails silently). */
   const [authError, setAuthError] = useState<string | null>(null);
 
+  /** Google's token service (the Worker) is unavailable: the token model, one-hour tokens (proposal 0008). */
+  const [degraded, setDegraded] = useState(false);
   useEffect(() => {
-    auth.onChange = setSignedIn;
+    auth.onChange = (s) => {
+      setSignedIn(s);
+      setDegraded(auth.degraded);
+    };
   }, [auth]);
 
   // back from Google in redirect UX (installed iOS web app, or a popup that could not open): take the code out of the
@@ -251,14 +261,38 @@ export function App() {
     if (!navigator.onLine) throw new Error(`${what} needs a connection to Google Drive: you are offline.`);
     if (!auth.signedIn) throw new Error(`${what} needs Google Drive: sign in with Google first.`);
   };
+  /**
+   * The Google Picker narrowed to one folder (proposal 0008): picking it grants this app access under drive.file.
+   * True when the user picked that folder.
+   */
+  const grantAccess = async (folderId: string): Promise<boolean> =>
+    (await pickFolders(cfg, await auth.getAccessToken(), { fileIds: [folderId], title: "Select this list's folder" })).includes(folderId);
   /** From the local store when this device has a copy (instant, works offline), otherwise from Drive. */
   const openList = async (folderId: string) => {
     const { me, vault } = unlocked();
     const local = await ListSession.openLocal(adapter, me, vault, env, folderId);
     if (local) return open(local);
     needsDrive("Opening a list for the first time on this device");
-    open(await ListSession.open(adapter, me, vault, env, folderId));
+    try {
+      open(await ListSession.open(adapter, me, vault, env, folderId));
+    } catch (e) {
+      if (!canPick || !isFolderUnreachable(e, folderId)) throw e;
+      // a list known on this device that Drive does not give this app (drive.file): ask once through the Picker
+      if (!(await grantAccess(folderId)))
+        throw new Error("Strandbox has no access to this list's folder. Select it in Google Drive's window to grant access.");
+      open(await ListSession.open(adapter, me, vault, env, folderId));
+    }
   };
+
+  /** Signs in to Google again from a click (banner, or a Drive action's button), then syncs the open list. */
+  const reconnect = () =>
+    auth.signIn("").then(
+      () => {
+        setAuthError(null);
+        return session?.sync();
+      },
+      (e) => setAuthError(describeError(e)),
+    );
 
   let body: React.ReactNode;
   if (!me && booting)
@@ -301,20 +335,22 @@ export function App() {
   else if (session)
     body = (
       <>
-        {!signedIn && online && (
-          <ReconnectBanner
-            onReconnect={() =>
-              auth.signIn("").then(
-                () => {
-                  setAuthError(null);
-                  return session.sync();
-                },
-                (e) => setAuthError(describeError(e)),
-              )
-            }
-          />
-        )}
-        <ListView session={session} onBack={() => setSession(null)} />
+        {!signedIn && online && <ReconnectBanner onReconnect={reconnect} />}
+        <ListView
+          session={session}
+          onBack={() => setSession(null)}
+          onReconnect={reconnect}
+          limitedScope={!auth.fullDrive}
+          onGrant={
+            canPick
+              ? async () => {
+                  if (!(await grantAccess(session.engine.folder.id))) return false;
+                  await session.sync({ access: true });
+                  return true;
+                }
+              : undefined
+          }
+        />
       </>
     );
   else
@@ -340,7 +376,7 @@ export function App() {
           online={online}
           signedIn={signedIn}
           email={email}
-          canPick={Boolean(cfg.apiKey || cfg.appId)}
+          canPick={canPick}
           onSignIn={() => auth.signIn(backedUp.current ? "" : "consent")}
           onSignOut={() => auth.signOut()}
           onCreate={async (name) => {
@@ -350,7 +386,7 @@ export function App() {
             open(s);
           }}
           onOpen={openList}
-          onPick={async () => pickFolder(cfg, await auth.getAccessToken())}
+          onPick={async (only) => (only ? ((await grantAccess(only)) ? only : null) : pickFolder(cfg, await auth.getAccessToken()))}
         />
         {identityFile && (
           <Passkeys
@@ -406,6 +442,11 @@ export function App() {
             <button type="button" className="link" onClick={() => setAuthError(null)}>
               dismiss
             </button>
+          </p>
+        )}
+        {degraded && me && (
+          <p className="muted small" role="status" data-testid="token-service-note">
+            Google's token service is unavailable: Google may ask you to sign in again every hour.
           </p>
         )}
         {body}
