@@ -9,6 +9,7 @@ memory until a minute before it expires. Neither token is ever logged or put in 
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.parse
 from collections.abc import Callable
@@ -63,15 +64,22 @@ class WorkerTokenProvider:
         self._token: str | None = None
         self._expires = 0.0
         self.scopes: set[str] = set()  # as granted, from the last refresh
+        # the engine downloads from several threads: one refresh at a time, the others reuse its token
+        self._lock = threading.Lock()
 
     def __repr__(self) -> str:
         return f"WorkerTokenProvider(api={self._api!r})"
 
     def __call__(self, refresh: bool = False) -> str:
-        if refresh or self._token is None or self._clock() >= self._expires:
-            self._refresh()
-        assert self._token is not None
-        return self._token
+        """The access token, kept in memory until a minute before it expires (one Worker call per process and hour).
+        `refresh` (after a 401) asks for a new one."""
+        stale = self._token
+        with self._lock:
+            # after a 401, a token another thread already replaced is the fresh one
+            if (refresh and self._token == stale) or self._token is None or self._clock() >= self._expires:
+                self._refresh()
+            assert self._token is not None
+            return self._token
 
     def revoke(self) -> None:
         """Revokes the refresh token at Google (through the Worker)."""

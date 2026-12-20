@@ -273,6 +273,12 @@ Design: [proposal 0008](docs/proposals/0008-drive-file-scope.md). **No format ch
 
 **Not done / to verify.** V6c, V6d, V6e (TESTING-google-drive.md § 4); the agent's dedicated mode still requests `drive` (separate account; it needs to stay a test user once `drive` is removed from Data Access, or use own mode); GIS `include_granted_scopes` defaults to true, so users who granted `drive` before may keep it until they revoke Strandbox; if V6d is ✘, propagation between members is ~30 s instead of ~5 s (J4 criterion "under 10 s"): lower `FALLBACK_SYNC_MS` or accept.
 
+## 3j. Faster agent runs, folder link, neutral folder names (2026-12-20)
+
+**No format change.**
+
+- **Agent performance** (`agent join`, `strandbox-tasks --drive`, MCP tools). Measured first on the fake Drive with a request counter and 150 ms of simulated latency (`python/tests/drive_bench.py`; owner + member + agent, ~30 tasks, a v2 → v3 archive): every run listed the folder level by level and downloaded every file again, one request at a time. The Python engine now syncs like the TypeScript one: listing, then the changed files in parallel (thread pool, 6 in flight), then the local reconciliation; files are cached by `rev` in the local store (`fc/`, `cache/list.json`, the same keys and content as the web app's store: signed or encrypted bytes, no decrypted content); `open` reads `list.json` in the first download batch and, after an invitee writes its member document, applies the listing it has instead of listing again. The Python adapter runs the folder check and the first listing round at once (as TS does) and can be seeded with the directory ids of the last run (the agent keeps them in its home), so a later run lists the whole list in one round. The Worker token provider is thread-safe (one refresh at a time). Both adapters now drop a known directory that was trashed or moved out of the list, with what it holds (it used to keep listing its children until the next session). Results: `agent join` 18 requests / 3.0 s → 15 / 1.6 s; `list` or MCP `list_tasks` in a new process 14 / 2.4 s → 2 / 0.4 s (+1 Worker refresh per process, unchanged); second MCP call in one process 10 → 2. A request-budget test (`python/tests/test_drive_budget.py`) keeps them there.
+
 ## 4. Results of the "to verify" items
 
 | Spec item | Result | How |

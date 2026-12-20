@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import re
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -76,6 +77,7 @@ class FakeDrive:
         self.clock = START_CLOCK
         self.id_counter = 0
         self.calls: list[str] = []
+        self._lock = threading.RLock()
         # called before every request; returning (status, body) short-circuits it (rate limits, failures)
         self.before: Callable[[FakeRequest], tuple[int, Any] | None] | None = None
         # called after a successful file creation (lets a test add a concurrent duplicate)
@@ -306,6 +308,11 @@ class FakeDrive:
     # ---------------------------------------------------------------- HTTP
 
     def transport(self, method: str, url: str, headers: dict[str, str], body: bytes | None) -> HttpResponse:
+        # one request at a time: the engine downloads in parallel threads (Drive itself serves them concurrently)
+        with self._lock:
+            return self._transport(method, url, headers, body)
+
+    def _transport(self, method: str, url: str, headers: dict[str, str], body: bytes | None) -> HttpResponse:
         u = urlsplit(url)
         query = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
         token = (headers.get("Authorization") or "").removeprefix("Bearer ")

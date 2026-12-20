@@ -44,6 +44,20 @@ describe("GDriveAdapter basics", () => {
     expect(await A.account()).toEqual({ accountId: alice.permissionId, email: "alice@example.com" });
   });
 
+  it("drops a known directory that was moved out of the list, with what it holds", async () => {
+    const d = new FakeDrive();
+    const alice = d.addAccount("alice@example.com");
+    const A = adapterFor(d, alice);
+    const folder = await A.createFolder("l");
+    await A.write(folder, "log/d_a.jsonl", utf8("a\n"), CREATE_ONLY);
+    await A.write(folder, "membership/d_a.jsonl", utf8("m\n"), CREATE_ONLY);
+    expect((await A.list(folder, "")).map((m) => m.path)).toEqual(["log/d_a.jsonl", "membership/d_a.jsonl"]);
+    // the directory id stays in the adapter's cache: its children must not be listed once it left the list
+    const log = d.find("log", folder.id)[0] as { parents: string[] };
+    log.parents = ["root"];
+    expect((await A.list(folder, "")).map((m) => m.path)).toEqual(["membership/d_a.jsonl"]);
+  });
+
   it("emulates create-only and the revision check with the content checksum", async () => {
     const d = new FakeDrive();
     const A = adapterFor(d, d.addAccount("alice@example.com"));

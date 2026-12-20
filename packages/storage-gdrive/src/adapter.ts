@@ -227,13 +227,16 @@ export class GDriveAdapter implements StorageAdapter {
     let level = dirPath;
     let kids: DriveFile[] | null = first;
     const seen = new Set<string>();
+    const via = new Map<string, string>(); // item id → the directory it was listed in
     while (level.size) {
       kids ??= await this.children([...level.keys()]);
       for (const id of level.keys()) seen.add(id);
       const next = new Map<string, string>();
       for (const k of kids) {
-        const parentPath = (k.parents ?? []).map((p) => dirPath.get(p)).find((x) => x !== undefined);
-        if (parentPath === undefined || isWorkspaceDoc(k) || tree.ids.has(k.id)) continue;
+        const parent = (k.parents ?? []).find((p) => dirPath.has(p));
+        if (parent === undefined || isWorkspaceDoc(k) || tree.ids.has(k.id)) continue;
+        const parentPath = dirPath.get(parent) as string;
+        via.set(k.id, parent);
         tree.ids.add(k.id);
         const path = parentPath ? `${parentPath}/${k.name}` : k.name;
         const g = k.mimeType === FOLDER_MIME ? dirGroups : fileGroups;
@@ -246,7 +249,17 @@ export class GDriveAdapter implements StorageAdapter {
       level = next;
       kids = null;
     }
-    // directories known from an earlier scan but gone now (trashed) are not in dirGroups and are dropped
+    // a directory known from an earlier scan that was trashed or moved out of the list is not found under the list
+    // folder in this one: it is dropped with what it holds
+    const inside = (d: string, depth = 0): boolean =>
+      d === folder.id || (via.has(d) && depth < 64 && inside(via.get(d) as string, depth + 1));
+    for (const groups of [dirGroups, fileGroups])
+      for (const [path, xs] of groups) {
+        const kept = xs.filter((x) => inside(via.get(x.id) as string));
+        if (kept.length) groups.set(path, kept);
+        else groups.delete(path);
+      }
+    tree.ids = new Set([folder.id, ...[...tree.ids].filter((i) => via.has(i) && inside(via.get(i) as string))]);
     for (const [path, ds] of dirGroups) {
       ds.sort(canonicalOrder);
       tree.dirs.set(

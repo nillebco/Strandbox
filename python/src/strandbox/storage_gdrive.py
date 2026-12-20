@@ -27,6 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -353,6 +354,19 @@ class GDriveAdapter:
     def _known_dirs(self, folder: FolderRef) -> dict[str, list[str]]:
         return self._dir_ids.setdefault(folder.id, {"": [folder.id]})
 
+    def known_dirs(self, folder: FolderRef) -> dict[str, list[str]]:
+        """Directory ids of a list by path (no content, no name of any file): a client may keep them between runs and
+        give them back with `seed_dirs`, so that its next scan lists every known directory in one round."""
+        return {p: list(ids) for p, ids in self._known_dirs(folder).items()}
+
+    def seed_dirs(self, folder: FolderRef, dirs: dict[str, list[str]]) -> None:
+        """Directory ids from an earlier run (see `known_dirs`). A stale entry costs nothing: a scan drops directories
+        that are gone, and finds new ones level by level."""
+        known = self._known_dirs(folder)
+        for p, ids in dirs.items():
+            if isinstance(p, str) and isinstance(ids, list) and ids and all(isinstance(i, str) for i in ids):
+                known.setdefault(p, list(ids))
+
     def _scan(self, folder: FolderRef) -> _Tree:
         """Breadth-first listing of the whole list folder, with the duplicate-name rule applied."""
         # an inaccessible folder lists as empty: check it first so that a removed member gets "not found"
@@ -361,8 +375,11 @@ class GDriveAdapter:
         for path, ids in self._known_dirs(folder).items():
             for i in ids:
                 dir_path[i] = path
-        root = self._meta(folder.id)
-        first = self._children(list(dir_path))
+        # the two calls are independent: run them at once, as the TypeScript adapter does (Promise.all)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            root_f = pool.submit(self._meta, folder.id)
+            first = self._children(list(dir_path))
+            root = root_f.result()
         if root.get("trashed") or root.get("mimeType") != FOLDER_MIME:
             raise StorageNotFoundError(folder.id)
         tree = _Tree({"": [folder.id]}, {}, [], {folder.id})
@@ -371,15 +388,18 @@ class GDriveAdapter:
         level = dict(dir_path)
         kids: list[dict[str, Any]] | None = first
         seen: set[str] = set()
+        via: dict[str, str] = {}  # item id -> the directory it was listed in
         while level:
             if kids is None:
                 kids = self._children(list(level))
             seen.update(level)
             nxt: dict[str, str] = {}
             for k in kids:
-                parent_path = next((dir_path[p] for p in k.get("parents") or [] if p in dir_path), None)
-                if parent_path is None or _is_workspace_doc(k) or k["id"] in tree.ids:
+                parent = next((p for p in k.get("parents") or [] if p in dir_path), None)
+                if parent is None or _is_workspace_doc(k) or k["id"] in tree.ids:
                     continue
+                parent_path = dir_path[parent]
+                via[k["id"]] = parent
                 tree.ids.add(k["id"])
                 path = f"{parent_path}/{k['name']}" if parent_path else k["name"]
                 g = dir_groups if k.get("mimeType") == FOLDER_MIME else file_groups
@@ -390,7 +410,18 @@ class GDriveAdapter:
                         nxt[k["id"]] = path
             level = nxt
             kids = None
-        # directories known from an earlier scan but gone now (trashed) are not in dir_groups and are dropped
+
+        def inside(d: str, depth: int = 0) -> bool:
+            """Was directory `d` found in this scan, under the list folder? A directory known from an earlier scan
+            (or run) that was trashed or moved out of the list is not: it is dropped with what it holds."""
+            return d == folder.id or (d in via and depth < 64 and inside(via[d], depth + 1))
+
+        for groups in (dir_groups, file_groups):
+            for path in list(groups):
+                groups[path] = [x for x in groups[path] if inside(via[x["id"]])]
+                if not groups[path]:
+                    del groups[path]
+        tree.ids = {folder.id} | {i for i in tree.ids if i in via and inside(via[i])}
         for path, ds in dir_groups.items():
             tree.dirs[path] = [d["id"] for d in sorted(ds, key=canonical_key)]
         for path, fs in file_groups.items():

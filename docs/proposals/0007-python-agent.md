@@ -61,6 +61,13 @@ The agent "home" (`$STRANDBOX_HOME`, default `$XDG_STATE_HOME/strandbox-agent`, 
 index of the folders the agent has joined (folder id, list id, an optional local alias). The list name is
 decrypted content and is not stored there; `list_lists` reads it from the list each time.
 
+> Amendment (2026-12-20, performance): per list, the home also keeps what the web app keeps in its local store
+> (proposal 0004): `list.json` and, under `fc/`, the last downloaded storage bytes of the files the engine reads
+> (member documents, log and membership files, archives, key files addressed to the agent), each with its `rev`, so
+> that a run downloads only the files whose `rev` changed; plus the Drive directory ids of the list
+> (`cache/gdrive-dirs.json`, ids only), so that the first listing of a run takes one round. All of it is signed or
+> encrypted storage content or public metadata: still no secret and no decrypted content.
+
 ## 2. Google account and tokens
 
 **One command.** `strandbox agent setup --pass-vault <vault> [--google-account dedicated|own] [--force]` does,
@@ -164,7 +171,8 @@ for it).
 `createdTime`, then smallest id, others reported by `conflict_copies` as `<path> (duplicate <id>)`; Workspace
 documents ignored; create-only emulated with `files.generateIds` + multipart create + read-after-write;
 `rev` = `md5Checksum` checked before each `PATCH`; directory id cache and a breadth-first scan that lists every
-known directory in the first round; `remove` deletes own files and takes others' files out of the folder
+known directory in the first round (the folder check and that round run at once; a known directory that is gone or
+moved out of the list is dropped with what it holds); `remove` deletes own files and takes others' files out of the folder
 (`removeParents`, proposal 0006); `share` / `unshare` / `list_access` through `permissions`; retries on 429,
 403 `rateLimitExceeded`/`userRateLimitExceeded`, 5xx and network errors with `min(2^n s + jitter ≤ 1000 ms, 32 s)`
 (jitter from `secrets`), 5 retries; one token refresh on 401; 404 → `StorageNotFoundError`, other 403 →
@@ -175,6 +183,15 @@ log. Endpoints are those already verified for proposals 0003 and 0006 (Drive RES
 
 The two fakes share a JSON dump format, so a cross-language test runs the TypeScript owner and the Python agent
 on the same fake Drive state.
+
+The Python engine syncs like the TypeScript one: the listing, then every changed file at once (a bounded thread pool,
+6 downloads in flight), then the local reconciliation. `open` reads `list.json` in that same batch (once; it is
+cached afterwards), and an invitee that writes its member document applies the listing it already has instead of
+listing the folder again. The access token is kept in memory for the process (one Worker call per run and hour).
+Request budget on a realistic list (owner + member + agent, ~30 tasks, a v2 → v3 archive; `python/tests/drive_bench.py`,
+150 ms simulated latency per request): `agent join` 18 sequential requests (3.0 s) → 15 in 8 rounds (1.6 s); a later
+`strandbox-tasks --drive … list` or MCP `list_tasks` in a new process 14 (2.4 s) → 2 in one round (0.4 s, plus the
+Worker refresh); a second MCP call in the same process 10 → 2. `python/tests/test_drive_budget.py` keeps them there.
 
 ## 5. MCP server
 

@@ -8,12 +8,15 @@ Secrets come from the environment only (filled at run time by a secret manager s
 - `STRANDBOX_HOME`           optional, the agent home (default $XDG_STATE_HOME/strandbox-agent);
 - `STRANDBOX_DRIVE_ATTESTATION=0` optional, do not trust Drive's lastModifyingUser (fingerprints only).
 
-The home holds no secret: the local copy of signed lines per list (ciphertext and digests), a lock file and
-`lists.json` (folder id, list id, optional alias of each joined list).
+The home holds no secret and no decrypted content: per list, the local copy of signed lines (ciphertext and
+digests), the last downloaded storage content of the files the engine reads (`fc/`: signed or encrypted, as in the
+web app's local store), `list.json` and the list's Drive directory ids, so that a run downloads only what changed;
+plus a lock file and `lists.json` (folder id, list id, optional alias of each joined list).
 """
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -64,6 +67,9 @@ class ListRef:
     def as_dict(self) -> dict[str, Any]:
         return {"folder_id": self.folder_id, "list_id": self.list_id, "alias": self.alias, "joined": self.joined}
 
+
+# in each list's store: the Drive directory ids of the list (adapter cache, no content)
+DIRS_KEY = "cache/gdrive-dirs.json"
 
 DRIVE_FILE_REFUSED = (
     "folder {folder}: Google Drive does not give this agent the files other members wrote in this list. It uses your "
@@ -182,10 +188,12 @@ class Agent:
         """Opens (and syncs) a list; the first open writes the agent's member document. Call under `lock()`."""
         folder_id = self.resolve(ref)
         store = FileStore(self.home / "store" / "gdrive" / folder_id)
+        folder = self.adapter.folder(folder_id)
+        # Drive directory ids from the last run (ids only): the first listing then takes one round instead of four
+        with contextlib.suppress(ValueError, TypeError, AttributeError):
+            self.adapter.seed_dirs(folder, json.loads(store.get(DIRS_KEY) or b"{}"))
         try:
-            e = ListEngine.open(
-                self.adapter, self.adapter.folder(folder_id), self.me, TASKS_APP, store=store, auto_upgrade=True
-            )
+            e = ListEngine.open(self.adapter, folder, self.me, TASKS_APP, store=store, auto_upgrade=True)
         except StorageNotFoundError:
             if self._file_scoped():
                 raise StorageAccessError(
@@ -200,6 +208,9 @@ class Agent:
             if self._file_scoped() and "creator's member document not found" in str(err):
                 raise StorageAccessError(DRIVE_FILE_REFUSED.format(folder=folder_id)) from None
             raise
+        dirs = json.dumps(self.adapter.known_dirs(folder), sort_keys=True).encode()
+        if store.get(DIRS_KEY) != dirs:
+            store.put(DIRS_KEY, dirs)
         if e.has_key() and self._file_scoped() and not all(e.identity_known(m) for m in e.report().active):
             # members whose documents Drive hides from a drive.file token: the files others wrote are out of reach
             raise StorageAccessError(DRIVE_FILE_REFUSED.format(folder=folder_id))
