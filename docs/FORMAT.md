@@ -20,7 +20,7 @@ Strandbox has two layers:
 | Hex | lowercase. |
 | Timestamps `ts` / `added` / `created` | ISO 8601 UTC to the second, `YYYY-MM-DDTHH:MM:SSZ`. Informational only. |
 | Canonical JSON | **JCS (RFC 8785)**, safe integers only (\|n\| ≤ 2⁵³−1), no floats. |
-| JSONL | one line = `JCS(object)` + `"\n"`. A non-canonical line, or a trailing remainder without `"\n"`, is invalid. |
+| JSONL | one line = `JCS(object)` + `"\n"`. A non-canonical line is invalid. A trailing remainder without `"\n"` is **not read yet**: it is neither accepted nor an anomaly (§ 9.2). |
 | Line hash | `lh(line) = hex(SHA-256(bytes of the line without "\n"))`. |
 | Tagged hash | `H2(tag, obj) = SHA-256(UTF8("strandbox/v2/" + tag + "\n") \|\| JCS(obj))`. |
 | Head | `[seq, hash]`: the `seq` and line hash of the last line of a JSONL file as seen by someone; `[0, genesis]` for an empty or absent file (§ 9.2). |
@@ -195,7 +195,12 @@ To actually cut a member off, the owner **rotates** (§ 8.4), alone or as "remov
 
 ### 8.5 Admission (checked by the admitting member)
 
-For a `members/<id>.json` whose member is neither a member nor gone: valid signature; an account declared for the list's provider; the file's `modifiedBy.accountId` = the declared `account_id` (and `modifiedBy.email`, when provided, = the declared email, case-insensitive); an `invite` entry for that provider and email whose author is a current member. The admitting member then writes the key files (§ 7), then an `admit` entry.
+Admission is a decision of the admitting client; the `admit` entry has the same form in both cases below. For a `members/<id>.json` whose member is neither a member nor gone, always: valid signature; an account declared for the list's provider; an `invite` entry for that provider and the declared email (case-insensitive) whose author is a current member. Then, depending on the storage (§ 10.4):
+
+- **Storage with attestation**: the file's `modifiedBy.accountId` = the declared `account_id` (and `modifiedBy.email`, when provided, = the declared email). The client may admit without asking anyone.
+- **Storage without attestation**: the admitting member must supply the invitee's **fingerprint** (§ 10.5), obtained from the invitee out of band, and the client admits only if it equals the fingerprint computed from the member document. A client **never admits automatically** on such a storage, and must not offer the computed fingerprint for a yes/no confirmation.
+
+The admitting member then writes the key files (§ 7), then the `admit` entry.
 
 ### 8.6 Ownership transfer
 
@@ -230,6 +235,8 @@ Checkpoint line — exactly these fields, nothing encrypted:
 4. `prev` = line hash of the previous line; for the first line, `genesis = hex(SHA-256(UTF8("strandbox/v2/<kind>\n" + list_id + "\n" + device-id)))` with `kind` = `log` or `membership`.
 
 At the first failure, **the line and the whole rest of the file are ignored** and an issue `{path, line, reason}` is reported (`line` starting at 1).
+
+A trailing remainder without `"\n"` is not examined: the file is read up to its last complete line and the remainder waits for the next sync. It is not an issue (a file can be half-written or half-synced); a real truncation is caught by § 10.2.
 
 ### 9.3 Acceptance of chain-valid lines
 
@@ -272,6 +279,26 @@ A client without a local copy (new device) relies on **checkpoints**: for every 
 
 - **By the owner (automatic).** A device that finds its own file truncated, diverged or missing rewrites it from its local copy (with the provider's revision check), and reports the issue. If the remote file extends the local copy, the device adopts the remote lines instead.
 - **By another member (explicit only).** Another member holding the verbatim signed lines **may** republish them, but only as an explicit action, only when the remote file is a strict prefix of its copy (truncated or missing — never diverged), and with the revision check. It is never done automatically: automatic republication would turn every file into a multi-writer file, where two helpers and the returning owner race and a whole-file rewrite can drop the owner's newer lines. Explicit restoration is safe for integrity because the lines are signed and chained, so whoever uploads them cannot alter them.
+
+### 10.4 Storage capabilities
+
+A storage adapter declares what the storage guarantees; the kernel chooses its rules from these three facts, never from a provider name.
+
+| Capability | Meaning | When absent |
+|---|---|---|
+| `attestation` | the storage tells which account last wrote a file (`modifiedBy`) | admission requires the fingerprint (§ 8.5) |
+| `access_list` | the storage can list the accounts that have access, and share/unshare by email | the sync report says `access list unavailable for this storage`; sharing and unsharing are done by the user in the provider's own app |
+| `create_only` | create-only writes and revision checks are enforced by the storage | they only hold on the local device; correctness then relies on single-writer files and on key ids in key paths (§ 3, § 7) |
+
+**Reading a storage that delivers files loosely** (a folder kept in sync by a desktop client):
+
+- only the paths of § 3 are format files; every other file is ignored (temporary files, OS metadata, placeholders);
+- a non-format file located in a format directory whose name starts with the name of a format file up to its extension — a conflict copy such as `d_abc (conflicted copy).jsonl` or `<member-id> (1).json` — is reported as the sync issue `conflict copy` (with its path) and otherwise ignored;
+- a file shorter than the local copy is reported as `file truncated` (§ 10.2) even though it may only be late; the client keeps serving its copy, and the issue disappears when the file is complete.
+
+### 10.5 Fingerprint
+
+`fingerprint(member)` = six words of the BIP39 English list encoding the first 66 bits of `SHA-256(UTF8("strandbox/v1/fingerprint\n" + ed25519_pub (b64) + "\n" + age_recipient))`. It identifies a member's identity keys, is the same in every list, and is compared ignoring case and surrounding whitespace.
 
 ## 11. Domains
 
@@ -328,3 +355,6 @@ Decisions 1–16 of version 1 are in [FORMAT-v1.md § 13](FORMAT-v1.md); those t
 | 26 | History for new members | a new member receives every key of every epoch (§ 7) | kept from v1 (decision 7) **pending snapshots**: without them a new member cannot rebuild the document; consequence: it reads the whole history, deleted content included |
 | 27 | Member documents | unchanged from v1 | rolling a member document back to an older signed version is not detected yet (open) |
 | 28 | v1 lists | read-only: opened by the v1 reader, never written, no in-place upgrade | keeps old vectors readable at the cost of a frozen copy of the v1 reader |
+| 29 | Storage capabilities | `attestation`, `access_list`, `create_only` declared by the adapter (§ 10.4) | the same kernel runs on a provider API and on a folder kept in sync by a desktop client; see proposal 0002 |
+| 30 | Admission without attestation | fingerprint supplied by the admitting member, never automatic (§ 8.5) | without attestation an invite alone would let anyone who can write to the folder obtain the keys |
+| 31 | Trailing partial line | not read, not an issue (§ 9.2) — replaces the `incomplete last line` issue | half-written and half-synced files are normal on a synced folder; real truncation is covered by § 10.2 |
