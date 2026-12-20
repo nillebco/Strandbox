@@ -2,7 +2,8 @@
  * In-memory fake of the subset of Drive REST v3 used by GDriveAdapter, exposed as a fetch function. Test-only.
  * It reproduces what matters for the adapter: names not unique in a folder, no create-only, no If-Match,
  * creator-owned files, access inherited from folder permissions, lastModifyingUser, md5Checksum, changes.list.
- * Hooks let tests inject rate limits and concurrent writers.
+ * Hooks let tests inject rate limits and concurrent writers. `dump()` / `FakeDrive.load()` use the JSON format of the
+ * Python port (python/tests/fake_gdrive.py), so a TypeScript and a Python client can work on the same state in turn.
  */
 import { createHash } from "node:crypto";
 import type { FetchLike } from "./http.js";
@@ -37,6 +38,14 @@ export interface FakeFile {
   perms: Perm[];
   appData: boolean;
 }
+export interface FakeDriveDump {
+  v: 1;
+  accounts: FakeAccount[];
+  files: (Omit<FakeFile, "data"> & { data: string })[];
+  changes: { seq: number; fileId: string }[];
+  clock: number;
+  idCounter: number;
+}
 export interface FakeRequest {
   method: string;
   path: string;
@@ -60,6 +69,34 @@ export class FakeDrive {
   before?: (r: FakeRequest) => FakeResponse | undefined;
   /** Called after a successful file creation (lets a test add a concurrent duplicate). */
   afterCreate?: (f: FakeFile) => void;
+
+  /** The whole state as JSON (shared format with python/tests/fake_gdrive.py). */
+  dump(): FakeDriveDump {
+    return {
+      v: 1,
+      accounts: this.accounts.map((a) => ({ ...a })),
+      files: [...this.files.values()].map((f) => ({
+        ...f,
+        data: Buffer.from(f.data).toString("base64"),
+        parents: [...f.parents],
+        perms: f.perms.map((p) => ({ ...p })),
+      })),
+      changes: this.changes.map((c) => ({ ...c })),
+      clock: this.clock,
+      idCounter: this.idCounter,
+    };
+  }
+
+  static load(d: FakeDriveDump): FakeDrive {
+    if (d.v !== 1) throw new Error("fake drive dump: unknown version");
+    const fd = new FakeDrive();
+    fd.accounts.push(...d.accounts.map((a) => ({ ...a })));
+    for (const f of d.files) fd.files.set(f.id, { ...f, data: new Uint8Array(Buffer.from(f.data, "base64")), parents: [...f.parents] });
+    fd.changes = d.changes.map((c) => ({ ...c }));
+    fd.clock = d.clock;
+    fd.idCounter = d.idCounter;
+    return fd;
+  }
 
   addAccount(email: string, opts: { emailVisible?: boolean } = {}): FakeAccount {
     const n = this.accounts.length + 1;
