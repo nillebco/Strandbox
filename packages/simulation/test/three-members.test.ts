@@ -57,7 +57,7 @@ describe("3-member simulation on storage-memory", () => {
 
     // access-without-key detection: Mallory has provider-side access without being a member
     // (Carol is invited but not admitted yet: she shows up too)
-    expect((await A.checkAccess()).map((a) => a.accountId)).toEqual(["acct-mallory", "acct-carol"]);
+    expect(((await A.checkAccess()) ?? []).map((a) => a.accountId)).toEqual(["acct-mallory", "acct-carol"]);
     await alice.adapter.unshare(A.folder, "mallory@example.com");
 
     await B.sync();

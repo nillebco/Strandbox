@@ -53,11 +53,12 @@ describe("v2 log/<device>.jsonl", () => {
     expect(r.valid).toHaveLength(1);
     expect(r.issue).toMatchObject({ line: 2 });
   });
-  it("reorder, replay, incomplete line, wrong key, v1 line", () => {
+  it("reorder, replay, partial last line, wrong key, v1 line", () => {
     const l = makeLog(3);
     expect(validate(bytes([l[1] as string])).issue?.reason).toBe("prev mismatch");
     expect(validate(bytes([l[0] as string, l[0] as string])).issue?.reason).toBe("seq not strictly increasing");
-    expect(validate(bytes(l, false)).issue?.reason).toBe("incomplete last line");
+    const partial = validate(bytes(l, false)); // a trailing partial line waits: not an issue
+    expect([partial.issue, partial.valid.length]).toEqual([undefined, 2]);
     expect(
       validateLogFile(bytes(l), initialCursor("log", LIST, dev.deviceId), deviceFromSeed(new Uint8Array(32).fill(2)).pub).issue?.reason,
     ).toBe("invalid signature");

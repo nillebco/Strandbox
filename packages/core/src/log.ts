@@ -134,7 +134,8 @@ export function validateChain<T extends { seq: number; prev: string }>(
   const valid: ValidLine<T>[] = [];
   let cursor = { ...from };
   if (bytes.length < from.offset) return { valid, cursor, issue: { line: 0, reason: "file truncated" } };
-  const { lines, incomplete } = splitLines(bytes, from.offset);
+  // A trailing remainder without "\n" is not read yet: neither accepted nor an anomaly (§ 9.2).
+  const { lines } = splitLines(bytes, from.offset);
   let index = 0;
   for (const l of lines) {
     index++;
@@ -150,7 +151,6 @@ export function validateChain<T extends { seq: number; prev: string }>(
     cursor = { offset: l.end, lastSeq: line.seq, prev: hash };
     valid.push({ index, raw: l.raw, hash, line, end: l.end });
   }
-  if (incomplete) return { valid, cursor, issue: { line: index + 1, reason: "incomplete last line" } };
   return { valid, cursor };
 }
 

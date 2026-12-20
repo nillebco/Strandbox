@@ -83,7 +83,7 @@ describe("owner role", () => {
     await (await forge(cloud, folder, carol, A.listId)).op(genesis, "forged by carol after her removal");
     expect((await A.sync()).issues).toEqual([]);
     expect(titles(A)).toContain("forged by carol after her removal"); // ...but nothing rejects her lines: there is no cutoff
-    expect((await A.checkAccess()).map((a) => a.accountId)).toEqual(["acct-carol"]); // what the client can do: warn
+    expect(((await A.checkAccess()) ?? []).map((a) => a.accountId)).toEqual(["acct-carol"]); // what the client can do: warn
 
     // --- Dave: removed with rotation
     await add(D, "from dave, read by the owner");

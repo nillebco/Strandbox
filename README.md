@@ -96,14 +96,19 @@ How membership works since format v2 (details and limits in [`docs/FORMAT.md`](d
 
 ## The `strandbox-tasks` CLI (Python)
 
-In this POC a list lives in a **local directory** that mimics a provider (list files + `.meta/` for the ACL and the simulated `modifiedBy` attestation). The agent "home" holds `config.json`, `identity.enc` (encrypted, unlocked with the recovery key — no passkey on a CLI), `device.key` (dedicated device key, mode 0600) and `store/<list_id>/` (local copy of the signed lines, used to detect truncation and to repair the agent's own files).
+A list lives in a local directory. Two storages exist, chosen at `init`:
+
+- `--storage synced` (default): a folder kept in sync by a desktop client (Proton Drive, Dropbox, Google Drive). Sharing is done by hand in the provider's app, nothing attests who wrote a file, so `admit` needs the invitee's fingerprint: `admit <list> --member <id> --fingerprint "six words"`. **Step-by-step guide for a real two-person test: [docs/TESTING-synced-folder.md](docs/TESTING-synced-folder.md).**
+- `--storage simulated`: the test double that mimics a provider API (list files + `.meta/` for the ACL and the simulated `modifiedBy` attestation). The example below uses it.
+
+`--email` and `--account-id` are self-declared labels; nothing verifies them. The agent "home" holds `config.json`, `identity.enc` (encrypted, unlocked with the recovery key — no passkey on a CLI), `device.key` (dedicated device key, mode 0600) and `store/<list_id>/` (local copy of the signed lines, used to detect truncation and to repair the agent's own files).
 
 ```bash
 cd python
 export STRANDBOX_HOME=/tmp/agent-home
 
 # 1. identity, device key and recovery key (24-word phrase written to a 0600 file)
-uv run strandbox-tasks init --account-id acct-agent --email agent@example.com --recovery-out /tmp/agent-recovery.txt
+uv run strandbox-tasks init --storage simulated --account-id acct-agent --email agent@example.com --recovery-out /tmp/agent-recovery.txt
 export STRANDBOX_RECOVERY_FILE=/tmp/agent-recovery.txt      # or STRANDBOX_RECOVERY_PHRASE="word1 word2 …"
 
 # 2. create a list and work on it (create / set / done / delete operations)

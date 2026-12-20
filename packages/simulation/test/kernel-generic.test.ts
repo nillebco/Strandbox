@@ -1,6 +1,6 @@
 /** The kernel is generic: same engine, a non-task schema (kvnotes), plus AppSpec validation. */
 import { checkAppSpec, ListEngine, UnsupportedAppError } from "@strandbox/core";
-import { canonicalize, fromUtf8 } from "@strandbox/crypto";
+import { canonicalize, fingerprint, fromUtf8, generateDevice, generateIdentity } from "@strandbox/crypto";
 import { TASKS_APP } from "@strandbox/tasks";
 import { describe, expect, it } from "vitest";
 import { actor, MemoryCloud } from "../src/helpers.js";
@@ -45,5 +45,36 @@ describe("generic kernel", () => {
     expect(() => checkAppSpec({ id: "Tasks", schema: 1, roots: {} })).toThrow();
     expect(() => checkAppSpec({ id: "tasks", schema: 0, roots: {} })).toThrow();
     expect(() => checkAppSpec({ id: "tasks", schema: 1, roots: { settings: "map" } })).toThrow(/reserved/);
+  });
+});
+
+describe("storage capabilities (FORMAT.md § 10.4)", () => {
+  it("without attestation, admission needs the invitee's fingerprint and is never automatic; no access list is reported as such", async () => {
+    const cloud = new MemoryCloud();
+    const caps = { attestation: false, accessList: false, createOnly: true };
+    const mk = async (name: string) => ({
+      adapter: cloud.addAccount({ accountId: `acct-${name}`, email: `${name}@example.com` }, caps),
+      me: { identity: await generateIdentity(), device: generateDevice() },
+    });
+    const words = (m: { me: { identity: { edPub: Uint8Array; ageRecipient: string } } }) =>
+      fingerprint(m.me.identity.edPub, m.me.identity.ageRecipient).join(" ");
+    const alice = await mk("alice");
+    const bob = await mk("bob");
+    const A = await ListEngine.create(alice.adapter, alice.me, KV_APP, "notebook");
+    await A.invite("bob@example.com");
+    await alice.adapter.share(A.folder, "bob@example.com");
+    const B = await ListEngine.open(bob.adapter, A.folder, bob.me, KV_APP);
+    const r = await A.sync();
+    expect(r.pending).toEqual([
+      { memberId: bob.me.identity.memberId, admissible: false, reason: "fingerprint confirmation required", email: "bob@example.com" },
+    ]);
+    expect(r.accessWithoutKey).toBeNull();
+    expect(await A.checkAccess()).toBeNull();
+    expect(await A.admitPending()).toEqual([]);
+    await expect(A.admit(bob.me.identity.memberId)).rejects.toThrow(/fingerprint confirmation required/);
+    await expect(A.admit(bob.me.identity.memberId, words(alice))).rejects.toThrow(/fingerprint mismatch/);
+    await A.admit(bob.me.identity.memberId, `  ${words(bob).toUpperCase()} `);
+    expect((await B.sync()).active).toEqual([alice.me.identity.memberId, bob.me.identity.memberId].sort());
+    expect(B.hasKey()).toBe(true);
   });
 });

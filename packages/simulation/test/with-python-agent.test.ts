@@ -39,6 +39,8 @@ describe.skipIf(!hasUv)("simulation with the Python agent", () => {
 
     cli(
       "init",
+      "--storage",
+      "simulated",
       "--account-id",
       agentAcct.accountId,
       "--email",

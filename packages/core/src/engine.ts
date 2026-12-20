@@ -8,6 +8,7 @@ import {
   genesisEpochId,
   keyId,
   type MemberIdentity,
+  fingerprint as memberFingerprint,
   mergeEpochId,
   newListId,
   newNtfyTopic,
@@ -86,6 +87,8 @@ export interface PendingMember {
   memberId: string;
   admissible: boolean;
   reason: string;
+  /** As declared by the member for this provider; not verified on a storage without attestation. */
+  email: string;
 }
 export interface SyncReport {
   /** Current epoch id, or null while several heads await a merge. */
@@ -96,8 +99,8 @@ export interface SyncReport {
   active: string[];
   issues: Issue[];
   pending: PendingMember[];
-  /** Accounts with provider-side access that are not active members. */
-  accessWithoutKey: AccountRef[];
+  /** Accounts with provider-side access that are not active members; null: access list unavailable for this storage. */
+  accessWithoutKey: AccountRef[] | null;
   /** Own files rewritten from the local copy during this sync. */
   repaired: string[];
 }
@@ -147,7 +150,7 @@ export class ListEngine {
   private fetchIssues: Issue[] = [];
   private issues: Issue[] = [];
   private repaired: string[] = [];
-  private accessWarnings: AccountRef[] = [];
+  private accessWarnings: AccountRef[] | null = [];
 
   private constructor(
     readonly adapter: StorageAdapter,
@@ -159,6 +162,7 @@ export class ListEngine {
     checkAppSpec(app);
     this.store = opts.store ?? new MemoryStore();
     this.now = opts.now ?? isoNow;
+    if (!adapter.capabilities.accessList) this.accessWarnings = null;
   }
 
   /** The shared document. The object is replaced when the accepted set of lines shrinks (FORMAT.md § 9.3). */
@@ -256,6 +260,9 @@ export class ListEngine {
     const all = [...new Set([...this.listing.map((m) => m.path).filter((p) => RE_FILE.test(p)), ...local])].sort();
     this.fetchIssues = [];
     this.repaired = [];
+    // § 10.4: conflict copies left by a sync client are reported and otherwise ignored
+    for (const path of ((await this.adapter.conflictCopies?.(this.folder)) ?? []).sort())
+      this.fetchIssues.push({ path, reason: "conflict copy" });
     for (const path of all) {
       const meta = byPath.get(path);
       let r: Uint8Array | null = null;
@@ -462,7 +469,8 @@ export class ListEngine {
     for (const id of [...this.members.keys()].sort())
       if (!this.ms.members.has(id) && !this.ms.gone.has(id)) {
         const why = this.admissibility(id);
-        pending.push({ memberId: id, admissible: why === null, reason: why ?? "ok" });
+        const email = this.members.get(id)?.doc.accounts.find((a) => a.provider === this.adapter.provider)?.email ?? "";
+        pending.push({ memberId: id, admissible: why === null, reason: why ?? "ok", email });
       }
     return {
       epoch: this.ms.current,
@@ -477,7 +485,11 @@ export class ListEngine {
   }
 
   /** Compares listAccess() with the accounts declared by active members for this provider. */
-  async checkAccess(): Promise<AccountRef[]> {
+  async checkAccess(): Promise<AccountRef[] | null> {
+    if (!this.adapter.capabilities.accessList) {
+      this.accessWarnings = null;
+      return null;
+    }
     const access = await this.adapter.listAccess(this.folder);
     const known = new Set<string>();
     for (const id of this.ms.members)
@@ -566,18 +578,25 @@ export class ListEngine {
 
   // ------------------------------------------------------------------ admission (invite, admit, remove)
 
-  /** null if admissible, otherwise the reason for refusal. */
-  private admissibility(memberId: string): string | null {
+  /** null if admissible, otherwise the reason for refusal (FORMAT.md § 8.5). */
+  private admissibility(memberId: string, fingerprint?: string): string | null {
     const m = this.members.get(memberId);
     if (!m) return "document missing";
     if (this.ms.gone.has(memberId)) return "member removed";
     const acct = m.doc.accounts.find((a) => a.provider === this.adapter.provider);
     if (!acct) return "no account declared for this provider";
+    if (!this.ms.invites.some((i) => i.provider === this.adapter.provider && i.email.toLowerCase() === acct.email.toLowerCase()))
+      return "no valid invitation for this email";
+    if (!this.adapter.capabilities.attestation) {
+      // no provider attestation: the admitting member vouches for the identity, out of band
+      if (fingerprint === undefined) return "fingerprint confirmation required";
+      const expected = memberFingerprint(fromB64(m.doc.ed25519_pub), m.doc.age_recipient).join(" ");
+      return fingerprint.toLowerCase().trim().split(/\s+/).join(" ") === expected ? null : "fingerprint mismatch";
+    }
     const mb = m.meta.modifiedBy;
     if (!mb || mb.accountId !== acct.account_id) return "modifiedBy ≠ declared account";
     if (mb.email !== undefined && mb.email.toLowerCase() !== acct.email.toLowerCase()) return "modifiedBy.email ≠ declared email";
-    const invited = this.ms.invites.some((i) => i.provider === this.adapter.provider && i.email.toLowerCase() === acct.email.toLowerCase());
-    return invited ? null : "no valid invitation for this email";
+    return null;
   }
 
   private async requireCurrent(): Promise<EpochNode> {
@@ -611,17 +630,30 @@ export class ListEngine {
     return this.ms.owner;
   }
 
-  /** Admits consistent invitees: wraps every key held, of every epoch, then writes an admit entry. */
-  async admitPending(): Promise<string[]> {
+  /**
+   * Admits consistent invitees: wraps every key held, of every epoch, then writes an admit entry.
+   * On a storage without attestation nobody is admitted automatically: `fingerprints` maps a member id to the
+   * six words the admitting member obtained from the invitee out of band.
+   */
+  async admitPending(fingerprints: Record<string, string> = {}): Promise<string[]> {
     const cur = await this.requireCurrent();
     const done: string[] = [];
     for (const id of [...this.members.keys()].sort()) {
-      if (this.ms.members.has(id) || this.admissibility(id) !== null) continue;
+      if (this.ms.members.has(id) || this.admissibility(id, fingerprints[id]) !== null) continue;
       for (const [epoch, ks] of this.keys) for (const key of ks.values()) await this.publishKey(epoch, key, [id]);
       await this.appendMembership(cur.id, { op: "admit", member: id });
       done.push(id);
     }
     return done;
+  }
+
+  /** Admits one pending member, or throws with the reason (wrong fingerprint, no invitation, ...). */
+  async admit(memberId: string, fingerprint?: string): Promise<void> {
+    await this.requireCurrent();
+    if (this.ms.members.has(memberId)) throw new Error("already a member");
+    const why = this.admissibility(memberId, fingerprint);
+    if (why !== null) throw new Error(`cannot admit: ${why}`);
+    await this.admitPending(fingerprint === undefined ? {} : { [memberId]: fingerprint });
   }
 
   async invite(email: string): Promise<void> {
