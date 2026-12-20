@@ -1,14 +1,14 @@
 # Strandbox POC report — milestones J0, J1 and J4 (Google Drive, first web app)
 
-Last updated: 2026-12-20 (offline-first web client, proposal 0004). Scope: J0 and J1 offline; J4 (Google Drive) and a first web app, tested against a fake Drive only. **Milestone order changed: J4 (Google Drive) now comes before J2 (Dropbox)**, because the first real two-person test uses two Google accounts on <https://strandbox.app>. Dropbox, ntfy and the MCP server are still out of scope.
+Last updated: 2026-12-20 (persistent session, proposal 0005). Scope: J0 and J1 offline; J4 (Google Drive) and a first web app, tested against a fake Drive only. **Milestone order changed: J4 (Google Drive) now comes before J2 (Dropbox)**, because the first real two-person test uses two Google accounts on <https://strandbox.app>. Dropbox, ntfy and the MCP server are still out of scope.
 
 ## Summary
 
 | | Result |
 |---|---|
-| `pnpm test` | **132 Vitest tests green** (crypto 10, core 29, tasks 5, storage-memory 1, simulation 60 including the simulations with the Python agent and 14 offline-first tests, storage-gdrive 21, web 6) |
-| `pnpm --filter @strandbox/web e2e` | **4 Playwright tests green** (Chromium 1.65.2, virtual WebAuthn authenticator with and without PRF, Google mocked: GIS stub + fake Drive; one test reloads the app with no network) |
-| `cd python && uv run pytest` | **91 tests green** (including Hypothesis and the shared-vector tests, v1 and v2) |
+| `pnpm test` | **170 Vitest tests green** (worker 11, crypto 12, core 29, tasks 5, storage-memory 1, simulation 61 including the simulations with the Python agent and the offline-first tests, storage-gdrive 21, web 30) |
+| `pnpm --filter @strandbox/web e2e` | **11 Playwright tests green** (Chromium 1.65.2, virtual WebAuthn authenticator with and without PRF, Google mocked: GIS stub with token and code models + fake Drive + mocked `/api/google/*`; two tests reload the app with no network) |
+| `cd python && uv run pytest` | **93 tests green** (including Hypothesis and the shared-vector tests, v1 and v2) |
 | `pnpm typecheck`, `pnpm lint` (Biome), `ruff check`, `ruff format --check` | green (Biome: 4 style warnings in the web CSS/components, no error) |
 | Real Google | **not run**: no test against the real Drive API, GIS or the Picker yet — see § 3c and [docs/TESTING-google-drive.md](docs/TESTING-google-drive.md) |
 | TS ↔ Python interoperability | primitives and signed documents are **identical byte for byte**; lists written by one side are read by the other with an identical state, for two different domains; both sides reject tampered lines the same way |
@@ -191,6 +191,24 @@ Problem: a passkey kept in Proton Pass sealed the identity on iOS; on a desktop 
 - One wrap per credential: re-registering a passkey replaces the entry of the device that set it up. Devices that already hold the identity keep their own entry (this device's wrap wins the merge), so both keep working, but the remote backup carries the wrap of the device that synced last, and a device restoring later gets that one. Adding a **new** passkey on the second device avoids this; with a provider that varies the PRF per client, each client needs its own passkey. Opening any of several wraps of one credential would lift this without a format change on disk, but changes what a reader must do: to decide.
 - Removing a passkey sticks only for the device and session that removed it: another device holding an older copy with that wrap brings it back at its next merge (no tombstones or timestamps in the format).
 - The real Proton Pass behaviour (iOS app vs browser extension) is reported, not reproduced here; TESTING-google-drive.md step 23 checks it by hand.
+
+## 3f. Persistent session (2026-12-20)
+
+Design: [proposal 0005](docs/proposals/0005-persistent-session.md). **No format change.** Goal: after a reload, even days later, land in the lists with Google Drive access.
+
+- **Remember this device** (`apps/web/src/remember.ts`): after an unlock the DEK of `identity.enc` is sealed with a **non-extractable** WebCrypto AES-GCM key generated on the device and stored in IndexedDB as the `CryptoKey` object (never exported); AAD binds the member id; fresh 12-byte IV per write. At load the stored `identity.enc` is opened with it (`openIdentityWithDek`) and the identity and device key are derived as after a passkey unlock — no network needed. Default on (checkbox at unlock and creation); removed by **Lock**, *Use another identity*, a `DifferentIdentityError` from the backup sync, and after 30 days without use (`REMEMBER_MAX_IDLE_DAYS`; a use = a silent unlock or the page coming back to the foreground, at most once a day). CLAUDE.md now allows WebCrypto non-extractable keys for local device-binding only (approved exception).
+- **Worker** (`apps/worker`, `wrangler.jsonc`: `main`, `assets.binding`, `run_worker_first: ["/api/*"]`): `POST /api/google/{status,token,refresh,revoke}`; POST + JSON + `X-Requested-With` + allowed `Origin` + 4 KiB body limit; client secret from the Worker secret `GOOGLE_CLIENT_SECRET`; only Google's error code is passed back; no storage, no logging, its own security headers (`_headers` does not apply to script answers).
+- **Web, Google**: code model (popup; redirect UX to `/auth/google` with a random `state` in `sessionStorage` for an installed iOS web app — the popup does nothing there, reported on a real device — and whenever the popup fails to open). The refresh token is sealed in the vault (readable at load on a remembered device). `getAccessToken` refreshes through the Worker, one request at a time, never a popup; offline it attempts nothing; a network or 5xx failure keeps the refresh token; `invalid_grant` drops it and shows *Reconnect Google*. Token model kept as the fallback (`VITE_GOOGLE_AUTH_MODE=auto` probes `/api/google/status`). Sign-in failures are always shown (a dismissable alert), including on the redirect return. The service worker never handles `/api/*`.
+- **Tests.** Worker (11, Google mocked): exchange/refresh/revoke form fields, PKCE pass-through, redirect-URI allowlist, strictness (method, origin, header, content type, size, JSON), error-code pass-through, unreachable/garbled Google, no console output. Web unit: the device-bound store (seal/open, key non-extractable, nothing readable at rest, expiry and touch, cleared, tampered/moved/half records), `GoogleAuth` (silent refresh, single flight, offline no request, network failure ≠ `invalid_grant`, `invalid_grant` drops, redirect state check, exchange, revoke). Playwright: reload lands in the lists without passkey (default on) and with Google; Lock → reload asks again; unticked → asks again; code popup → `/api/google/token`; expired tokens refreshed silently with no GIS call; `invalid_grant` → *Reconnect Google* → reconnect; offline reload with a remembered device: silent unlock, list from the store, *Offline — 1 change waiting*, no `/api` or Google request, back online → refresh → *Synced*, no `/api` URL in the cache; standalone redirect round trip (state checked, URL cleaned, forged state and cancelled consent shown); popup that cannot open → redirect, with an identity not remembered (exchange before the unlock, sealed after).
+
+**Not done / to verify.**
+
+- Nothing ran against real Google or Cloudflare. To verify (TESTING-google-drive.md § 2b): the popup exchange `redirect_uri` (`postmessage`, observed in Google's client script, vs "the origin" in the guide; configurable with `VITE_GOOGLE_CODE_REDIRECT_URI`); the iOS standalone redirect round trip (does Google come back inside the installed app?); `wrangler deploy` with `main` + assets (dry run OK).
+- PKCE is not used: undocumented for GIS and for web-server clients (proposal 0005).
+- GIS's code client always sends `prompt=consent`: the consent screen shows at every Google sign-in (rare now).
+- The redirect return continues at the saved path, but the app has no URL routes: an open list is not reopened.
+- "Use another identity" leaves the old identity's vault (incl. its refresh token) sealed in IndexedDB, as before for other vault data.
+- The `DifferentIdentityError` clearing, the 30-day limit in a real browser and the two-tab case have no end-to-end test (unit-tested store).
 
 ## 4. Results of the "to verify" items
 

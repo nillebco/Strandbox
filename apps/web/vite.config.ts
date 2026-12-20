@@ -7,7 +7,7 @@ import { defineConfig, type Plugin } from "vite";
 /**
  * Emits /sw.js, a small hand-written service worker that precaches the built app shell (docs/proposals/0004).
  * The cache name changes with the shell's content, so a deploy replaces the cache. Cross-origin requests (Google
- * APIs, Identity Services, Picker) are never handled or cached.
+ * APIs, Identity Services, Picker) and the Worker's /api/* are never handled or cached.
  */
 function serviceWorker(): Plugin {
   return {
@@ -66,8 +66,11 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   // only the app's own origin: Google API traffic never goes through this cache
   if (url.origin !== self.location.origin) return;
+  // the Worker's API (proposal 0005) is never answered from or stored in the cache
+  if (url.pathname.startsWith("/api/")) return;
   if (req.mode === "navigate") {
-    // standalone pages of public/ go to the network; every other navigation gets the cached app shell
+    // standalone pages of public/ go to the network; every other navigation (including the Google sign-in return
+    // /auth/google?code=…, whose query string stays in the page's address) gets the cached app shell
     if (PAGES.includes(url.pathname)) return;
     event.respondWith(caches.match("/", { cacheName: CACHE }).then((r) => r || fetch(req)));
     return;
@@ -80,6 +83,11 @@ self.addEventListener("fetch", (event) => {
 export default defineConfig({
   plugins: [react(), serviceWorker()],
   build: { outDir: "dist", target: "es2022", sourcemap: false, chunkSizeWarningLimit: 800 },
-  server: { port: 5173, strictPort: true },
+  // STRANDBOX_API_PROXY=http://localhost:8787 forwards /api/* to a local `npx wrangler dev` (proposal 0005)
+  server: {
+    port: 5173,
+    strictPort: true,
+    ...(process.env.STRANDBOX_API_PROXY ? { proxy: { "/api": process.env.STRANDBOX_API_PROXY } } : {}),
+  },
   preview: { port: 4173, strictPort: true },
 });

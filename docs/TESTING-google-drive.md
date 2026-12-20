@@ -10,7 +10,7 @@ In the Google Cloud project `83519627408`:
 
 1. **APIs**: enable the *Google Drive API* and the *Google Picker API*.
 2. **OAuth consent screen**: publishing status *Testing*; add both Google accounts as **test users** (Testing mode allows up to 100; consent expires after 7 days, then the app simply asks again). Scopes: `.../auth/drive` and `.../auth/drive.appdata`.
-3. **OAuth client** (type *Web application*, id `83519627408-s5mdr4n1s5itd0efc3uc1j3lt9bqgmqd.apps.googleusercontent.com`): *Authorized JavaScript origins* `http://localhost:5173` and `https://strandbox.app`. No redirect URI is needed (token model, popup).
+3. **OAuth client** (type *Web application*, id `83519627408-s5mdr4n1s5itd0efc3uc1j3lt9bqgmqd.apps.googleusercontent.com`): *Authorized JavaScript origins* `http://localhost:5173`, `http://localhost:4173` and `https://strandbox.app`. *Authorized redirect URIs* (redirect sign-in, proposal 0005): `https://strandbox.app/auth/google`, `http://localhost:5173/auth/google`, `http://localhost:4173/auth/google`. Copy the client **secret** into the Worker secret `GOOGLE_CLIENT_SECRET` (README § "Google refresh tokens"); without it the app uses the token model (a popup every hour).
 4. **API key** (optional, for the Picker): *Credentials → Create credentials → API key*, restrict it to *HTTP referrers* `http://localhost:5173/*` and `https://strandbox.app/*` and to the *Google Picker API*. Without a key the app still opens a list from its Drive folder link.
 
 ## 1. Run locally
@@ -56,7 +56,7 @@ Write down what you see at each ✔ (it goes into REPORT.md).
 14. Alice shares the folder by hand (Drive web) with a third address. ✔ After **Sync now**, the *Sync* tab lists that address under *Access without a key*. Remove that share again.
 15. Open a second tab of the app in the same profile and unlock. ✔ It says Strandbox is open in another tab.
 16. **Lock**, then unlock with the passkey; lock again and unlock with the 24 words. ✔ Both work.
-17. Leave a tab open more than an hour (the Google token lifetime). ✔ A banner offers **Reconnect Google**; after it, syncing resumes.
+17. Leave a tab open more than an hour (the Google access token lifetime). ✔ With the Worker secret set: syncing goes on with no banner and no popup (the token is refreshed through `/api/google/refresh`). Without it (token model): a banner offers **Reconnect Google**; after it, syncing resumes.
 
 ### Owner actions
 
@@ -69,6 +69,19 @@ Write down what you see at each ✔ (it goes into REPORT.md).
 21. On another browser profile signed in to Alice's Google account: **Restore from Google Drive** (the encrypted identity is backed up in the hidden app-data folder), then unlock with the passkey (if synced) or the 24 words. ✔ Alice's lists open; her new device is added to her member document automatically.
 22. On that second profile, unlocked: in **Passkeys**, **Add a passkey on this device**. ✔ Two passkeys are listed. **Lock**, then **Unlock with passkey** with the new one. ✔ It opens. Back on the first profile: **Lock**, unlock with the first passkey. ✔ It still opens, and **Passkeys** now lists both (merged from the Drive backup). **Remove** the second one there. ✔ One passkey left; the recovery phrase still unlocks.
 23. Proton Pass (or any provider that syncs one passkey to several apps): create the identity with a Proton Pass passkey on one client (e.g. the iOS app), restore it on another (e.g. the browser extension) and **Unlock with passkey**. If it says the passkey *did not unlock your identity*, unlock with the 24 words: the app offers **Re-register this passkey for this device** or **Add a passkey**. Try **Add a passkey** first (a new Proton Pass passkey for this client), lock, unlock with it. ✔ It opens here, and the original client still opens with its own. Record which client gives which result; re-registering instead replaces the passkey's entry in the identity file (see REPORT § 3e).
+
+## 2b. Persistent session (proposal 0005)
+
+On strandbox.app with `GOOGLE_CLIENT_SECRET` set (`POST /api/google/status` answers `{"available":true}`, README).
+
+1. Fresh profile: create or restore the identity with **Remember this device** ticked (default), **Sign in with Google**. ✔ Google's consent screen appears in a popup (it appears at every Google sign-in in code mode — expected). ✔ The app shows the account. DevTools → Network: one `POST /api/google/token` answered 200. ✔/✘ If it answers 400 `redirect_uri_mismatch`, record it: the popup exchange `redirect_uri` must then change (proposal 0005, "to verify").
+2. Close the tab, come back after more than an hour (or the next day): ✔ the lists show with no passkey prompt and no Google popup; opening a list syncs (`POST /api/google/refresh` 200 in Network).
+3. **Lock**, reload: ✔ the passkey is asked; after it, ✔ Drive works with no Google popup.
+4. Untick **Remember this device** at the next unlock, reload: ✔ the passkey is asked again.
+5. Offline: with the device remembered, turn the network off and reload: ✔ the app opens unlocked, lists open from the device, a task can be added (**Offline — 1 change waiting**), ✔ no request to `/api/` in DevTools while offline. Network back on: ✔ **Synced** with no popup.
+6. Revoke Strandbox at <https://myaccount.google.com/permissions>, then add a task: ✔ within a sync the app shows **Reconnect Google** (refresh refused with `invalid_grant`); after reconnecting, syncing resumes. (In OAuth *Testing* mode the same happens by itself after 7 days.)
+7. iPhone: Safari → strandbox.app → Share → *Add to Home Screen*; open it from the Home Screen, create or restore the identity, **Sign in with Google**. ✔ The app goes to Google's page and comes back to Strandbox (to `/auth/google`, then the address is cleaned) signed in. Record whether the return happens inside the installed app or in Safari, and any message shown (a sign-in failure is always shown, never silent).
+8. DevTools → Application → IndexedDB → `strandbox` → `kv`: ✔ `remember/key` is a `CryptoKey` (extractable: false), `remember/session` holds binary `iv`/`ct` only; ✔ *Local storage* is empty; ✔ *Cache storage* has no `/api/` URL.
 
 ## 3. Checks that settle the "to verify" items (proposal 0003)
 
@@ -114,15 +127,16 @@ Needs a production build (the service worker is only registered there): `pnpm --
 
 ## 5. On strandbox.app
 
-Deployment is a Cloudflare **Worker with static assets** (no Worker script), configured by `wrangler.jsonc` at the repository root ([static assets](https://developers.cloudflare.com/workers/static-assets/), [`_headers`](https://developers.cloudflare.com/workers/static-assets/headers/)):
+Deployment is a Cloudflare **Worker with static assets** and a small script for `/api/*` only (proposal 0005), configured by `wrangler.jsonc` at the repository root ([static assets](https://developers.cloudflare.com/workers/static-assets/), [`_headers`](https://developers.cloudflare.com/workers/static-assets/headers/), [script + assets](https://developers.cloudflare.com/workers/static-assets/routing/worker-script/)):
 
 - build command: `pnpm install --frozen-lockfile && pnpm --filter @strandbox/web build` (Node 22);
 - deploy command: `npx wrangler deploy` (wrangler is a root dev dependency);
 - build variables: `VITE_GOOGLE_CLIENT_ID`, `VITE_GOOGLE_APP_ID`, `VITE_GOOGLE_API_KEY` (public values, compiled into the bundle);
-- custom domain `strandbox.app` attached in the dashboard.
+- custom domain `strandbox.app` attached in the dashboard;
+- Worker secret `GOOGLE_CLIENT_SECRET` (Settings → Variables and Secrets → Add → type Secret), see README.
 
 Then repeat section 2 with Alice and Bob on two different computers, and run V5. Check the response headers of `https://strandbox.app/` (`Content-Security-Policy`, `Cross-Origin-Opener-Policy`) with `curl -sI https://strandbox.app/`, and of a deep link such as `https://strandbox.app/anything` (SPA fallback: same headers, `index.html`).
 
 ## What to send back
 
-The ✔/✘ of sections 2–4b, the V1–V5 answers, the propagation time measured at step 12, and any message from the *Sync* tab's issue list or from the browser console (they never contain keys or task content).
+The ✔/✘ of sections 2–4b (including 2b), the V1–V5 answers, the propagation time measured at step 12, and any message from the *Sync* tab's issue list or from the browser console (they never contain keys or task content).

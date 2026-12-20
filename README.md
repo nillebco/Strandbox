@@ -12,6 +12,7 @@ Strandbox is split in two layers:
 - File format v2 (authoritative): [`docs/FORMAT.md`](docs/FORMAT.md); why v2: [`docs/proposals/0001-membership-hardening.md`](docs/proposals/0001-membership-hardening.md); frozen v1: [`docs/FORMAT-v1.md`](docs/FORMAT-v1.md)
 - Google Drive storage (proposal 0003): [`docs/proposals/0003-google-drive.md`](docs/proposals/0003-google-drive.md); two-account manual test: [`docs/TESTING-google-drive.md`](docs/TESTING-google-drive.md)
 - Offline-first web client (proposal 0004, no format change): [`docs/proposals/0004-offline-first.md`](docs/proposals/0004-offline-first.md)
+- Persistent session — remember this device, Google refresh through the Worker (proposal 0005, no format change): [`docs/proposals/0005-persistent-session.md`](docs/proposals/0005-persistent-session.md)
 - Original design spec (historical): [`docs/SPEC.md`](docs/SPEC.md)
 - What was built, deviations, open issues, next steps: [`REPORT.md`](REPORT.md)
 - Rules for coding agents: [`CLAUDE.md`](CLAUDE.md)
@@ -36,11 +37,13 @@ packages/
 apps/
   web/             @strandbox/web — Vite + React web app (passkey/PRF unlock, Google sign-in and Picker, lists, tasks,
                    members and admission by fingerprint, sync status); Playwright smoke tests with a virtual authenticator
+  worker/          @strandbox/worker — the Cloudflare Worker script for /api/google/* (stateless OAuth code exchange,
+                   refresh, revoke; proposal 0005); everything else is served as static assets
 python/            uv project "strandbox": kernel package `strandbox` (pycrdt, pyrage, PyNaCl) and domain
                    package `strandbox_tasks` (operations API + `strandbox-tasks` CLI)
 test-vectors/      frozen vectors read by both implementations (test keys only): v1/ (frozen) and v2/
 scripts/browser-check/   manual check in headless Chrome (virtual authenticator PRF, age in the browser)
-wrangler.jsonc     Cloudflare Worker with static assets only (serves apps/web/dist on strandbox.app)
+wrangler.jsonc     Cloudflare Worker: static assets (apps/web/dist on strandbox.app) + apps/worker for /api/* only
 ```
 
 ## Requirements
@@ -71,7 +74,7 @@ node scripts/browser-check/run.mjs    # optional, needs Chrome (CHROME=/path/to/
 pnpm --filter @strandbox/web e2e      # Playwright smoke tests (needs `npx playwright install chromium` once)
 ```
 
-At the time of the last report: **132 Vitest tests**, **91 pytest tests** and **4 Playwright tests**, all green.
+At the time of the last report: **170 Vitest tests**, **93 pytest tests** and **11 Playwright tests**, all green.
 
 ## The web app (`apps/web`)
 
@@ -83,10 +86,21 @@ pnpm --filter @strandbox/web build             # → apps/web/dist
 
 - Identity: a passkey with the WebAuthn **PRF** extension unlocks `identity.enc` (relying party `strandbox.app` in production, `localhost` in development, refused anywhere else); a 24-word recovery phrase is shown once. The encrypted identity is backed up to the Google account's hidden app-data folder and merged with it on every unlock and passkey change. Without PRF the app says so and offers recovery-phrase-only unlock.
 - Passkeys: once unlocked, the *Passkeys* section lists the identity's passkeys, adds one on this device and removes one (the recovery phrase always stays). Some passkey providers (Proton Pass, for one) give each client a different PRF secret for the same passkey, so a passkey set up on a phone may open nothing in a desktop browser: unlock with the 24 words there, then **Re-register this passkey for this device** or **Add a passkey**.
-- Google: Identity Services token model (a new token is requested when it expires) and the Picker to open a shared folder (or paste its link). Scope: full `drive` for now (OAuth Testing mode), configurable with `VITE_GOOGLE_SCOPES`; see proposal 0003 § 6.
+- **Remember this device** ([proposal 0005](docs/proposals/0005-persistent-session.md)), on by default at unlock: the key of `identity.enc` is kept on the device, sealed with a non-extractable WebCrypto AES-GCM key stored in IndexedDB, so a reload unlocks with no prompt (offline too). **Lock** (header), *Use another identity*, a different identity in the Google backup, and 30 days without use (`REMEMBER_MAX_IDLE_DAYS`) remove it. Untick the box on a shared computer.
+- Google: with the Worker configured, Identity Services **code model** (popup; redirect to `/auth/google` in an installed iOS web app or when the popup cannot open). The Worker exchanges the code with the client secret; the refresh token is kept sealed on the device and access tokens are refreshed through `/api/google/refresh` with no popup. If Google refuses the refresh (`invalid_grant`: revoked, or the 7-day limit of OAuth Testing mode) the app shows *Reconnect Google*. Without the Worker (plain `vite dev`/`preview`) the **token model** is used as before (a new token every hour). `VITE_GOOGLE_AUTH_MODE=auto|code|token` (default `auto`). The Picker opens a shared folder (or paste its link). Scope: full `drive` for now (OAuth Testing mode), configurable with `VITE_GOOGLE_SCOPES`; see proposal 0003 § 6.
 - Drive offers no attestation that other users can rely on yet, so admission is **by fingerprint**: the invitee reads six words to the inviter, who types them.
 - **Offline-first** ([proposal 0004](docs/proposals/0004-offline-first.md)): a list opens at once from the local store (IndexedDB, sealed with XChaCha20-Poly1305 under a key derived from the identity) and syncs in the background; adding or editing a task never waits for Drive, works offline and is uploaded when the network and a Google token are back. The header shows *Synced*, *Syncing…*, *Offline — N changes waiting* or *Reconnect Google*. Invite, admission, removal, rotation and transfer need the network and are disabled offline. One tab per device writes (Web Lock); another tab waits and takes over when the first closes. The production build is installable (web app manifest) and its service worker precaches the app shell, so the app loads with no network after a first visit; Google API responses are never cached.
-- Deployment: Cloudflare Worker with static assets ([docs](https://developers.cloudflare.com/workers/static-assets/)), `wrangler.jsonc` at the root (`not_found_handling: single-page-application`), strict CSP in `apps/web/public/_headers` ([headers](https://developers.cloudflare.com/workers/static-assets/headers/)). Build `pnpm install --frozen-lockfile && pnpm --filter @strandbox/web build`, deploy `npx wrangler deploy`.
+- Deployment: Cloudflare Worker with static assets and a script for `/api/*` only ([static assets](https://developers.cloudflare.com/workers/static-assets/), [script + assets](https://developers.cloudflare.com/workers/static-assets/routing/worker-script/), [`run_worker_first`](https://developers.cloudflare.com/workers/static-assets/binding/#run_worker_first)), `wrangler.jsonc` at the root (`not_found_handling: single-page-application`), strict CSP in `apps/web/public/_headers` ([headers](https://developers.cloudflare.com/workers/static-assets/headers/); not applied to the script's answers, which set their own). Build `pnpm install --frozen-lockfile && pnpm --filter @strandbox/web build`, deploy `npx wrangler deploy`.
+
+### Google refresh tokens: one-time configuration
+
+1. **Cloudflare** — the client secret is a Worker *secret*, never a var or a file in git ([docs](https://developers.cloudflare.com/workers/configuration/secrets/)): dashboard → *Workers & Pages* → the `strandbox` Worker → *Settings* → *Variables and Secrets* → *Add* → type **Secret**, name `GOOGLE_CLIENT_SECRET`, value = the OAuth client's secret (Google Cloud console → *APIs & Services* → *Credentials* → the web client) → *Deploy*. Or `npx wrangler secret put GOOGLE_CLIENT_SECRET`. `GOOGLE_CLIENT_ID` and `ALLOWED_ORIGINS` (`https://strandbox.app`) are plain vars in `wrangler.jsonc`; do not add a secret with those names.
+2. **Google Cloud console** — the OAuth client (type *Web application*):
+   - *Authorized JavaScript origins*: `https://strandbox.app` (and `http://localhost:5173`, `http://localhost:4173` for development) — already there for the token model;
+   - *Authorized redirect URIs*: add `https://strandbox.app/auth/google` (redirect sign-in of the installed iOS app, and the fallback when the popup cannot open), and for development `http://localhost:5173/auth/google` and `http://localhost:4173/auth/google` (`http://localhost:8787/auth/google` if you use `wrangler dev` directly). The popup flow itself needs no redirect URI (it exchanges with `postmessage`; if Google answers `redirect_uri_mismatch` there, see proposal 0005).
+3. Check: `curl -s -X POST https://strandbox.app/api/google/status -H 'Origin: https://strandbox.app' -H 'X-Requested-With: XmlHttpRequest' -H 'Content-Type: application/json' -d '{}'` answers `{"available":true}`.
+
+Local development with the Worker: put `GOOGLE_CLIENT_SECRET=…` and `ALLOWED_ORIGINS="http://localhost:5173 http://localhost:8787"` in a `.dev.vars` file at the root (git-ignored), build, run `npx wrangler dev` (port 8787) and `STRANDBOX_API_PROXY=http://localhost:8787 pnpm --filter @strandbox/web dev`. Without it the app uses the token model.
 
 ## Using the kernel
 
