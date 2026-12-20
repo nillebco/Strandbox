@@ -62,7 +62,8 @@ export class DriveHttp {
   private readonly f: FetchLike;
   private readonly sleep: (ms: number) => Promise<void>;
   constructor(private readonly o: HttpOptions) {
-    this.f = o.fetch ?? (globalThis.fetch as unknown as FetchLike);
+    // unbound, the browser fetch throws "Illegal invocation" when called as a method of this object
+    this.f = o.fetch ?? (globalThis.fetch.bind(globalThis) as unknown as FetchLike);
     this.sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   }
 

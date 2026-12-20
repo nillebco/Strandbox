@@ -351,3 +351,23 @@ describe("a shared task list on the fake Drive (kernel end to end)", () => {
     expect((await LA.sync()).issues).toEqual([]);
   });
 });
+
+describe("default fetch", () => {
+  it("calls the global fetch with the global object as receiver (browsers throw 'Illegal invocation' otherwise)", async () => {
+    const original = globalThis.fetch;
+    let receiver: unknown = null;
+    globalThis.fetch = function (this: unknown) {
+      receiver = this;
+      return Promise.resolve(
+        new Response(JSON.stringify({ user: { permissionId: "p1", emailAddress: "a@example.com" } }), { status: 200 }),
+      );
+    } as typeof fetch;
+    try {
+      const A = new GDriveAdapter({ getAccessToken: async () => "t" });
+      expect((await A.account()).accountId).toBe("p1");
+      expect(receiver === globalThis || receiver === undefined).toBe(true);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+});
