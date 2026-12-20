@@ -85,6 +85,19 @@ importers:
         specifier: '*'
         version: 4.23.16
 
+  packages/storage-gdrive:
+    dependencies:
+      '@strandbox/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@strandbox/crypto':
+        specifier: workspace:*
+        version: link:../crypto
+      '@strandbox/tasks':
+        specifier: workspace:*
+        version: link:../tasks
+
   packages/storage-memory:
     dependencies:
       '@strandbox/core':
