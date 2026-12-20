@@ -91,7 +91,7 @@ export function App() {
   useEffect(() => () => session?.stop(), [session]);
 
   const open = (s: ListSession) => {
-    s.startPolling();
+    s.startPolling(() => auth.signedIn);
     setSession(s);
   };
   const meOrThrow = () => {
@@ -126,7 +126,28 @@ export function App() {
         </p>
       </section>
     );
-  else if (session) body = <ListView session={session} onBack={() => setSession(null)} />;
+  else if (session)
+    body = (
+      <>
+        {!signedIn && (
+          <p className="warn" role="status">
+            Your Google session expired (Google tokens last about an hour).{" "}
+            <button
+              type="button"
+              onClick={() =>
+                void auth.signIn("").then(
+                  () => session.sync(),
+                  () => undefined,
+                )
+              }
+            >
+              Reconnect Google
+            </button>
+          </p>
+        )}
+        <ListView session={session} onBack={() => setSession(null)} />
+      </>
+    );
   else
     body = (
       <Lists

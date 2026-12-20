@@ -145,10 +145,13 @@ export class ListSession {
   }
 
   /** Polls Drive's change feed every 5 s while the page is visible, and syncs when the list changed. */
-  startPolling(): void {
+  private canPoll: () => boolean = () => true;
+  startPolling(canPoll: () => boolean = () => true): void {
     if (this.timer) return;
+    this.canPoll = canPoll;
     const tick = async () => {
-      if (document.visibilityState !== "visible" || this.busy) return;
+      // never poll without a valid token: renewing it may open a Google popup, which needs a user gesture
+      if (document.visibilityState !== "visible" || this.busy || !this.canPoll()) return;
       try {
         if (await this.adapter.pollChanges(this.engine.folder)) await this.sync();
       } catch (e) {
@@ -161,7 +164,7 @@ export class ListSession {
     document.addEventListener("visibilitychange", this.onVisible);
   }
   private onVisible = () => {
-    if (document.visibilityState === "visible") void this.sync().catch(() => undefined);
+    if (document.visibilityState === "visible" && this.canPoll()) void this.sync().catch(() => undefined);
   };
   stop(): void {
     if (this.timer) clearInterval(this.timer);
