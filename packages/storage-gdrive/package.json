@@ -1,0 +1,22 @@
+{
+  "name": "@strandbox/storage-gdrive",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./fake": "./src/fake.ts"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p ."
+  },
+  "dependencies": {
+    "@strandbox/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@strandbox/crypto": "workspace:*",
+    "@strandbox/tasks": "workspace:*"
+  }
+}

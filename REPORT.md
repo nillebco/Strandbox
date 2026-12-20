@@ -1,14 +1,16 @@
-# Strandbox POC report — milestones J0 and J1 (offline)
+# Strandbox POC report — milestones J0, J1 and J4 (Google Drive, first web app)
 
-Last updated: 2026-12-21 (format v2, owner role). Scope: J0 and J1, entirely offline. Dropbox, Drive, ntfy, the React UI and the MCP server are out of scope.
+Last updated: 2026-12-20 (Google Drive adapter and web app). Scope: J0 and J1 offline; J4 (Google Drive) and a first web app, tested against a fake Drive only. **Milestone order changed: J4 (Google Drive) now comes before J2 (Dropbox)**, because the first real two-person test uses two Google accounts on <https://strandbox.app>. Dropbox, ntfy and the MCP server are still out of scope.
 
 ## Summary
 
 | | Result |
 |---|---|
-| `pnpm test` | **91 Vitest tests green** (crypto 10, core 29, tasks 5, storage-memory 1, simulation 46 including the simulations with the Python agent) |
+| `pnpm test` | **112 Vitest tests green** (crypto 10, core 29, tasks 5, storage-memory 1, simulation 46 including the simulations with the Python agent, storage-gdrive 18, web 3) |
+| `pnpm --filter @strandbox/web e2e` | **3 Playwright tests green** (Chromium 1.65.2, virtual WebAuthn authenticator with and without PRF, Google mocked: GIS stub + fake Drive) |
 | `cd python && uv run pytest` | **91 tests green** (including Hypothesis and the shared-vector tests, v1 and v2) |
-| `pnpm typecheck`, `pnpm lint` (Biome), `ruff check`, `ruff format --check` | green |
+| `pnpm typecheck`, `pnpm lint` (Biome), `ruff check`, `ruff format --check` | green (Biome: 4 style warnings in the web CSS/components, no error) |
+| Real Google | **not run**: no test against the real Drive API, GIS or the Picker yet — see § 3c and [docs/TESTING-google-drive.md](docs/TESTING-google-drive.md) |
 | TS ↔ Python interoperability | primitives and signed documents are **identical byte for byte**; lists written by one side are read by the other with an identical state, for two different domains; both sides reject tampered lines the same way |
 | File format | **v2** since the membership-hardening work (§ 3); v1 lists stay readable through a frozen read-only reader |
 | Upstream defect found | **pycrdt 0.14.13 (yrs)** loses updates received out of order when several are waiting for their dependencies. Hypothesis found it; it is worked around and covered by a regression test (§ 6) |
@@ -61,7 +63,7 @@ J0 acceptance criteria:
 J1 acceptance criteria:
 
 - [x] Identity, device key, recovery key, age wrapping, epochs.
-- [~] KEK from PRF in the browser; clean refusal if PRF is absent. The derivation is tested with fake PRF outputs. The browser wrapper is written but **has no automated test**. By hand, in headless Chrome (`scripts/browser-check/run.mjs`), the virtual authenticator returns a deterministic 32-byte PRF output for the format's salt; without PRF, `prf.enabled = false` and no result, the case where `getPrfOutput` throws `PrfUnavailableError`. Still to do: a Playwright E2E test that calls `getPrfOutput` itself (J2).
+- [x] KEK from PRF in the browser; clean refusal if PRF is absent. The derivation is tested with fake PRF outputs. The browser wrapper is written but **has no automated test**. By hand, in headless Chrome (`scripts/browser-check/run.mjs`), the virtual authenticator returns a deterministic 32-byte PRF output for the format's salt; without PRF, `prf.enabled = false` and no result, the case where `getPrfOutput` throws `PrfUnavailableError`. Since § 3c, the web app's Playwright tests create a PRF passkey and unlock through `getPrfOutput` with Chromium's virtual authenticator (`hasPrf: true`), and check the refusal with `hasPrf: false`.
 - [x] 3-member simulation on `storage-memory`: invitation, admission, removal, tampered line rejected — TS-only and with the Python agent.
 
 ### Python (`python/`) and interoperability
@@ -125,6 +127,27 @@ Goal: a first real test with the Python CLI on a folder kept in sync by a deskto
 - **Tests**: unit tests for name filtering, partial line, conflict copies, admission by fingerprint; a three-machine simulation through the CLI (separate homes and separate copies of the list directory, a helper that copies like a sync client with a half-synced file and a conflict copy).
 - **Not done**: no TypeScript `SyncedDirAdapter` (the TS side has no file-system adapter or CLI yet; the kernel rules and capabilities are in TS and tested with the in-memory cloud). Nothing was run against a real sync client: see "Not verified offline" in the guide.
 
+## 3c. Google Drive adapter and web app (2026-12-20)
+
+Design: [proposal 0003](docs/proposals/0003-google-drive.md), FORMAT.md § 3, § 8.1, § 10.4 and decisions 33–36. **No format change** (no version bump, no new vectors). Human test: [docs/TESTING-google-drive.md](docs/TESTING-google-drive.md).
+
+- **Verified in Google's documentation** (URLs in the proposal): names are not unique in a folder; no create-only write and no `If-Match` on `files.update`; `files.generateIds` ids can be used in creates; `lastModifyingUser` exists but no "created by"; `User.emailAddress` may be hidden; ownership transfer is `pendingOwner` then `transferOwnership`; `changes.watch` needs a webhook; quotas (325,000 units/min/user, list = 100 units) and the backoff formula.
+- **`@strandbox/storage-gdrive`**: `GDriveAdapter` over Drive REST v3 with `fetch` and an injected `getAccessToken()`. Capabilities `attestation: false` (configurable), `accessList: true`, `createOnly: false`. Format paths are real sub-folders. Duplicate directories are merged; duplicate files resolve to the earliest-created, then smallest id, and the others are reported as `conflict copy`. Create-only is emulated (check, create with a pre-generated id, list again and withdraw if not canonical); the revision check compares the content MD5 just before the `PATCH` (a write in between is lost, cannot be prevented on Drive; single-writer files make it acceptable). Backoff on 429, 403 rate limits and 5xx; one token refresh on 401; errors never contain the token. Share / unshare / listAccess via permissions, Drive ownership offer and acceptance, `changes.list` polling, app-data folder.
+- **Fake Drive** (`@strandbox/storage-gdrive/fake`): the subset of endpoints used, as a `fetch` function: query language (`in parents`, `name`, `mimeType`, `trashed`, `and`/`or`/parentheses), multipart upload, creator-owned files, inherited access, hidden emails, permissions, ownership transfer, changes, app data, and hooks to inject rate limits and concurrent writers. Tests: duplicate directories and files, a create that loses a race (withdraws, fails like create-only), a create that wins (late duplicate reported), concurrent sub-directory creation, backoff timings, no token in errors, sharing and ownership, change polling, and the kernel end to end with two accounts (invite, fingerprint admission, tasks both ways, nothing in clear on Drive, duplicate log reported, removal by unshare, owner repair after an in-place truncation).
+- **`apps/web`** (`@strandbox/web`, Vite 8 + React 19): unlock (create an identity with a PRF passkey and a once-shown recovery phrase; unlock by passkey or phrase; clear message and recovery-only identity without PRF; restore from the Google app-data backup or an exported file), lists (create on Drive, open with the Picker or a folder link), tasks (add, edit, done, delete), members (invite by email = Drive share + signed invite; pending admissions with a typed six-word fingerprint, never displayed next to the pending member; owner remove, remove + rotate, rotate, make owner + Drive ownership offer; accept Drive ownership; leave), sync status (epoch, issues, access without a key, repaired files). Polling `changes.list` every 5 s while visible and only with a valid token; a banner offers to reconnect when the Google token expired. IndexedDB holds the encrypted identity, the device key (encrypted under a key derived from the identity), the known lists and the local copy of signed lines (§ 10.2). A Web Lock allows one writing tab per device. rpId: `strandbox.app` in production, `localhost` in development, refused elsewhere. Cloudflare: `wrangler.jsonc` (assets-only Worker, SPA fallback) and `public/_headers` (CSP limited to self, accounts.google.com, apis.google.com, www.googleapis.com, content.googleapis.com, docs.google.com; inline styles allowed for the Picker dialog).
+- **Playwright**: (1) passkey identity → sign-in → create list → task → done, nothing in clear on the fake Drive, identity backed up, lock/unlock by passkey and by phrase, wrong phrase refused; (2) without PRF: message and recovery-only identity; (3) two browser contexts, two accounts: invite, open by link, wrong six words refused, admission, tasks both ways through polling.
+- **Bugs found by the tests and fixed**: the adapter called `fetch` unbound (browsers throw "Illegal invocation"; Node does not), a checkbox handler read the event after an async queue, a newly created list had no sync report.
+
+**Not done / limits.**
+
+- Nothing ran against real Google (Drive API, GIS popup, Picker, CSP in production): the manual test is the next step.
+- Attestation stays off until V1 of the testing guide is answered; then `attestation: true` removes the six-word step. If attestation is on and `lastModifyingUser` is missing for a member document, admission fails with `modifiedBy ≠ declared account` (a per-file fallback to the fingerprint would be a kernel change in both languages — open question).
+- `drive.file` is untested (experiment in the guide); the full `drive` scope is only acceptable in OAuth Testing mode.
+- No 500 ms write debounce: every task change is one Drive upload. No offline queue, no PWA/service worker, no Yjs state cache (the document is rebuilt from the local copy and Drive at each open).
+- Two devices of one member updating `members/<id>.json` at once can lose one device until its next open (proposal 0002/0003).
+- The Picker origins in the CSP are taken from Google's scripts' documented hosts, not observed in production (V5).
+- The Python CLI has no Drive API adapter; it can still use a Drive folder through Google Drive for desktop (`--storage synced`).
+
 ## 4. Results of the "to verify" items
 
 | Spec item | Result | How |
@@ -133,7 +156,8 @@ Goal: a first real test with the Python CLI on a folder kept in sync by a deskto
 | Byte-for-byte TS ↔ Python compatibility | **Verified** for everything deterministic | Identical byte for byte: JCS (including non-ASCII keys, with UTF-16 ordering for emoji, and control escapes), Ed25519, XChaCha20-Poly1305 (`@noble/ciphers` = libsodium `crypto_aead_xchacha20poly1305_ietf`), HKDF, BIP39, identifiers, ULID, log lines, membership entries, member documents. age is randomized: cross-decryption verified in both directions. Yjs/yrs: update bytes differ (not required), states are identical. Two differences to know about: pycrdt reads Yjs numbers as floats (normalized in the state view), and the out-of-order defect (§ 6). |
 | Playwright E2E: PRF in Chromium's virtual authenticator | **Verified at the CDP level** | `WebAuthn.addVirtualAuthenticator` with `hasPrf: true` (Chrome 158): `prf.enabled = true` at creation, stable 32-byte output for a given salt; with `hasPrf: false`: `enabled = false`, no result. Playwright is not installed here, but it drives the same CDP: feasible. |
 | Dropbox: quotas and "development" status, sharing outside the app folder | **Not verified** | No access to those websites from the build environment. To do before J2 (official docs, URL cited in the PR). |
-| Drive: `drive.file` on a shared folder opened through the Picker; exact author fields | **Not verified** | Same, before J4. |
+| Drive: create-only, revision checks, author fields, ownership transfer, change notifications, quotas | **Verified in the documentation** | Proposal 0003 (URLs cited): no create-only, no `If-Match`, `lastModifyingUser` only, `pendingOwner`/`transferOwnership`, `changes.list` polling |
+| Drive: `drive.file` on a shared folder opened through the Picker; visibility of `lastModifyingUser` to other users; owner of collaborator-created files | **Not verified** (undocumented) | Manual two-account checks V1–V5 and the `drive.file` experiment in docs/TESTING-google-drive.md |
 
 ## 5. Deviations from the spec
 
@@ -166,7 +190,7 @@ Details are in `docs/FORMAT-v1.md` § 13 and `docs/FORMAT.md` § 13. The list be
     - `Notifier`;
     - `moved.json` and provider migration;
     - snapshots and snapshot hooks;
-    - `apps/web`;
+    - `apps/web` (since done for Google Drive, § 3c);
     - `docs/THREAT_MODEL.md`;
     - a real fractional index (`order` defaults to the ULID).
 
@@ -198,7 +222,11 @@ Still open:
 - Spec open questions still open: compaction/snapshots, revoking a single device without rotating for everyone, the agent's rights.
 - POC: the `rev` of `LocalDirAdapter` is a content hash, and the export/import with the in-memory cloud rewrites the whole folder.
 
-## 8. Suggested next steps (J2 — Dropbox MVP)
+## 8. Suggested next steps
+
+**Now (J4 — Google Drive, with real accounts):** run [docs/TESTING-google-drive.md](docs/TESTING-google-drive.md) locally and on strandbox.app; record V1–V5 and the `drive.file` result here; enable attestation if V1 allows it; decide the scope before leaving OAuth Testing mode; then J3 (ntfy) and the items below.
+
+**Then (J2 — Dropbox MVP), unchanged from the previous plan:**
 
 1. **Before writing code**: check the official Dropbox documentation, and cite the URLs in the PR:
    - quotas and "development" status;

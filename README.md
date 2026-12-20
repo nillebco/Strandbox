@@ -7,9 +7,10 @@ Strandbox is split in two layers:
 - a **kernel** (the SDK): identities, members, key epochs, key wrapping with [age](https://age-encryption.org), signed hash-chained logs, a sync engine and a storage-adapter interface. It is generic over a `Y.Doc` and knows nothing about what a list contains;
 - **domains** built on it. The first one is **tasks**: a shared to-do list, usable from TypeScript and from a Python agent/CLI.
 
-> **Status: proof of concept.** Milestones J0 (format and core) and J1 (crypto) are implemented and tested end to end **offline**, against an in-memory storage adapter and a local-directory adapter, with **format v2** (membership hardening). There is no Dropbox/Drive adapter, no notifier, no web UI and no MCP server yet. The format may still change. Not audited — do not use it for real secrets.
+> **Status: proof of concept.** Milestones J0 (format and core) and J1 (crypto) are implemented and tested end to end offline with **format v2**. **J4 (Google Drive) was moved before J2 (Dropbox)**: there is now a Google Drive storage adapter and a web app for <https://strandbox.app>, both tested against a fake Drive and in Chromium with a virtual passkey, **not yet against real Google** (see [`docs/TESTING-google-drive.md`](docs/TESTING-google-drive.md)). No Dropbox adapter, notifier or MCP server yet. The format may still change. Not audited — do not use it for real secrets.
 
 - File format v2 (authoritative): [`docs/FORMAT.md`](docs/FORMAT.md); why v2: [`docs/proposals/0001-membership-hardening.md`](docs/proposals/0001-membership-hardening.md); frozen v1: [`docs/FORMAT-v1.md`](docs/FORMAT-v1.md)
+- Google Drive storage (proposal 0003): [`docs/proposals/0003-google-drive.md`](docs/proposals/0003-google-drive.md); two-account manual test: [`docs/TESTING-google-drive.md`](docs/TESTING-google-drive.md)
 - Original design spec (historical): [`docs/SPEC.md`](docs/SPEC.md)
 - What was built, deviations, open issues, next steps: [`REPORT.md`](REPORT.md)
 - Rules for coding agents: [`CLAUDE.md`](CLAUDE.md)
@@ -27,12 +28,18 @@ packages/
                    src/v1/ is the frozen read-only reader for format v1
   tasks/           @strandbox/tasks — tasks domain: Y.Doc schema, create/set/done/delete, materialized view
   storage-memory/  @strandbox/storage-memory — in-memory adapter (rev, attested modifiedBy, sharing, listAccess)
+  storage-gdrive/  @strandbox/storage-gdrive — Google Drive REST v3 adapter (fetch, injected token, emulated create-only,
+                   duplicate-name rule, backoff, sharing and ownership transfer, changes.list polling) + a fake Drive for tests
   simulation/      multi-client simulations (incl. owner role, rotation, truncation/repair), interop tests,
                    test-vector generator, test-only "kvnotes" domain
+apps/
+  web/             @strandbox/web — Vite + React web app (passkey/PRF unlock, Google sign-in and Picker, lists, tasks,
+                   members and admission by fingerprint, sync status); Playwright smoke tests with a virtual authenticator
 python/            uv project "strandbox": kernel package `strandbox` (pycrdt, pyrage, PyNaCl) and domain
                    package `strandbox_tasks` (operations API + `strandbox-tasks` CLI)
 test-vectors/      frozen vectors read by both implementations (test keys only): v1/ (frozen) and v2/
 scripts/browser-check/   manual check in headless Chrome (virtual authenticator PRF, age in the browser)
+wrangler.jsonc     Cloudflare Worker with static assets only (serves apps/web/dist on strandbox.app)
 ```
 
 ## Requirements
@@ -60,9 +67,23 @@ pnpm typecheck                   # strict tsc on every package
 pnpm lint                        # Biome
 cd python && uv run ruff check . && uv run ruff format --check .
 node scripts/browser-check/run.mjs    # optional, needs Chrome (CHROME=/path/to/chrome)
+pnpm --filter @strandbox/web e2e      # Playwright smoke tests (needs `npx playwright install chromium` once)
 ```
 
-At the time of the last report: **88 Vitest tests** and **77 pytest tests**, all green.
+At the time of the last report: **112 Vitest tests**, **91 pytest tests** and **3 Playwright tests**, all green.
+
+## The web app (`apps/web`)
+
+```bash
+cp apps/web/.env.example apps/web/.env.local   # VITE_GOOGLE_CLIENT_ID, VITE_GOOGLE_APP_ID, VITE_GOOGLE_API_KEY (optional)
+pnpm --filter @strandbox/web dev               # http://localhost:5173 (passkeys need exactly "localhost")
+pnpm --filter @strandbox/web build             # → apps/web/dist
+```
+
+- Identity: a passkey with the WebAuthn **PRF** extension unlocks `identity.enc` (relying party `strandbox.app` in production, `localhost` in development, refused anywhere else); a 24-word recovery phrase is shown once. The encrypted identity is backed up to the Google account's hidden app-data folder. Without PRF the app says so and offers recovery-phrase-only unlock.
+- Google: Identity Services token model (a new token is requested when it expires) and the Picker to open a shared folder (or paste its link). Scope: full `drive` for now (OAuth Testing mode), configurable with `VITE_GOOGLE_SCOPES`; see proposal 0003 § 6.
+- Drive offers no attestation that other users can rely on yet, so admission is **by fingerprint**: the invitee reads six words to the inviter, who types them.
+- Deployment: Cloudflare Worker with static assets ([docs](https://developers.cloudflare.com/workers/static-assets/)), `wrangler.jsonc` at the root (`not_found_handling: single-page-application`), strict CSP in `apps/web/public/_headers` ([headers](https://developers.cloudflare.com/workers/static-assets/headers/)). Build `pnpm install --frozen-lockfile && pnpm --filter @strandbox/web build`, deploy `npx wrangler deploy`.
 
 ## Using the kernel
 
