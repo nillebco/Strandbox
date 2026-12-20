@@ -14,7 +14,7 @@ export const gisStub = (
 ) => `window.__gis = { token: 0, code: 0 };
 window.google = { accounts: { oauth2: {
   initTokenClient(c) { return { callback: c.callback, requestAccessToken() { window.__gis.token++; setTimeout(() => this.callback({ access_token: "${token}", expires_in: ${opts.tokenExpiresIn ?? 3600}, scope: "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.appdata" }), 0); } }; },
-  initCodeClient(c) { window.__gisScope = c.scope; return { requestCode() {
+  initCodeClient(c) { window.__gisScope = c.scope; window.__gisIncludeGranted = c.include_granted_scopes; return { requestCode() {
     window.__gis.code++;
     if (c.ux_mode === "redirect") {
       location.assign(c.redirect_uri + "?code=redirect-code&state=" + encodeURIComponent(c.state) + "&scope=drive&authuser=0&prompt=consent");

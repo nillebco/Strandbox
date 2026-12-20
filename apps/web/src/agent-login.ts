@@ -67,6 +67,8 @@ function requestCode(): Promise<{ code?: string; error?: string }> {
       .initCodeClient({
         client_id: cfg.clientId,
         scope: own ? DRIVE_FILE : DRIVE,
+        // never add back scopes granted earlier (e.g. full Drive given to the web app): own mode must stay limited
+        include_granted_scopes: false,
         ux_mode: "popup",
         select_account: true,
         callback: resolve,
