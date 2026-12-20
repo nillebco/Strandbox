@@ -61,6 +61,8 @@ export class ListSession {
   busy = false;
   /** The last network attempt failed for lack of a network. */
   netDown = false;
+  /** Members this client admitted automatically (invited, and Drive attests account and address, FORMAT.md § 8.5). */
+  autoAdmitted: { memberId: string; email: string }[] = [];
   private queue: Promise<unknown> = Promise.resolve();
   private timer: ReturnType<typeof setInterval> | null = null;
   private listeners = new Set<() => void>();
@@ -200,6 +202,15 @@ export class ListSession {
     if (!this.env.canSync() || !this.env.online()) return;
     await this.run(async (e) => {
       this.report = await e.sync();
+      if (this.isMember && this.report.pending.some((p) => p.admissible)) {
+        // automatic admission: an invitation for the address plus Drive's word for both account and address
+        const done = await e.admitPending();
+        if (done.length) {
+          this.autoAdmitted.push(...done.map((memberId) => ({ memberId, email: e.emailOf(memberId) })));
+          this.report = await e.sync();
+          opts = { ...opts, access: true };
+        }
+      }
       if (opts.access) this.access = await e.checkAccess().catch(() => null);
       this.lastSync = new Date();
       if (this.isMember) await this.remember();

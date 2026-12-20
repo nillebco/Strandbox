@@ -13,10 +13,13 @@ dependencies = [
   "rfc8785==0.1.4",
   "mnemonic==0.21",
   "typer>=0.12",
+  "mcp==2.4.0",
 ]
 
 [project.scripts]
 strandbox-tasks = "strandbox_tasks.cli:main"
+strandbox = "strandbox_tasks.agent_cli:main"
+strandbox-mcp = "strandbox_tasks.mcp_server:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "hypothesis>=6", "ruff>=0.6"]

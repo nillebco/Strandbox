@@ -73,7 +73,7 @@ declare global {
 }
 
 const loaded = new Map<string, Promise<void>>();
-function loadScript(src: string): Promise<void> {
+export function loadScript(src: string): Promise<void> {
   let p = loaded.get(src);
   if (!p) {
     p = new Promise((resolve, reject) => {
@@ -437,6 +437,16 @@ export class GoogleAuth {
 const PICKER_QUERY = "Strandbox";
 
 export async function pickFolder(cfg: AppConfig, token: string): Promise<string | null> {
+  return (await pickFolders(cfg, token))[0] ?? null;
+}
+
+/**
+ * Google Picker restricted to folders; resolves to the picked folder ids (empty if cancelled). With the drive.file
+ * scope, picking an item grants the app access to it; `setAppId` (the Cloud project number) "is required for the
+ * drive.file scope" (https://developers.google.com/workspace/drive/picker/reference/picker.pickerbuilder.setappid).
+ * `multiple` turns on MULTISELECT_ENABLED (https://developers.google.com/workspace/drive/picker/reference/picker.feature).
+ */
+export async function pickFolders(cfg: AppConfig, token: string, opts: { multiple?: boolean; title?: string } = {}): Promise<string[]> {
   await loadScript("https://apis.google.com/js/api.js");
   await new Promise<void>((resolve, reject) =>
     window.gapi?.load("picker", { callback: resolve, onerror: () => reject(new Error("Picker failed to load")) }),
@@ -456,7 +466,7 @@ export async function pickFolder(cfg: AppConfig, token: string): Promise<string 
       .setMimeTypes("application/vnd.google-apps.folder")
       .setQuery(PICKER_QUERY);
     let b = new p.PickerBuilder()
-      .setTitle("Choose a Strandbox list folder")
+      .setTitle(opts.title ?? "Choose a Strandbox list folder")
       .addView(shared)
       .addView(mine)
       .setOAuthToken(token)
@@ -464,9 +474,10 @@ export async function pickFolder(cfg: AppConfig, token: string): Promise<string 
         const action = data[p.Response.ACTION];
         if (action === p.Action.PICKED) {
           const docs = data[p.Response.DOCUMENTS] as Record<string, string>[];
-          resolve(docs[0]?.[p.Document.ID] ?? null);
-        } else if (action === p.Action.CANCEL) resolve(null);
+          resolve(docs.map((d) => d[p.Document.ID]).filter((x): x is string => typeof x === "string"));
+        } else if (action === p.Action.CANCEL) resolve([]);
       });
+    if (opts.multiple) b = b.enableFeature(p.Feature.MULTISELECT_ENABLED);
     if (cfg.appId) b = b.setAppId(cfg.appId);
     if (cfg.apiKey) b = b.setDeveloperKey(cfg.apiKey);
     b.build().setVisible(true);

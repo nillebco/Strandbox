@@ -1147,16 +1147,18 @@ export class ListEngine {
     const declared = digestAccount(this.listId, acct).email_h;
     if (!this.ms.invites.some((i) => i.provider === this.adapter.provider && inviteDigest(this.listId, i) === declared))
       return "no valid invitation for this email";
-    if (!this.adapter.capabilities.attestation) {
-      // no provider attestation: the admitting member vouches for the identity, out of band
-      if (fingerprint === undefined) return "fingerprint confirmation required";
-      const expected = memberFingerprint(fromB64(m.doc.ed25519_pub), m.doc.age_recipient).join(" ");
-      return fingerprint.toLowerCase().trim().split(/\s+/).join(" ") === expected ? null : "fingerprint mismatch";
+    const mb = this.adapter.capabilities.attestation ? m.meta.modifiedBy : undefined;
+    // an attestation that contradicts the document is a refusal, fingerprint or not
+    if (mb && mb.accountId !== acct.account_id) return "modifiedBy ≠ declared account";
+    if (mb?.email !== undefined) {
+      // the storage attests both the account and its address: no human needed (FORMAT.md § 8.5)
+      return emailDigest(this.listId, mb.email) === declared ? null : "modifiedBy.email ≠ declared email";
     }
-    const mb = m.meta.modifiedBy;
-    if (!mb || mb.accountId !== acct.account_id) return "modifiedBy ≠ declared account";
-    if (mb.email !== undefined && emailDigest(this.listId, mb.email) !== declared) return "modifiedBy.email ≠ declared email";
-    return null;
+    // no attestation, or one without the writer's address (it cannot tie the document to the invited address):
+    // the admitting member vouches for the identity, out of band
+    if (fingerprint === undefined) return "fingerprint confirmation required";
+    const expected = memberFingerprint(fromB64(m.doc.ed25519_pub), m.doc.age_recipient).join(" ");
+    return fingerprint.toLowerCase().trim().split(/\s+/).join(" ") === expected ? null : "fingerprint mismatch";
   }
 
   private async requireCurrent(): Promise<EpochNode> {
@@ -1231,11 +1233,24 @@ export class ListEngine {
    * With `rotate`, also starts a new epoch, which cuts the removed member off cryptographically.
    * Returns the new epoch id when rotating, null otherwise.
    */
+  /**
+   * Is this provider account also declared by another current member (an agent on its person's account)? Then
+   * unsharing it would cut that member off too: the removal only takes the entry (and rotation) effect.
+   */
+  private accountSharedWithAnother(memberId: string, accountId: string): boolean {
+    for (const id of this.ms.members) {
+      if (id === memberId) continue;
+      if (this.identity(id)?.accounts.some((a) => a.provider === this.adapter.provider && a.account_id === accountId)) return true;
+    }
+    return false;
+  }
+
   async remove(memberId: string, opts: { rotate?: boolean } = {}): Promise<string | null> {
     const cur = await this.requireOwner();
     if (memberId === this.myId) throw new Error("the owner cannot remove itself: transfer ownership first");
     if (!this.ms.members.has(memberId)) throw new Error("unknown or already removed member");
-    if (this.identity(memberId)?.accounts.some((a) => a.provider === this.adapter.provider)) {
+    const acct = this.identity(memberId)?.accounts.find((a) => a.provider === this.adapter.provider);
+    if (acct && !this.accountSharedWithAnother(memberId, acct.account_id)) {
       // version 2 documents carry no email: find it in the access list by account id
       if (!this.emailOf(memberId) && this.adapter.capabilities.accessList) await this.checkAccess();
       const email = this.emailOf(memberId);

@@ -952,18 +952,19 @@ class ListEngine:
             for i in self.ms.invites
         ):
             return "no valid invitation for this email"
-        if not self.adapter.capabilities.attestation:
-            # no provider attestation: the admitting member vouches for the identity, out of band
-            if fingerprint is None:
-                return "fingerprint confirmation required"
-            expected = member_fingerprint(from_b64(doc["ed25519_pub"]), doc["age_recipient"])
-            return None if fingerprint.lower().split() == expected else "fingerprint mismatch"
-        mb = meta.modified_by
-        if not mb or mb.get("accountId") != acct["account_id"]:
+        mb = meta.modified_by if self.adapter.capabilities.attestation else None
+        # an attestation that contradicts the document is a refusal, fingerprint or not
+        if mb and mb.get("accountId") != acct["account_id"]:
             return "modifiedBy ≠ declared account"
-        if mb.get("email") is not None and email_digest(self.list_id, mb["email"]) != declared:
-            return "modifiedBy.email ≠ declared email"
-        return None
+        if mb and mb.get("email") is not None:
+            # the storage attests both the account and its address: no human needed (FORMAT.md § 8.5)
+            return None if email_digest(self.list_id, mb["email"]) == declared else "modifiedBy.email ≠ declared email"
+        # no attestation, or one without the writer's address (it cannot tie the document to the invited address):
+        # the admitting member vouches for the identity, out of band
+        if fingerprint is None:
+            return "fingerprint confirmation required"
+        expected = member_fingerprint(from_b64(doc["ed25519_pub"]), doc["age_recipient"])
+        return None if fingerprint.lower().split() == expected else "fingerprint mismatch"
 
     def _require_current(self) -> EpochNode:
         self.maintain()
@@ -1034,6 +1035,19 @@ class ListEngine:
         else:
             self._append_membership(cur.id, {"op": "invite", "provider": p, "email": email})
 
+    def _account_shared_with_another(self, member_id: str, account_id: str) -> bool:
+        """Is this provider account also declared by another current member (an agent on its person's account)?
+        Then unsharing it would cut that member off too: the removal only takes the entry (and rotation) effect."""
+        for mid in self.ms.members:
+            if mid == member_id:
+                continue
+            ident = self._identity(mid)
+            if ident and any(
+                a["provider"] == self.adapter.provider and a["account_id"] == account_id for a in ident["accounts"]
+            ):
+                return True
+        return False
+
     def remove(self, member_id: str, rotate: bool = False) -> str | None:
         """Owner only. Removal = provider unshare + signed entry; no key changes (FORMAT.md § 8.3).
 
@@ -1046,7 +1060,8 @@ class ListEngine:
         if member_id not in self.ms.members:
             raise ValueError("unknown or already removed member")
         ident = self._identity(member_id)
-        if ident and any(a["provider"] == self.adapter.provider for a in ident["accounts"]):
+        acct = next((a for a in ident["accounts"] if a["provider"] == self.adapter.provider), None) if ident else None
+        if acct and not self._account_shared_with_another(member_id, acct["account_id"]):
             # version 2 documents carry no email: find it in the access list by account id
             if not self.email_of(member_id) and self.adapter.capabilities.access_list:
                 self.check_access()
@@ -1182,6 +1197,10 @@ class ListEngine:
 
     def list_name(self) -> str:
         return decrypt_list_name(self.manifest, self._keys[self.ms.genesis][self.manifest["name"]["kid"]])
+
+    def identity_known(self, member_id: str) -> bool:
+        """Is a member document (in the folder or archived) known for this member?"""
+        return self._identity(member_id) is not None
 
     def member_doc(self, member_id: str) -> dict[str, Any] | None:
         """The member's document in the folder, else an archived one."""

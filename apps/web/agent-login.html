@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Strandbox agent sign-in</title>
+    <meta name="robots" content="noindex" />
+    <meta name="referrer" content="no-referrer" />
+    <link rel="stylesheet" href="/agent-login.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Strandbox agent sign-in</h1>
+      <p id="intro-dedicated">
+        This page connects the <strong>Google account of a Strandbox agent</strong> (the Python CLI or MCP server) and shows its Google
+        refresh token <strong>once</strong>. Sign in with the agent's own Google account (a dedicated account, not yours): it will see
+        only the lists you share with it.
+      </p>
+      <p id="intro-own" hidden>
+        This page connects a Strandbox agent to <strong>your own Google account</strong>, limited to the list folders you choose next:
+        the agent gets access to those folders only (scope <code>drive.file</code>), not to the rest of your Drive.
+      </p>
+      <p class="muted">
+        Opened by <code>strandbox agent setup</code> or <code>strandbox login</code>. This page stores nothing and the Strandbox server keeps
+        nothing. See
+        <a href="https://github.com/nillebco/Strandbox/blob/main/docs/proposals/0007-python-agent.md">proposal 0007</a>.
+      </p>
+      <button id="signin" type="button">Sign in with Google</button>
+      <p id="status" class="muted" role="status"></p>
+      <p id="error" class="error" role="alert"></p>
+      <section id="folders" class="card" hidden>
+        <h2>Folders the agent may use</h2>
+        <ul id="folder-list"></ul>
+        <button id="pick" type="button" class="secondary">Choose more list folders</button>
+      </section>
+      <section id="result" class="card" hidden>
+        <h2>Refresh token</h2>
+        <p>Connected Google account: <strong id="account"></strong></p>
+        <p>
+          Paste it at the <code>strandbox</code> prompt (it stores it in Proton Pass), then close this tab. Anyone with this token can use
+          this Google access until you revoke Strandbox at
+          <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.
+        </p>
+        <label for="token">Refresh token (<code>STRANDBOX_GOOGLE_REFRESH</code>)</label>
+        <textarea id="token" readonly spellcheck="false" autocomplete="off"></textarea>
+        <button id="copy" type="button" class="secondary">Copy</button>
+        <button id="clear" type="button" class="secondary">Clear from this page</button>
+      </section>
+      <p class="muted"><a href="/">Back to Strandbox</a></p>
+    </main>
+    <script type="module" src="/src/agent-login.ts"></script>
+  </body>
+</html>
