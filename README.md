@@ -11,6 +11,7 @@ Strandbox is split in two layers:
 
 - File format v2 (authoritative): [`docs/FORMAT.md`](docs/FORMAT.md); why v2: [`docs/proposals/0001-membership-hardening.md`](docs/proposals/0001-membership-hardening.md); frozen v1: [`docs/FORMAT-v1.md`](docs/FORMAT-v1.md)
 - Google Drive storage (proposal 0003): [`docs/proposals/0003-google-drive.md`](docs/proposals/0003-google-drive.md); two-account manual test: [`docs/TESTING-google-drive.md`](docs/TESTING-google-drive.md)
+- Offline-first web client (proposal 0004, no format change): [`docs/proposals/0004-offline-first.md`](docs/proposals/0004-offline-first.md)
 - Original design spec (historical): [`docs/SPEC.md`](docs/SPEC.md)
 - What was built, deviations, open issues, next steps: [`REPORT.md`](REPORT.md)
 - Rules for coding agents: [`CLAUDE.md`](CLAUDE.md)
@@ -70,7 +71,7 @@ node scripts/browser-check/run.mjs    # optional, needs Chrome (CHROME=/path/to/
 pnpm --filter @strandbox/web e2e      # Playwright smoke tests (needs `npx playwright install chromium` once)
 ```
 
-At the time of the last report: **112 Vitest tests**, **91 pytest tests** and **3 Playwright tests**, all green.
+At the time of the last report: **132 Vitest tests**, **91 pytest tests** and **4 Playwright tests**, all green.
 
 ## The web app (`apps/web`)
 
@@ -83,6 +84,7 @@ pnpm --filter @strandbox/web build             # → apps/web/dist
 - Identity: a passkey with the WebAuthn **PRF** extension unlocks `identity.enc` (relying party `strandbox.app` in production, `localhost` in development, refused anywhere else); a 24-word recovery phrase is shown once. The encrypted identity is backed up to the Google account's hidden app-data folder. Without PRF the app says so and offers recovery-phrase-only unlock.
 - Google: Identity Services token model (a new token is requested when it expires) and the Picker to open a shared folder (or paste its link). Scope: full `drive` for now (OAuth Testing mode), configurable with `VITE_GOOGLE_SCOPES`; see proposal 0003 § 6.
 - Drive offers no attestation that other users can rely on yet, so admission is **by fingerprint**: the invitee reads six words to the inviter, who types them.
+- **Offline-first** ([proposal 0004](docs/proposals/0004-offline-first.md)): a list opens at once from the local store (IndexedDB, sealed with XChaCha20-Poly1305 under a key derived from the identity) and syncs in the background; adding or editing a task never waits for Drive, works offline and is uploaded when the network and a Google token are back. The header shows *Synced*, *Syncing…*, *Offline — N changes waiting* or *Reconnect Google*. Invite, admission, removal, rotation and transfer need the network and are disabled offline. One tab per device writes (Web Lock); another tab waits and takes over when the first closes. The production build is installable (web app manifest) and its service worker precaches the app shell, so the app loads with no network after a first visit; Google API responses are never cached.
 - Deployment: Cloudflare Worker with static assets ([docs](https://developers.cloudflare.com/workers/static-assets/)), `wrangler.jsonc` at the root (`not_found_handling: single-page-application`), strict CSP in `apps/web/public/_headers` ([headers](https://developers.cloudflare.com/workers/static-assets/headers/)). Build `pnpm install --frozen-lockfile && pnpm --filter @strandbox/web build`, deploy `npx wrangler deploy`.
 
 ## Using the kernel
@@ -112,7 +114,8 @@ How membership works since format v2 (details and limits in [`docs/FORMAT.md`](d
 - **Removing is unsharing.** `remove` = provider unshare + a signed entry: the member is no longer listed, but **no key changes**. It keeps the key and what it had; later data is protected from it only by the provider's share permissions.
 - **Rotation is explicit.** `remove(memberId, { rotate: true })` or `rotate()` starts a new epoch with a fresh key for the current members; members who are gone are cut off (`beyond rotation cutoff`). Epochs are identified by a hash and key files are write-once (`keys/<epoch-id>/<key-id>/<member-id>.age`). Two devices of the owner rotating at once give sibling epochs that any member merges deterministically.
 - **Truncation is detected and repaired.** Clients keep the signed lines they accepted (pass a `store` to keep them across restarts) and write signed checkpoints. A shrunken, diverged or deleted log gives a `file truncated` / `chain diverged` / `file missing` issue, the client keeps serving its copy, and the owning device rewrites its file at its next sync (`report.repaired`).
-- `list.sync()` only reads (and repairs own files). `list.maintain()` — called by every write — merges sibling epochs and tops up key files. `list.epoch` is `null` while a merge is pending; `list.owner` is the owner's member id.
+- `list.sync()` reads (only files whose rev changed, 6 downloads at a time), then flushes own files (pending lines and repairs). `list.maintain()` — called by every write — merges sibling epochs and tops up key files. `list.epoch` is `null` while a merge is pending; `list.owner` is the owner's member id.
+- **Offline-first (TypeScript):** `ListEngine.openLocal(adapter, folder, me, app, { store })` opens from the local store without a single adapter call (null if this device has no copy). With `{ deferWrites: true }`, `transact` only appends to the local copy and `flush()` uploads later — idempotently, each own file whole with the revision check, recovering when the storage already holds the lines; `pendingLines()` counts what is waiting. Python keeps synchronous writes.
 - A list in format v1 is opened read-only with `v1.ListEngine` (`import { v1 } from "@strandbox/core"`).
 
 ## The `strandbox-tasks` CLI (Python)

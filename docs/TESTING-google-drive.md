@@ -97,6 +97,19 @@ Goal: find out whether the narrow `drive.file` scope is enough, so the app can l
 
 If any ✘ appears, keep the full `drive` scope (the current default). Record the result in REPORT.md § "Google Drive".
 
+## 4b. Offline check (proposal 0004)
+
+Needs a production build (the service worker is only registered there): `pnpm --filter @strandbox/web build && pnpm --filter @strandbox/web preview` (http://localhost:4173), or strandbox.app.
+
+1. Alice opens the list once online, waits for **Synced** in the list header, then reloads the page once (the service worker now controls it).
+2. Turn the network off (airplane mode, or DevTools → Network → Offline). Reload: ✔/✘ the app loads; unlock with the passkey; ✔/✘ the list name shows under *Your lists* and the list opens with its tasks, without signing in to Google.
+3. Add, tick and edit a few tasks: ✔/✘ each change shows at once; the header says **Offline — N changes waiting** with the right N.
+4. Open *Members*: ✔/✘ invite, admit, remove, rotate and make owner are disabled with the "needs a connection" message.
+5. Turn the network back on. If the header says **Reconnect Google**, click the banner's button. ✔/✘ the header goes to **Synced** within a few seconds, and Bob sees the changes at his next poll (about 5 s).
+6. Two tabs: open strandbox.app in a second tab of the same browser: ✔/✘ it says Strandbox is open in another tab; close the first tab: ✔/✘ the second one takes over without a reload.
+7. In DevTools → Application → Cache storage: ✔/✘ only strandbox.app URLs (no `googleapis.com`); in IndexedDB → `strandbox` → `kv`: ✔/✘ list entries are under `sealed/<member-id>/` and their values are binary (no task title, no list name in clear).
+8. On strandbox.app: `curl -sI https://strandbox.app/sw.js` shows `Cache-Control: no-cache` and a JavaScript content type; `curl -sI https://strandbox.app/manifest.json` a JSON content type; Chrome → ⋮ → *Install Strandbox* is offered (✔/✘; the manifest has only an SVG icon, see REPORT.md § 3d).
+
 ## 5. On strandbox.app
 
 Deployment is a Cloudflare **Worker with static assets** (no Worker script), configured by `wrangler.jsonc` at the repository root ([static assets](https://developers.cloudflare.com/workers/static-assets/), [`_headers`](https://developers.cloudflare.com/workers/static-assets/headers/)):
@@ -110,4 +123,4 @@ Then repeat section 2 with Alice and Bob on two different computers, and run V5.
 
 ## What to send back
 
-The ✔/✘ of sections 2–4, the V1–V5 answers, the propagation time measured at step 12, and any message from the *Sync* tab's issue list or from the browser console (they never contain keys or task content).
+The ✔/✘ of sections 2–4b, the V1–V5 answers, the propagation time measured at step 12, and any message from the *Sync* tab's issue list or from the browser console (they never contain keys or task content).
