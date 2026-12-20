@@ -101,7 +101,11 @@ export function Lists({ vault, online, signedIn, email, canPick, onSignIn, onSig
           </button>
         </form>
         {needs && <p className="muted small">{needs}</p>}
-        <p className="muted small">Creates a folder named “Strandbox list” in your Drive. The list name itself is encrypted.</p>
+        <p className="muted small">
+          {
+            "Creates a folder named “Strandbox – <list name>” in your Drive. Google and the people you share it with can see that folder name; the tasks stay encrypted."
+          }
+        </p>
       </section>
       <section className="card">
         <h3>Open a shared list</h3>

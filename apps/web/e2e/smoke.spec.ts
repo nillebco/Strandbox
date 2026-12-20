@@ -75,9 +75,9 @@ test("create an identity with a passkey, create a list on (fake) Drive, add a ta
   await page.getByLabel("Done: Milk").click();
   await expect(page.getByLabel("Done: Milk")).toBeChecked();
 
-  // only ciphertext on Drive, under a neutral folder name
+  // only ciphertext on Drive; the folder is named after the list so people can find it
   const names = [...drive.files.values()].map((f) => f.name);
-  expect(names).toContain("Strandbox list");
+  expect(names).toContain("Strandbox – Groceries");
   for (const f of drive.files.values()) expect(new TextDecoder().decode(f.data)).not.toMatch(/Milk|Groceries/);
   // the encrypted identity was backed up to the app data folder
   await expect.poll(() => [...drive.files.values()].some((f) => f.appData && f.name === "identity.enc")).toBe(true);
@@ -149,7 +149,7 @@ test("two Google accounts share a list: invite, open by link, admission by finge
   await alice.getByRole("button", { name: "Invite" }).click();
   await expect(alice.getByText(/already has access/)).toBeVisible();
 
-  const folder = [...drive.files.values()].find((f) => f.name === "Strandbox list");
+  const folder = [...drive.files.values()].find((f) => f.name.startsWith("Strandbox – "));
   if (!folder) throw new Error("no list folder");
   await newIdentity(bob);
   await bob.getByLabel("Folder link").fill(`https://drive.google.com/drive/folders/${folder.id}`);
@@ -205,7 +205,7 @@ test("offline: the app loads with no network, shows the list from the local stor
   await alice.getByLabel("Email to invite").fill("bob@example.com");
   await alice.getByRole("button", { name: "Invite" }).click();
   await expect(alice.getByText(/Shared with bob@example.com/)).toBeVisible();
-  const folder = [...drive.files.values()].find((f) => f.name === "Strandbox list");
+  const folder = [...drive.files.values()].find((f) => f.name.startsWith("Strandbox – "));
   if (!folder) throw new Error("no list folder");
   await newIdentity(bob);
   await bob.getByLabel("Folder link").fill(`https://drive.google.com/drive/folders/${folder.id}`);
