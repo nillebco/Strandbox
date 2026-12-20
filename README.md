@@ -1,0 +1,139 @@
+# Strandbox
+
+**End-to-end encrypted shared documents with no backend.** A Strandbox "list" is a folder on a storage provider the members already use (Dropbox, Google Drive, later Proton). Every member appends signed, encrypted [Yjs](https://yjs.dev) updates to their own log file — their own strand — and every client merges the strands locally. The provider only ever sees ciphertext; there is no server to run.
+
+Strandbox is split in two layers:
+
+- a **kernel** (the SDK): identities, members, key epochs, key wrapping with [age](https://age-encryption.org), signed hash-chained logs, a sync engine and a storage-adapter interface. It is generic over a `Y.Doc` and knows nothing about what a list contains;
+- **domains** built on it. The first one is **tasks**: a shared to-do list, usable from TypeScript and from a Python agent/CLI.
+
+> **Status: proof of concept.** Milestones J0 (format and core) and J1 (crypto) are implemented and tested end to end **offline**, against an in-memory storage adapter and a local-directory adapter. There is no Dropbox/Drive adapter, no notifier, no web UI and no MCP server yet. The format may still change. Not audited — do not use it for real secrets.
+
+- File format v1 (authoritative): [`docs/FORMAT.md`](docs/FORMAT.md)
+- Original design spec (historical): [`docs/SPEC.md`](docs/SPEC.md)
+- What was built, deviations, open issues, next steps: [`REPORT.md`](REPORT.md)
+- Rules for coding agents: [`CLAUDE.md`](CLAUDE.md)
+
+## Layout
+
+```
+packages/
+  crypto/          @strandbox/crypto — identity (age X25519 + Ed25519), device key, recovery key (BIP39),
+                   KEK = HKDF(WebAuthn PRF), identity.enc, per-epoch list key wrapped with age,
+                   XChaCha20-Poly1305, JCS, fingerprint, thin WebAuthn PRF browser wrapper (untested in CI)
+  core/            @strandbox/core — the kernel: StorageAdapter interface, list.json / members / membership / log
+                   formats and validation, AppSpec, generic Y.Doc helpers, ListEngine (sync engine)
+  tasks/           @strandbox/tasks — tasks domain: Y.Doc schema, create/set/done/delete, materialized view
+  storage-memory/  @strandbox/storage-memory — in-memory adapter (rev, attested modifiedBy, sharing, listAccess)
+  simulation/      multi-client simulations, interop tests, test-vector generator, test-only "kvnotes" domain
+python/            uv project "strandbox": kernel package `strandbox` (pycrdt, pyrage, PyNaCl) and domain
+                   package `strandbox_tasks` (operations API + `strandbox-tasks` CLI)
+test-vectors/      frozen vectors read by both implementations (test keys only)
+scripts/browser-check/   manual check in headless Chrome (virtual authenticator PRF, age in the browser)
+```
+
+## Requirements
+
+- Node.js ≥ 22 and pnpm 10; Python ≥ 3.12 and [uv](https://docs.astral.sh/uv/).
+
+```bash
+pnpm install
+cd python && uv sync && cd ..
+```
+
+(`uv sync` is needed before `pnpm test`: one simulation shells out to `uv run --frozen strandbox-tasks`; it is skipped when `uv` is not installed.)
+
+## Running the tests
+
+```bash
+pnpm test                        # Vitest: crypto, core, tasks, storage-memory, simulation (incl. the Python agent)
+cd python && uv run pytest       # pytest + Hypothesis
+```
+
+Additional checks:
+
+```bash
+pnpm typecheck                   # strict tsc on every package
+pnpm lint                        # Biome
+cd python && uv run ruff check . && uv run ruff format --check .
+node scripts/browser-check/run.mjs    # optional, needs Chrome (CHROME=/path/to/chrome)
+```
+
+At the time of the last report: **50 Vitest tests** and **42 pytest tests**, all green.
+
+## Using the kernel
+
+A domain is an `AppSpec` plus functions that mutate a `Y.Doc`. The engine does the rest.
+
+```ts
+import { ListEngine } from "@strandbox/core";
+import { createTask, listTasks, setDone, TASKS_APP } from "@strandbox/tasks";
+
+const list = await ListEngine.create(adapter, me, TASKS_APP, "Groceries");
+let id = "";
+await list.transact((doc) => { id = createTask(doc, { title: "Milk" }); });  // one transaction = one signed, encrypted log line
+await list.transact((doc) => setDone(doc, id));
+await list.invite("bob@example.com");      // share the folder + signed invite entry
+await list.sync();                         // validate, decrypt, merge everyone's strands
+await list.admitPending();                 // checks the provider's modifiedBy attestation, wraps the keys
+console.log(listTasks(list.doc));
+```
+
+Opening a list with the wrong `AppSpec` (unknown `app.id` or `app.schema` in `list.json`) throws `UnsupportedAppError` before anything is written.
+
+## The `strandbox-tasks` CLI (Python)
+
+In this POC a list lives in a **local directory** that mimics a provider (list files + `.meta/` for the ACL and the simulated `modifiedBy` attestation). The agent "home" holds `config.json`, `identity.enc` (encrypted, unlocked with the recovery key — no passkey on a CLI) and `device.key` (dedicated device key, mode 0600).
+
+```bash
+cd python
+export STRANDBOX_HOME=/tmp/agent-home
+
+# 1. identity, device key and recovery key (24-word phrase written to a 0600 file)
+uv run strandbox-tasks init --account-id acct-agent --email agent@example.com --recovery-out /tmp/agent-recovery.txt
+export STRANDBOX_RECOVERY_FILE=/tmp/agent-recovery.txt      # or STRANDBOX_RECOVERY_PHRASE="word1 word2 …"
+
+# 2. create a list and work on it (create / set / done / delete operations)
+uv run strandbox-tasks create /tmp/home-list --name "Home"
+ID=$(uv run strandbox-tasks add /tmp/home-list "Change the light bulb" --priority 2 --label diy)
+uv run strandbox-tasks set /tmp/home-list "$ID" notes "E27 socket"
+uv run strandbox-tasks done /tmp/home-list "$ID"
+uv run strandbox-tasks list /tmp/home-list            # or --json, --all (includes deleted tasks)
+uv run strandbox-tasks delete /tmp/home-list "$ID"
+
+# 3. sync and checks: issues, pending invitees, accounts with access but no key
+uv run strandbox-tasks sync /tmp/home-list
+uv run strandbox-tasks state /tmp/home-list           # canonical state (JCS), used for interop
+
+# 4. members
+uv run strandbox-tasks invite /tmp/home-list bob@example.com
+uv run strandbox-tasks join  /tmp/home-list           # invitee side: writes members/<id>.json
+uv run strandbox-tasks admit /tmp/home-list           # checks modifiedBy + invitation + signature, wraps the key
+uv run strandbox-tasks remove /tmp/home-list <member-id>   # new epoch, new key for the remaining members
+uv run strandbox-tasks whoami                         # member-id, device-id, fingerprint (6 words)
+```
+
+From Python:
+
+```python
+from strandbox.engine import ListEngine
+from strandbox_tasks import TASKS_APP
+from strandbox_tasks.api import TaskList
+
+tl = TaskList(ListEngine.open(adapter, folder, me, TASKS_APP))
+tid = tl.create("Buy bread", labels=["groceries"])
+tl.set(tid, "priority", 2); tl.done(tid); tl.delete(tid)
+```
+
+## Regenerating the test vectors
+
+Only when the format changes (bump `v`, keep old vectors readable):
+
+```bash
+pnpm --filter @strandbox/simulation gen:vectors
+cd python && uv run python scripts/gen_vectors.py
+```
+
+## License
+
+[MIT](LICENSE) © 2026 nillebco

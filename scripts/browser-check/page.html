@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>browser-check</title>
+<script type="importmap">
+{ "imports": {
+  "age-encryption": "/packages/crypto/node_modules/age-encryption/dist/index.js",
+  "@noble/ciphers/": "/node_modules/.pnpm/node_modules/@noble/ciphers/",
+  "@noble/curves/": "/node_modules/.pnpm/node_modules/@noble/curves/",
+  "@noble/hashes/": "/node_modules/.pnpm/node_modules/@noble/hashes/",
+  "@noble/post-quantum/": "/node_modules/.pnpm/node_modules/@noble/post-quantum/",
+  "@scure/base": "/node_modules/.pnpm/node_modules/@scure/base/index.js"
+} }
+</script>
+<script type="module">
+const out = {};
+const hex = (b) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
+try {
+  // 1) native WebCrypto X25519?
+  try {
+    await crypto.subtle.generateKey({ name: "X25519" }, false, ["deriveBits"]);
+    out.webcryptoX25519 = true;
+  } catch (e) { out.webcryptoX25519 = String(e); }
+  // 2) age-encryption X25519 in the browser
+  const age = await import("age-encryption");
+  const id = await age.generateX25519Identity();
+  const rec = await age.identityToRecipient(id);
+  const e = new age.Encrypter(); e.addRecipient(rec);
+  const ct = await e.encrypt("hello");
+  const d = new age.Decrypter(); d.addIdentity(id);
+  out.ageRoundTrip = (await d.decrypt(ct, "text")) === "hello";
+  // 3) WebAuthn PRF with the virtual authenticator
+  const salt = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("strandbox/v1/identity")));
+  const cred = await navigator.credentials.create({ publicKey: {
+    rp: { id: "localhost", name: "strandbox" }, user: { id: new Uint8Array(16), name: "test", displayName: "test" },
+    challenge: crypto.getRandomValues(new Uint8Array(32)), pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+    authenticatorSelection: { residentKey: "required", userVerification: "required" },
+    extensions: { prf: {} } } });
+  out.prfEnabledAtCreate = cred.getClientExtensionResults().prf?.enabled ?? null;
+  const get = async () => {
+    const a = await navigator.credentials.get({ publicKey: { rpId: "localhost", challenge: crypto.getRandomValues(new Uint8Array(32)),
+      allowCredentials: [{ type: "public-key", id: cred.rawId }], userVerification: "required",
+      extensions: { prf: { eval: { first: salt } } } } });
+    return a.getClientExtensionResults().prf?.results?.first;
+  };
+  const r1 = await get(); const r2 = await get();
+  out.prfOutputLen = r1 ? r1.byteLength : null;
+  out.prfDeterministic = r1 && r2 ? hex(r1) === hex(r2) : null;
+} catch (e) { out.error = String(e?.stack || e); }
+window.__result = out;
+</script>

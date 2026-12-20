@@ -1,0 +1,13 @@
+{
+ "owner": "acct-alice",
+ "access": [
+  {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  },
+  {
+   "accountId": "acct-bob",
+   "email": "bob@example.com"
+  }
+ ]
+}

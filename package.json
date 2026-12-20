@@ -1,0 +1,21 @@
+{
+  "name": "strandbox",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@10.28.0",
+  "scripts": {
+    "test": "pnpm -r --workspace-concurrency=1 run test",
+    "typecheck": "pnpm -r run typecheck",
+    "lint": "biome check .",
+    "format": "biome format --write ."
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@types/node": "^22.20.8",
+    "fast-check": "5.0.1",
+    "tsx": "^4.23.16",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
+  }
+}

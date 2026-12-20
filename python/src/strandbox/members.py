@@ -1,0 +1,134 @@
+"""members/<id>.json and list.json."""
+
+from typing import Any
+
+from .encoding import b64, from_b64, utf8
+from .ids import device_id_from_pub, member_id_from_pub
+from .keys import DeviceKey, MemberIdentity
+from .log import is_b64, is_int
+from .primitives import XNONCE_LEN, aead_open, aead_seal, random_bytes, sign_object, verify_object
+
+
+def build_member_doc(
+    ident: MemberIdentity, accounts: list[dict[str, str]], devices: list[dict[str, str]]
+) -> dict[str, Any]:
+    return sign_object(
+        "member",
+        {
+            "v": 1,
+            "accounts": accounts,
+            "age_recipient": ident.age_recipient,
+            "ed25519_pub": b64(ident.ed_pub),
+            "devices": devices,
+        },
+        ident.ed_seed,
+    )
+
+
+def device_entry(d: DeviceKey, added: str) -> dict[str, str]:
+    return {"device_id": d.device_id, "ed25519_pub": b64(d.pub), "added": added}
+
+
+def validate_member_doc(d: Any, expected_id: str) -> dict[str, Any]:
+    if not isinstance(d, dict):
+        raise ValueError("object expected")
+    if d.get("v") != 1:
+        raise ValueError("unknown version")
+    if not is_b64(d.get("ed25519_pub"), 32):
+        raise ValueError("invalid ed25519_pub")
+    pub = from_b64(d["ed25519_pub"])
+    if member_id_from_pub(pub) != expected_id:
+        raise ValueError("member-id ≠ hash of the public key")
+    ar = d.get("age_recipient")
+    if not isinstance(ar, str) or not ar.startswith("age1") or ar.startswith("age1pq"):
+        raise ValueError("invalid age_recipient")
+    accounts = d.get("accounts")
+    if not isinstance(accounts, list) or not all(
+        isinstance(a, dict) and all(isinstance(a.get(k), str) for k in ("provider", "account_id", "email"))
+        for a in accounts
+    ):
+        raise ValueError("invalid accounts")
+    devices = d.get("devices")
+    if not isinstance(devices, list):
+        raise ValueError("invalid devices")
+    for dv in devices:
+        if not isinstance(dv, dict) or not is_b64(dv.get("ed25519_pub"), 32):
+            raise ValueError("invalid device")
+        if not isinstance(dv.get("added"), str):
+            raise ValueError("invalid device")
+        if device_id_from_pub(from_b64(dv["ed25519_pub"])) != dv.get("device_id"):
+            raise ValueError("device_id ≠ hash of the public key")
+    if not verify_object("member", d, pub):
+        raise ValueError("invalid signature")
+    return d
+
+
+def _name_aad(list_id: str) -> bytes:
+    return utf8(f"strandbox/v1/list-name\n{list_id}")
+
+
+def build_manifest(
+    creator: MemberIdentity, list_id: str, created: str, name: str, key1: bytes, app_id: str, app_schema: int
+) -> dict[str, Any]:
+    nonce = random_bytes(XNONCE_LEN)
+    ct = aead_seal(key1, nonce, utf8(name), _name_aad(list_id))
+    return sign_object(
+        "list",
+        {
+            "v": 1,
+            "format": "strandbox",
+            "app": {"id": app_id, "schema": app_schema},
+            "list_id": list_id,
+            "creator": creator.member_id,
+            "created": created,
+            "name": {"epoch": 1, "nonce": b64(nonce), "ct": b64(ct)},
+        },
+        creator.ed_seed,
+    )
+
+
+def parse_manifest(m: Any) -> dict[str, Any]:
+    if not isinstance(m, dict) or m.get("format") != "strandbox":
+        raise ValueError("list.json: unknown format")
+    if m.get("v") != 1:
+        raise ValueError(f"list.json: unsupported format version ({m.get('v')})")
+    n = m.get("name")
+    if (
+        not isinstance(m.get("list_id"), str)
+        or not isinstance(m.get("creator"), str)
+        or not isinstance(n, dict)
+        or not is_int(n.get("epoch"), 1)
+    ):
+        raise ValueError("invalid list.json")
+    a = m.get("app")
+    if not isinstance(a, dict) or not isinstance(a.get("id"), str) or not is_int(a.get("schema"), 1):
+        raise ValueError("list.json: invalid app field")
+    return m
+
+
+class UnsupportedAppError(ValueError):
+    def __init__(self, found: dict[str, Any], app_id: str, app_schema: int):
+        self.found = found
+        if found["id"] != app_id:
+            msg = f'unknown application: the list is of type "{found["id"]}", this client handles "{app_id}"'
+        else:
+            msg = (
+                f'unsupported schema for "{app_id}" : the list uses schema {found["schema"]}, '
+                f"this client handles schema {app_schema}"
+            )
+        super().__init__(msg)
+
+
+def assert_app_supported(m: dict[str, Any], app_id: str, app_schema: int) -> None:
+    """Kernel check: refuses a list whose application or schema is not the client's."""
+    if m["app"]["id"] != app_id or m["app"]["schema"] != app_schema:
+        raise UnsupportedAppError(m["app"], app_id, app_schema)
+
+
+def verify_manifest(m: dict[str, Any], creator_pub: bytes) -> bool:
+    return verify_object("list", m, creator_pub)
+
+
+def decrypt_list_name(m: dict[str, Any], key: bytes) -> str:
+    n = m["name"]
+    return aead_open(key, from_b64(n["nonce"]), from_b64(n["ct"]), _name_aad(m["list_id"])).decode()

@@ -1,0 +1,24 @@
+{
+  "name": "@strandbox/crypto",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./webauthn": "./src/webauthn.ts"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p ."
+  },
+  "dependencies": {
+    "@noble/ciphers": "2.5.0",
+    "@noble/curves": "2.5.1",
+    "@noble/hashes": "2.5.1",
+    "@scure/base": "2.5.1",
+    "@scure/bip39": "2.5.0",
+    "age-encryption": "0.3.1",
+    "canonicalize": "5.1.0"
+  }
+}

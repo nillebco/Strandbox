@@ -1,0 +1,23 @@
+{
+  "name": "@strandbox/simulation",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p .",
+    "gen:vectors": "tsx scripts/gen-vectors.ts"
+  },
+  "dependencies": {
+    "@strandbox/core": "workspace:*",
+    "@strandbox/crypto": "workspace:*",
+    "@strandbox/storage-memory": "workspace:*",
+    "yjs": "13.6.33",
+    "age-encryption": "0.3.1",
+    "@strandbox/tasks": "workspace:*"
+  },
+  "devDependencies": {
+    "tsx": "*"
+  }
+}

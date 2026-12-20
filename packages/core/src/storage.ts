@@ -1,0 +1,65 @@
+/** Storage interface (spec § Storage adapters). The sync engine knows no provider. */
+export type Provider = "dropbox" | "gdrive" | "proton" | "memory" | "local";
+
+/** Stable reference to a list folder: a provider id, never a path. */
+export interface FolderRef {
+  readonly provider: Provider;
+  readonly id: string;
+}
+export interface FileRef {
+  readonly folder: FolderRef;
+  /** Path relative to the list folder root, "/" separator. */
+  readonly path: string;
+}
+export interface AccountRef {
+  accountId: string;
+  email?: string;
+}
+export interface FileMeta {
+  path: string;
+  rev: string;
+  size: number;
+  modifiedBy?: AccountRef;
+}
+export type Unsubscribe = () => void;
+export interface AppDataStore {
+  read(name: string): Promise<Uint8Array | null>;
+  write(name: string, data: Uint8Array): Promise<void>;
+}
+
+export interface StorageAdapter {
+  readonly provider: Provider;
+  account(): Promise<{ accountId: string; email: string }>;
+  pickFolder(): Promise<FolderRef>;
+  createFolder(name: string): Promise<FolderRef>;
+  /** Recursively lists files under `path` ("" = root). */
+  list(folder: FolderRef, path: string): Promise<FileMeta[]>;
+  read(file: FileRef): Promise<Uint8Array>;
+  /** `ifRev`: concurrency control; undefined = create, fails if the file already exists with another rev. */
+  write(folder: FolderRef, path: string, data: Uint8Array, ifRev?: string): Promise<FileMeta>;
+  share(folder: FolderRef, email: string): Promise<void>;
+  unshare(folder: FolderRef, email: string): Promise<void>;
+  watch(folder: FolderRef, onChange: () => void): Unsubscribe | null;
+  appData(): AppDataStore;
+  /** Accounts that have access to the folder according to the provider. */
+  listAccess(folder: FolderRef): Promise<AccountRef[]>;
+}
+
+export class StorageConflictError extends Error {
+  constructor(path: string) {
+    super(`write conflict (rev) on ${path}`);
+    this.name = "StorageConflictError";
+  }
+}
+export class StorageNotFoundError extends Error {
+  constructor(path: string) {
+    super(`not found: ${path}`);
+    this.name = "StorageNotFoundError";
+  }
+}
+export class StorageAccessError extends Error {
+  constructor(what: string) {
+    super(`access denied: ${what}`);
+    this.name = "StorageAccessError";
+  }
+}

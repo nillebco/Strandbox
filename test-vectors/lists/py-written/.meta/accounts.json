@@ -1,0 +1,5 @@
+{
+ "alice@example.com": "acct-alice",
+ "bob@example.com": "acct-bob",
+ "carol@example.com": "acct-carol"
+}
