@@ -45,11 +45,32 @@ test("create an identity with a passkey, create a list on (fake) Drive, add a ta
   await page.getByRole("button", { name: /Groceries/ }).click();
   await expect(page.getByRole("button", { name: "Milk", exact: true })).toBeVisible();
 
-  // reload within the Google token's hour: unlocking with the passkey needs no new Google sign-in
+  // "Remember this device" is on by default: a reload lands in the lists with no passkey prompt, and the Google token
+  // kept sealed for its hour needs no new sign-in (proposal 0005)
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Your lists" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Unlock with passkey" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Sign in with Google" })).toHaveCount(0);
+  // nothing decrypted in localStorage
+  expect(await page.evaluate(() => localStorage.length)).toBe(0);
+
+  // Lock forgets the device: the next load asks for the passkey again
+  await page.getByRole("button", { name: "Lock" }).click();
+  await expect(page.getByRole("button", { name: "Unlock with passkey" })).toBeVisible();
   await page.reload();
   await page.getByRole("button", { name: "Unlock with passkey" }).click();
   await expect(page.getByRole("heading", { name: "Your lists" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Sign in with Google" })).toHaveCount(0);
+
+  // unticked: this unlock is for this page load only
+  await page.getByRole("button", { name: "Lock" }).click();
+  await page.getByLabel("Remember this device").uncheck();
+  await page.getByRole("button", { name: "Unlock with passkey" }).click();
+  await expect(page.getByRole("heading", { name: "Your lists" })).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Unlock with passkey" })).toBeVisible();
+  await page.getByRole("button", { name: "Unlock with passkey" }).click();
+  await expect(page.getByRole("heading", { name: "Your lists" })).toBeVisible();
 
   // lock, then unlock with the recovery phrase
   await page.getByRole("button", { name: "Lock" }).click();
@@ -192,7 +213,7 @@ test("offline: the app loads with no network, shows the list from the local stor
   await ctxA.setOffline(false);
   await ctxA.setOffline(true);
   expect(await alice.evaluate(() => navigator.onLine)).toBe(false);
-  await alice.getByRole("button", { name: "Unlock with passkey" }).click();
+  // the remembered device unlocks silently, with no network (proposal 0005)
   await alice.getByRole("button", { name: /Cabin/ }).click();
   await expect(alice.getByRole("button", { name: "Firewood", exact: true })).toBeVisible();
   await expect(alice.getByTestId("sync-state")).toHaveText("Offline — 0 changes waiting");

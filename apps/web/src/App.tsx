@@ -6,7 +6,7 @@ import { readConfig, rpIdFor } from "./config.js";
 import { isNetworkError } from "./errors.js";
 import { GoogleAuth, pickFolder, type SavedToken } from "./google.js";
 import { kv } from "./idb.js";
-import { addPasskey, removePasskey, reRegisterPasskey, saveIdentityFile, type Unlocked } from "./identity.js";
+import { addPasskey, remembered, removePasskey, reRegisterPasskey, saveIdentityFile, type Unlocked, unlockRemembered } from "./identity.js";
 import { Lists } from "./screens/Lists.js";
 import { ListView } from "./screens/ListView.js";
 import { PasskeyOffer, Passkeys } from "./screens/Passkeys.js";
@@ -97,6 +97,8 @@ export function App() {
     [auth],
   );
   const [me, setMe] = useState<Unlocked | null>(null);
+  /** True until the silent unlock of a remembered device (proposal 0005) has been tried. */
+  const [booting, setBooting] = useState(true);
   const [identityFile, setIdentityFile] = useState<IdentityFile | null>(null);
   const [signedIn, setSignedIn] = useState(false);
   const [email, setEmail] = useState<string | null>(null);
@@ -167,13 +169,51 @@ export function App() {
         }
       } catch (e) {
         // offline or Drive unreachable: retried at the next unlock, sign-in or passkey change
-        if (e instanceof DifferentIdentityError) setBackupError(e.message);
-        else if (!isNetworkError(e)) setBackupError(`The identity backup on Google Drive could not be updated: ${(e as Error).message}`);
+        if (e instanceof DifferentIdentityError) {
+          setBackupError(e.message);
+          // never keep silently unlocking an identity that disagrees with its Google account (proposal 0005)
+          void remembered.clear().catch(() => undefined);
+        } else if (!isNetworkError(e)) setBackupError(`The identity backup on Google Drive could not be updated: ${(e as Error).message}`);
       }
     });
   }, [signedIn, identityFile, me, adapter]);
 
   const changeIdentityFile = useCallback((file: IdentityFile) => setIdentityFile(file), []);
+
+  const unlockedWith = useCallback((u: Unlocked, file: IdentityFile, failed?: PrfCredential) => {
+    void saveIdentityFile(file, u.identity.memberId);
+    removed.current = new Set();
+    setBackupError(null);
+    setMismatch(failed && file.wraps.some((w) => w.kind === "prf" && w.credential_id === failed.credentialId) ? failed : null);
+    setIdentityFile(file);
+    setMe(u);
+  }, []);
+
+  // a remembered device unlocks silently at load, with no network (proposal 0005)
+  useEffect(() => {
+    let live = true;
+    unlockRemembered().then(
+      (r) => {
+        if (!live) return;
+        if (r) unlockedWith(r.unlocked, r.file);
+        setBooting(false);
+      },
+      () => live && setBooting(false),
+    );
+    return () => {
+      live = false;
+    };
+  }, [unlockedWith]);
+
+  // the idle limit counts from the last use: record a use when the page comes back to the foreground
+  useEffect(() => {
+    if (!me) return;
+    const seen = () => {
+      if (document.visibilityState === "visible") void remembered.touch().catch(() => undefined);
+    };
+    document.addEventListener("visibilitychange", seen);
+    return () => document.removeEventListener("visibilitychange", seen);
+  }, [me]);
 
   useEffect(() => () => session?.stop(), [session]);
 
@@ -199,18 +239,16 @@ export function App() {
   };
 
   let body: React.ReactNode;
-  if (!me)
+  if (!me && booting) body = <p className="muted">Loading…</p>;
+  else if (!me)
     body = (
       <Unlock
         rpId={rpId}
         rpError={rpError}
-        onUnlocked={(u, file, failed) => {
-          void saveIdentityFile(file, u.identity.memberId);
-          removed.current = new Set();
-          setBackupError(null);
-          setMismatch(failed && file.wraps.some((w) => w.kind === "prf" && w.credential_id === failed.credentialId) ? failed : null);
-          setIdentityFile(file);
-          setMe(u);
+        onUnlocked={(u, file, { mismatch: failed, remember }) => {
+          // remembered or not, the previous record goes: a new one is sealed under a fresh device key
+          void (remember ? remembered.save(u.identity.memberId, u.dek) : remembered.clear()).catch(() => undefined);
+          unlockedWith(u, file, failed);
         }}
         restoreFromDrive={async () => {
           await auth.signIn("select_account");
@@ -316,7 +354,11 @@ export function App() {
               session?.stop();
               setSession(null);
               setMismatch(null);
-              setMe(null);
+              // the next load asks for the passkey again (proposal 0005)
+              void remembered
+                .clear()
+                .catch(() => undefined)
+                .finally(() => setMe(null));
             }}
           >
             Lock
