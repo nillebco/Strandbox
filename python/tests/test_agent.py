@@ -149,7 +149,7 @@ def test_agent_joins_and_is_admitted_with_attestation(world):
 def test_agent_can_be_admitted_by_fingerprint_without_attestation(world):
     alice = world.drive.account("alice@example.com")
     owner = ListEngine.open(
-        GDriveAdapter(lambda _r: alice.token, transport=world.drive.transport),
+        GDriveAdapter(lambda _r: alice.token, transport=world.drive.transport, attestation=False),
         world.owner.folder,
         world.owner.me,
         TASKS_APP,

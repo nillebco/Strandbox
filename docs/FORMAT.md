@@ -211,8 +211,9 @@ To actually cut a member off, the owner **rotates** (§ 8.4), alone or as "remov
 
 Admission is a decision of the admitting client; the `admit` entry has the same form in both cases below. For a `members/<id>.json` in the folder whose member is neither a member nor gone, always: valid signature; an account declared for the list's provider; an invite (§ 8.2) for that provider whose digest equals the declared account's digest (`email_h`, or the digest of `email` for a version 1 document). Then, depending on the storage (§ 10.4):
 
-- **Storage with attestation**: the file's `modifiedBy.accountId` = the declared `account_id` (and `email-digest(list_id, modifiedBy.email)`, when `modifiedBy.email` is provided, = the declared digest). The client may admit without asking anyone.
-- **Storage without attestation**: the admitting member must supply the invitee's **fingerprint** (§ 10.5), obtained from the invitee out of band, and the client admits only if it equals the fingerprint computed from the member document. A client **never admits automatically** on such a storage, and must not offer the computed fingerprint for a yes/no confirmation.
+- **Storage with attestation, for this file**: when the file's `modifiedBy` gives both an `accountId` and an `email`, it must hold that `modifiedBy.accountId` = the declared `account_id` and `email-digest(list_id, modifiedBy.email)` = the declared digest. The client may then admit without asking anyone (clients admit such members automatically at sync).
+- **Otherwise** (storage without attestation, or a `modifiedBy` missing or without `email` for this file): the admitting member must supply the invitee's **fingerprint** (§ 10.5), obtained from the invitee out of band, and the client admits only if it equals the fingerprint computed from the member document. A client **never admits automatically** in this case, and must not offer the computed fingerprint for a yes/no confirmation. The account id alone is not enough: it does not tie the document to the invited address.
+- A `modifiedBy.accountId` that differs from the declared `account_id` is a refusal (`modifiedBy ≠ declared account`), fingerprint or not.
 
 The admitting member then writes the key files (§ 7), then the `admit` entry.
 
@@ -339,7 +340,7 @@ A storage adapter declares what the storage guarantees; the kernel chooses its r
 
 | Capability | Meaning | When absent |
 |---|---|---|
-| `attestation` | the storage tells which account last wrote a file (`modifiedBy`) | admission requires the fingerprint (§ 8.5) |
+| `attestation` | the storage tells which account last wrote a file (`modifiedBy`) | admission requires the fingerprint (§ 8.5); also, per file, when `modifiedBy` or its `email` is missing |
 | `access_list` | the storage can list the accounts that have access, and share/unshare by email | the sync report says `access list unavailable for this storage`; sharing and unsharing are done by the user in the provider's own app |
 | `create_only` | create-only writes and revision checks are enforced by the storage | they only hold on the local device; correctness then relies on single-writer files and on key ids in key paths (§ 3, § 7) |
 
@@ -419,7 +420,7 @@ Decisions 1–16 of version 1 are in [FORMAT-v1.md § 13](FORMAT-v1.md); those t
 | 30 | Admission without attestation | fingerprint supplied by the admitting member, never automatic (§ 8.5) | without attestation an invite alone would let anyone who can write to the folder obtain the keys |
 | 31 | Trailing partial line | not read, not an issue (§ 9.2) — replaces the `incomplete last line` issue | half-written and half-synced files are normal on a synced folder; real truncation is covered by § 10.2 |
 | 32 | `age_recipient` validation | exact X25519 recipient pattern (§ 3) instead of "starts with `age1` and not `age1pq`" | the old rule rejected about one valid X25519 recipient in 1024 (those whose first two data characters are `pq`); the v1 reader is frozen and keeps the old rule |
-| 33 | Google Drive capabilities | `attestation` false until verified (configurable), `access_list` true, `create_only` false; create-only emulated with pre-generated ids and read-after-write; `rev` = content MD5 (proposal 0003) | Drive documents neither create-only, nor `If-Match`, nor the visibility of `lastModifyingUser` to other users |
+| 33 | Google Drive capabilities | `attestation` true since decision 43 (was false until verified; configurable), `access_list` true, `create_only` false; create-only emulated with pre-generated ids and read-after-write; `rev` = content MD5 (proposal 0003) | Drive documents neither create-only, nor `If-Match`, nor the visibility of `lastModifyingUser` to other users |
 | 34 | Duplicate names | duplicate directories are merged; the canonical file is the earliest created, then the smallest id; other copies are `conflict copy` (§ 10.4) | deterministic for every reader; a winning duplicate is no worse than an in-place overwrite, which any collaborator can already do |
 | 35 | Provider ownership | a protocol `transfer` is followed by an optional provider transfer (Drive: `pendingOwner`, then `transferOwnership`); the protocol owner stays authoritative either way (§ 8.1) | keeps the kernel rule independent of a provider step that needs the other person's consent |
 | 36 | Change detection on Drive | polling `changes.list` (about every 5 s while visible), no `changes.watch` | `changes.watch` needs a webhook, i.e. a backend |
@@ -429,3 +430,4 @@ Decisions 1–16 of version 1 are in [FORMAT-v1.md § 13](FORMAT-v1.md); those t
 | 40 | Archive | verbatim signed files, sealed under a current epoch key, merged by longest prefix; a membership file is read as archive ‖ folder (§ 8.7) | keeps every v2 rule and every content-addressed id; self-authenticating content needs no signature on the archive |
 | 41 | Cleanup | owner-only, at every sync in v3 mode, conditional on the file revision (§ 8.7) | late v2 entries (offline member, stale v2 client) are archived too; one actor for a multi-writer action |
 | 42 | Replacing a plaintext file | remove then create, never overwrite in place | the provider's revision history would keep the plaintext |
+| 43 | Attestation per file; automatic admission | an attested admission needs `modifiedBy` with both the account id and the email; without the email it falls back to the fingerprint; clients admit admissible members automatically at sync; Google Drive declares `attestation` (proposal 0007 § 7) | `lastModifyingUser.emailAddress` may be hidden from other users: the account id alone cannot be tied to the invited address, so it must not admit on its own; when Drive shows the address, an invitation plus Drive's word is what a person checking would check |

@@ -41,15 +41,15 @@ def test_declares_drive_capabilities():
     d = FakeDrive()
     a = d.add_account("alice@example.com")
     c = adapter_for(d, a).capabilities
-    assert (c.attestation, c.access_list, c.create_only) == (False, True, False)
-    assert adapter_for(d, a, attestation=True).capabilities.attestation is True
+    assert (c.attestation, c.access_list, c.create_only) == (True, True, False)
+    assert adapter_for(d, a, attestation=False).capabilities.attestation is False
     assert adapter_for(d, a).provider == "gdrive"
 
 
 def test_creates_a_neutral_folder_with_subfolders_writes_nested_paths_and_lists_them():
     d = FakeDrive()
     alice = d.add_account("alice@example.com")
-    A = adapter_for(d, alice)
+    A = adapter_for(d, alice, attestation=False)
     folder = A.create_folder("Secret plans")
     assert d.files[folder.id].name == "Strandbox list"
     assert len(d.find("log", folder.id)) == 1
@@ -339,7 +339,8 @@ def test_two_accounts_share_a_task_list_admission_by_fingerprint():
     d = FakeDrive()
     alice = d.add_account("alice@example.com")
     bob = d.add_account("bob@example.com")
-    A, B = adapter_for(d, alice), adapter_for(d, bob)
+    # attestation off: the fingerprint path (the attested path has its own tests)
+    A, B = adapter_for(d, alice, attestation=False), adapter_for(d, bob, attestation=False)
     meA, meB = member(), member()
     LA = ListEngine.create(A, meA, TASKS_APP, "Groceries")
     milk = TaskList(LA).create("Milk")
@@ -429,3 +430,25 @@ def test_dump_and_load_round_trip():
     assert d2.dump() == d.dump()
     assert adapter_for(d2, d2.account("alice@example.com")).read(folder, "log/d_a.jsonl") == b"\x00\xffa\n"
     assert d2.new_id() == d.new_id()
+
+
+def test_attestation_without_the_writers_email_falls_back_to_the_fingerprint():
+    d = FakeDrive()
+    alice = d.add_account("alice@example.com")
+    bob = d.add_account("bob@example.com")
+    carol = d.add_account("carol@example.com", email_visible=False)
+    LA = ListEngine.create(adapter_for(d, alice, attestation=True), member(), TASKS_APP, "L")
+    LA.invite("bob@example.com")
+    LA.invite("carol@example.com")
+    meB, meC = member(), member()
+    ListEngine.open(adapter_for(d, bob, attestation=True), LA.folder, meB, TASKS_APP)
+    ListEngine.open(adapter_for(d, carol, attestation=True), LA.folder, meC, TASKS_APP)
+    why = {p.member_id: (p.admissible, p.reason) for p in LA.sync().pending}
+    assert why[meB.identity.member_id] == (True, "ok")
+    # no email in lastModifyingUser: the account id alone does not tie the document to the invited address
+    assert why[meC.identity.member_id] == (False, "fingerprint confirmation required")
+    assert LA.admit_pending() == [meB.identity.member_id]
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        LA.admit(meC.identity.member_id, "wrong words here a b c")
+    LA.admit(meC.identity.member_id, words(meC))
+    assert meC.identity.member_id in LA.sync().active

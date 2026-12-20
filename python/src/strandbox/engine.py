@@ -952,18 +952,19 @@ class ListEngine:
             for i in self.ms.invites
         ):
             return "no valid invitation for this email"
-        if not self.adapter.capabilities.attestation:
-            # no provider attestation: the admitting member vouches for the identity, out of band
-            if fingerprint is None:
-                return "fingerprint confirmation required"
-            expected = member_fingerprint(from_b64(doc["ed25519_pub"]), doc["age_recipient"])
-            return None if fingerprint.lower().split() == expected else "fingerprint mismatch"
-        mb = meta.modified_by
-        if not mb or mb.get("accountId") != acct["account_id"]:
+        mb = meta.modified_by if self.adapter.capabilities.attestation else None
+        # an attestation that contradicts the document is a refusal, fingerprint or not
+        if mb and mb.get("accountId") != acct["account_id"]:
             return "modifiedBy ≠ declared account"
-        if mb.get("email") is not None and email_digest(self.list_id, mb["email"]) != declared:
-            return "modifiedBy.email ≠ declared email"
-        return None
+        if mb and mb.get("email") is not None:
+            # the storage attests both the account and its address: no human needed (FORMAT.md § 8.5)
+            return None if email_digest(self.list_id, mb["email"]) == declared else "modifiedBy.email ≠ declared email"
+        # no attestation, or one without the writer's address (it cannot tie the document to the invited address):
+        # the admitting member vouches for the identity, out of band
+        if fingerprint is None:
+            return "fingerprint confirmation required"
+        expected = member_fingerprint(from_b64(doc["ed25519_pub"]), doc["age_recipient"])
+        return None if fingerprint.lower().split() == expected else "fingerprint mismatch"
 
     def _require_current(self) -> EpochNode:
         self.maintain()

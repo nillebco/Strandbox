@@ -6,7 +6,8 @@
   the earliest created, then the smallest id; the others are reported as conflict copies (FORMAT.md § 10.4).
 - Drive has no create-only write and no revision check (capability `create_only` false): create-only is emulated
   with a pre-generated id and a read-after-write check; `rev` is the content MD5, checked before each update.
-- Attestation (`lastModifyingUser`) is off unless enabled: its visibility to other users is undocumented.
+- Attestation (`lastModifyingUser`) is on by default (FORMAT.md decision 43): `modified_by` carries the email only
+  when Drive shows it, and the kernel falls back to the fingerprint for a file whose writer's email is hidden.
 - Retries with truncated exponential backoff on 429, 403 rate limits, 5xx and network errors
   (https://developers.google.com/workspace/drive/api/guides/limits).
 
@@ -248,7 +249,7 @@ class GDriveAdapter:
         self,
         get_access_token: TokenProvider,
         transport: Transport | None = None,
-        attestation: bool = False,
+        attestation: bool = True,
         folder_name: Callable[[str], str] | None = None,
         parent_id: str | None = None,
         share_message: str | None = None,

@@ -6,7 +6,7 @@ Secrets come from the environment only (filled at run time by a secret manager s
 - `STRANDBOX_GOOGLE_REFRESH` the Google refresh token of the agent's Google account (`strandbox login`);
 - `STRANDBOX_API`            optional, the Worker's origin (default https://strandbox.app);
 - `STRANDBOX_HOME`           optional, the agent home (default $XDG_STATE_HOME/strandbox-agent);
-- `STRANDBOX_DRIVE_ATTESTATION=1` optional, trust Drive's lastModifyingUser when this agent admits someone.
+- `STRANDBOX_DRIVE_ATTESTATION=0` optional, do not trust Drive's lastModifyingUser (fingerprints only).
 
 The home holds no secret: the local copy of signed lines per list (ciphertext and digests), a lock file and
 `lists.json` (folder id, list id, optional alias of each joined list).
@@ -100,7 +100,7 @@ class Agent:
         refresh = require(env, "STRANDBOX_GOOGLE_REFRESH", "get one with `strandbox login` and provide it through fnox")
         tokens = WorkerTokenProvider(refresh, env.get("STRANDBOX_API") or DEFAULT_API, worker_transport)
         adapter = GDriveAdapter(
-            tokens, transport=drive_transport, attestation=env.get("STRANDBOX_DRIVE_ATTESTATION") == "1"
+            tokens, transport=drive_transport, attestation=env.get("STRANDBOX_DRIVE_ATTESTATION") != "0"
         )
         return cls(secret, adapter, default_home(env))
 
