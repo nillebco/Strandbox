@@ -29,6 +29,15 @@ export const MAX_BODY = 4096;
 /** The web app's redirect-UX return path (apps/web/src/google.ts REDIRECT_PATH). */
 export const REDIRECT_PATH = "/auth/google";
 const MAX_FIELD = 2048;
+/**
+ * Non-browser clients (the Python agent, docs/proposals/0007-python-agent.md) send no `Origin` and this header.
+ * The Origin and X-Requested-With checks defend browsers against cross-site requests; a browser always sends
+ * `Origin` on a POST (https://fetch.spec.whatwg.org/#origin-header), so a request without one is not a browser's,
+ * and for such a client the Origin check was never a barrier (it can send any header). What protects `refresh`
+ * is the refresh token itself. The code exchange (`token`) stays browser-only.
+ */
+export const AGENT_HEADER = "X-Strandbox-Client";
+const AGENT_ROUTES = ["status", "refresh", "revoke"];
 
 const SECURITY_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
@@ -121,7 +130,8 @@ export async function handleApi(request: Request, env: Env, doFetch: Fetch = (i,
   if (!route || !["status", "token", "refresh", "revoke"].includes(route)) return fail(404, "not_found");
   if (request.method !== "POST") return fail(405, "method_not_allowed", { Allow: "POST" });
   const origin = request.headers.get("Origin");
-  if (!origin || !origins(env).includes(origin)) return fail(403, "origin_not_allowed");
+  const agent = origin === null && request.headers.get(AGENT_HEADER) === "agent" && AGENT_ROUTES.includes(route);
+  if (!agent && (!origin || !origins(env).includes(origin))) return fail(403, "origin_not_allowed");
   if (request.headers.get("X-Requested-With") !== "XmlHttpRequest") return fail(403, "missing_header");
   if (!(request.headers.get("Content-Type") ?? "").toLowerCase().startsWith("application/json")) return fail(415, "json_required");
   const text = await readBody(request);
@@ -137,7 +147,8 @@ export async function handleApi(request: Request, env: Env, doFetch: Fetch = (i,
 
   const clientId = env.GOOGLE_CLIENT_ID ?? "";
   const secret = env.GOOGLE_CLIENT_SECRET ?? "";
-  if (route === "status") return json(200, { available: Boolean(clientId && secret) });
+  // the client id is public (it ships in the web app); the agent sign-in page reads it here
+  if (route === "status") return json(200, { available: Boolean(clientId && secret), ...(clientId ? { client_id: clientId } : {}) });
   if (!clientId || !secret) return fail(503, "not_configured");
 
   if (route === "token") {
