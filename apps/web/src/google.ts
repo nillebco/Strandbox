@@ -63,6 +63,13 @@ export class GoogleSignInRequired extends Error {
   }
 }
 
+/** A Google access token kept for the rest of its lifetime, plus the account to preselect next time. */
+export interface SavedToken {
+  token: string;
+  expiresAt: number;
+  hint?: string;
+}
+
 export class GoogleAuth {
   private client: TokenClient | null = null;
   private token: string | null = null;
@@ -70,6 +77,8 @@ export class GoogleAuth {
   private hint: string | undefined;
   /** Called when a token was obtained or lost (for the UI). */
   onChange: (signedIn: boolean) => void = () => {};
+  /** Called with each new token (to keep it, sealed, for the rest of its hour), or null when it is dropped. */
+  onToken: (t: SavedToken | null) => void = () => {};
 
   constructor(private readonly cfg: AppConfig) {}
 
@@ -96,6 +105,7 @@ export class GoogleAuth {
         this.token = r.access_token;
         // renew a minute early
         this.expiresAt = Date.now() + (Number(r.expires_in ?? 3600) - 60) * 1000;
+        this.onToken({ token: r.access_token, expiresAt: this.expiresAt, ...(this.hint ? { hint: this.hint } : {}) });
         resolve();
       };
       client.error_callback = (e) =>
@@ -109,11 +119,22 @@ export class GoogleAuth {
     this.hint = email || undefined;
   }
 
+  /** Reuses a token kept from an earlier page load (until it expires), so unlocking needs no new Google sign-in. */
+  restore(t: SavedToken): boolean {
+    if (t.hint) this.hint = t.hint;
+    if (Date.now() >= t.expiresAt) return false;
+    this.token = t.token;
+    this.expiresAt = t.expiresAt;
+    this.onChange(true);
+    return true;
+  }
+
   /** Token provider for the Drive adapter: re-requests a token when expired (GIS has no refresh token in the browser). */
   getAccessToken = async (opts?: { refresh: boolean }): Promise<string> => {
     if (this.token && !opts?.refresh && Date.now() < this.expiresAt) return this.token;
     this.token = null;
     this.onChange(false);
+    this.onToken(null);
     try {
       await this.signIn("");
     } catch (e) {
@@ -126,6 +147,7 @@ export class GoogleAuth {
     const t = this.token;
     this.token = null;
     this.expiresAt = 0;
+    this.onToken(null);
     if (t) window.google?.accounts.oauth2.revoke(t, () => {});
     this.onChange(false);
   }
