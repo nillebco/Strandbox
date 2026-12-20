@@ -29,13 +29,24 @@ from strandbox.keys import (
     recovery_key_to_phrase,
     seal_identity,
 )
-from strandbox.storage import FileStore, LocalDirAdapter, SyncedDirAdapter
+from strandbox.storage import (
+    FileStore,
+    LocalDirAdapter,
+    StorageAccessError,
+    StorageConflictError,
+    StorageNotFoundError,
+    SyncedDirAdapter,
+)
 from strandbox.ydoc import set_settings
 
 from .api import TaskList
 from .doc import TASKS_APP
 
-app = typer.Typer(help="Strandbox — task lists (format v2), offline POC", no_args_is_help=True)
+StorageError = (StorageAccessError, StorageConflictError, StorageNotFoundError)
+
+app = typer.Typer(
+    pretty_exceptions_enable=False, help="Strandbox — task lists (format v2), offline POC", no_args_is_help=True
+)
 
 HomeOpt = Annotated[Path, typer.Option("--home", envvar="STRANDBOX_HOME", help="Agent home directory")]
 RecOpt = Annotated[
@@ -357,5 +368,14 @@ def leave(home: HomeOpt, lst: ListArg, recovery_file: RecOpt = None) -> None:
         typer.echo("You left the list. You can now remove the folder from your storage provider's app.")
 
 
+def main() -> None:
+    """Console entry point: expected failures are printed as one line instead of a traceback."""
+    try:
+        app()
+    except (ValueError, PermissionError, FileNotFoundError, *StorageError) as e:
+        typer.echo(f"error: {e}", err=True)
+        raise SystemExit(1) from None
+
+
 if __name__ == "__main__":
-    app()
+    main()

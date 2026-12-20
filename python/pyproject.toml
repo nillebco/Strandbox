@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.scripts]
-strandbox-tasks = "strandbox_tasks.cli:app"
+strandbox-tasks = "strandbox_tasks.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "hypothesis>=6", "ruff>=0.6"]
