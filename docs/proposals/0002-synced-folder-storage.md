@@ -23,6 +23,8 @@ The existing local-directory adapter simulates a provider (a shared `.meta/` dir
 6. **A trailing partial line is not an anomaly.** A file whose last line has no newline yet is read up to its last complete line; the remainder waits. This applies to every storage (it replaces the `incomplete last line` issue): a half-written or half-synced file is normal there, and a real truncation is still caught by the local copy and the checkpoints.
 7. **Writes are atomic locally**: a temporary file in the same directory (a name readers ignore), then a rename; create-only uses an exclusive hard link.
 
+> Amendment (2026-12-20, [proposal 0007](0007-python-agent.md) § 7, FORMAT.md decision 43): the fingerprint rule of item 2 also applies, **per file**, on a storage with attestation when a file's `modifiedBy` is missing or has no email (the account id alone does not tie a document to the invited address). With both attested, clients admit automatically.
+
 ## Why the design stays correct without conditional writes
 
 - `log/` and `membership/` files have one writing device each, so no two machines ever produce different contents for the same path.

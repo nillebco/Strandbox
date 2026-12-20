@@ -44,6 +44,8 @@ The Drive adapter (`@strandbox/storage-gdrive`) declares:
 
 The kernel does not change. It already picks its rules from these three facts.
 
+> Amendment (2026-12-20, [proposal 0007](0007-python-agent.md) § 7, FORMAT.md decision 43, approved by the project owner): `attestation` is now **true by default**. `modifiedBy` carries the email only when Drive returns `lastModifyingUser.emailAddress`; the kernel admits automatically only when both the account id and the email are attested, and falls back to the fingerprint, per file, when the email is missing (the open question of the trade-offs below is thereby closed). Item 1 is still to be measured (TESTING-google-drive.md V1), but its outcome no longer decides correctness: a hidden address only means six words instead of an automatic admission.
+
 ### 2. Paths, folders and duplicate names
 
 - A list is one Drive folder (`FolderRef.id` = the folder's file id, stable across members and moves). The format paths of § 3 map to real sub-folders (`members/`, `keys/<epoch>/<kid>/`, `membership/`, `log/`), so a Drive list synced to a desktop by Google Drive for desktop is the same layout the Python CLI reads (proposal 0002).
@@ -104,7 +106,7 @@ The approved design is unchanged: one protocol owner, removal by unshare, explic
 
 - **No storage-level create-only or revision check.** Lost updates are possible against a concurrent writer of the same path; the format's single-writer discipline and its detection (signatures, local copy, checkpoints) carry correctness. Same model as synced folders.
 - **Admission by fingerprint** until attestation is verified: one extra out-of-band step (six words) per invitee.
-- If attestation is turned on and `lastModifyingUser` is missing for a member document, admission of that member fails with `modifiedBy ≠ declared account`. A per-file fallback to the fingerprint would be a kernel change in both languages; it is **not** part of this proposal (open question).
+- ~~If attestation is turned on and `lastModifyingUser` is missing for a member document, admission of that member fails~~ — since proposal 0007 § 7 the kernel falls back to the fingerprint for that file (both languages).
 - Polling, not push: a change shows up within about 5 s while the page is visible, and at the next focus otherwise.
 - The full `drive` scope is broader than needed; acceptable only while the app is in Testing mode.
 

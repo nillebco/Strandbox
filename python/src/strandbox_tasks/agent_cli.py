@@ -306,7 +306,7 @@ def agent_setup(
         typer.echo("Next: in the Strandbox app, open a list → Members → invite")
         typer.echo(f"  {email}")
         typer.echo("then run (the agent is admitted automatically once it has joined):")
-        typer.echo(f"  fnox -c {path} exec -- strandbox agent join <folder link>")
+        typer.echo(f"  fnox -c {path} exec -- uv run strandbox agent join <folder link>")
         return
     a = agent_mod.Agent(secret, _adapter(tokens), agent_mod.default_home(), tokens)
     lists, unreadable = a.adapter.list_folders()

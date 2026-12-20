@@ -63,35 +63,52 @@ decrypted content and is not stored there; `list_lists` reads it from the list e
 
 ## 2. Google account and tokens
 
-**A dedicated Google account for the agent** (e.g. a new Gmail account) is strongly recommended and is what the
-documentation describes:
+**One command.** `strandbox agent setup --pass-vault <vault> [--google-account dedicated|own] [--force]` does,
+in order: creates the agent key and stores it in Proton Pass (stdin to `pass-cli`); opens the sign-in page and
+stores the refresh token in Proton Pass; writes `~/.config/strandbox/fnox.toml` if absent (otherwise prints the
+lines to add); offers to register the MCP server in Claude Code (`claude mcp add …`, asked y/N, only when `claude`
+is on the `PATH`); in `own` mode joins the lists the token can see; and ends with exactly what to do next. It is
+idempotent: an existing key or a working refresh token of the right kind is read back from Proton Pass (into the
+process only) and reused, unless `--force` (which trashes and recreates both items). The individual commands
+(`agent init`, `login`, `agent join`) stay for advanced use.
 
-- removal is an unshare (FORMAT.md § 8.3, proposal 0003 § 8): unsharing the agent's account must not unshare a
-  person;
-- the agent's refresh token has the full `drive` scope (proposal 0003 § 6): with a dedicated account, a leaked
-  token reaches only the lists shared with the agent, not a person's whole Drive;
-- attestation, when it is turned on, compares `lastModifyingUser` with the declared account; two members on one
-  account could not be told apart.
+**Two Google account modes, both supported long term:**
+
+| | `dedicated` (default) | `own` |
+|---|---|---|
+| Account | a Google account of the agent's own (e.g. a new Gmail address) | the user's own account |
+| Scope | `drive` | **`drive.file` only**: the files this app created for the user, plus the folders the user picks in the Google Picker on the sign-in page (picking grants access; `setAppId` is required for `drive.file`, <https://developers.google.com/workspace/drive/picker/reference/picker.pickerbuilder.setappid>) |
+| Sees | only what is shared with the agent's account | only the chosen folders and what Strandbox created; never the rest of the user's Drive |
+| Admission | invite the agent's address; automatic (§ 7) | nothing to invite: automatic where the user was invited; in lists the user created, one click on **Admit my agent** (§ 3) |
+| Removal | unshare + entry (+ rotation) | entry + **rotation**: the account cannot be unshared, it is the user's (FORMAT.md § 8.3, "Shared provider account") |
+
+Whether picking a folder under `drive.file` gives access to files **other accounts** created in it is undocumented
+(proposal 0003 item 2; the Picker documentation only says picking grants access to the picked items). It is
+implemented and checked by TESTING-google-drive.md V6. If Drive does not extend the pick, the agent stops with a
+clear error naming the cause ("Google Drive does not give this agent the files other members wrote in this list …
+use a dedicated Google account"), detected when list.json or an active member's document is invisible to the
+token; `setup` also lists chosen folders that show no readable list.
 
 **Tokens go through the existing Worker** (proposal 0005), which holds the OAuth client secret:
 
-1. **One-time sign-in, in a browser.** `strandbox login` opens `https://strandbox.app/agent-login.html`.
-   The page runs the Identity Services code model (popup UX) with the `drive` scope, exchanges the code through
-   `POST /api/google/token` exactly like the web app (same `Origin`, `X-Requested-With`, `redirect_uri`
-   allowlist: no Worker change for the exchange), shows which Google account was connected (Drive `about.get`)
-   and **displays the refresh token once**, in the page only. It stores nothing (no `localStorage`, no IndexedDB,
-   no cookie), discards the access token, is excluded from the service worker like `prf-test.html` (the existing
-   rule for standalone pages of `public/`), and is a static page with an external script, so the strict CSP
-   (`script-src 'self'`) applies unchanged. The OAuth client id is public; the page gets it from
-   `POST /api/google/status`, which now also returns `client_id`.
-2. The user pastes the token into Proton Pass, or into the `strandbox login` prompt (hidden input), which stores
-   it through `pass-cli` on stdin when `--pass-vault` is given, or prints the fnox/pass-cli commands. It is never
-   written to disk by Strandbox and never printed back.
+1. **Sign-in, in a browser.** `setup` (or `login`) opens `https://strandbox.app/agent-login.html`
+   (`?mode=own` for own mode). The page runs the Identity Services code model (popup UX) with the scope of the
+   mode, exchanges the code through `POST /api/google/token` exactly like the web app (no Worker change for the
+   exchange), in own mode opens the Picker (multi-select folders), shows the connected Google account and
+   **displays the refresh token once**. It stores nothing (no `localStorage`, IndexedDB or cookie). It is a second
+   entry of the web build (it reuses the app's Picker code and build-time public config: client id, app id, API
+   key), excluded from the service worker like `prf-test.html`, under the unchanged strict CSP.
+2. The user pastes the token at the CLI's hidden prompt; the CLI checks it (and that its scope matches the mode)
+   and stores it through `pass-cli` on stdin. It is never written to disk by Strandbox and never printed back.
+   *A localhost loopback handoff was rejected*: the page would have to `fetch` `http://127.0.0.1:<port>`, which
+   the site-wide CSP (`connect-src 'self' …`) forbids, so it would need a looser CSP for that page; the CSP-free
+   alternative, navigating to `http://127.0.0.1:<port>/#<token>`, leaves the token in the browser history. One
+   paste is the safer trade.
 3. **Each run**, the agent calls `POST https://strandbox.app/api/google/refresh` with `{refresh_token}` from
-   `STRANDBOX_GOOGLE_REFRESH` and keeps the access token in memory until a minute before it expires. A 401 from
-   Drive refreshes once (as in TypeScript). `invalid_grant` stops with "Google refused the refresh token (revoked
-   or expired): run `strandbox login` again". `STRANDBOX_API` overrides the Worker's base URL (default
-   `https://strandbox.app`).
+   `STRANDBOX_GOOGLE_REFRESH` and keeps the access token in memory until a minute before it expires; it records
+   the granted scope (own mode is recognised by `drive.file` without `drive`). A 401 from Drive refreshes once.
+   `invalid_grant` stops with "Google refused the refresh token … run `strandbox login` again". `STRANDBOX_API`
+   overrides the Worker's base URL (default `https://strandbox.app`).
 
 **Worker change: non-browser clients on `status`, `refresh` and `revoke`.** Today every route requires an
 allowed `Origin`. A Python client can send any header, so it could simply claim `Origin: https://strandbox.app`;
@@ -119,25 +136,30 @@ leaves Testing mode the agent needs `strandbox login` once a week; the error mes
 
 ## 3. Admission
 
-The agent is admitted like any invitee (FORMAT.md § 8.5):
+The agent is admitted like any invitee (FORMAT.md § 8.5), and since § 7 automatically when Drive attests it:
 
-1. a member invites the agent's Google email in the web app (Drive share + signed invite entry with the email
-   digest);
-2. `strandbox agent join <folder link or id>` opens the list: the engine writes the agent's member document
-   (version 2, its account id = the agent account's Drive `permissionId`, the email digest of the agent
-   account's email) and prints its member id and six-word fingerprint;
-3. the member admits it: **by fingerprint** (the web app's default, since Drive attestation is off until V1 of
-   [TESTING-google-drive.md](../TESTING-google-drive.md) is verified), or automatically with attestation on, where
-   `lastModifyingUser.permissionId` of the agent's member document is the declared account.
+- **dedicated**: a member invites the agent's address in the web app; `strandbox agent join <link>` writes the
+  agent's member document (its account id = the agent account's `permissionId`, the digest of its address). The
+  next client of any member that syncs (web app, or another agent) admits it automatically: invitation for that
+  digest + Drive's `lastModifyingUser` giving that account and address. If Drive hides the address, the fingerprint
+  path applies (six words).
+- **own**: the member document declares the **user's** account and address. Invitations are not consumed by an
+  admission, so in a list the user was invited to, the user's own invitation already covers the agent, and it is
+  admitted automatically. The **creator** of a list was never invited: its web app shows the pending agent as
+  "uses your Google account" with a button **Admit my agent**, which writes an invitation for the user's own
+  address (an ordinary v3 `invite` entry, no format change; sharing with oneself is a no-op) and admits. Nothing is
+  auto-written here on purpose: an automatic self-invitation would let anyone holding the user's Google session
+  join every list the user created with keys, turning a Google account compromise into a loss of end-to-end
+  encryption.
 
-The Python Drive adapter has the same `attestation` option as TypeScript, off by default
-(`STRANDBOX_DRIVE_ATTESTATION=1` turns it on for the agent's own admissions of others; the agent rarely admits
-anyone). Everything else (removal, rotation, transfer) works as for any member; the agent is rarely the owner.
+Everything else (removal, rotation, transfer) works as for any member; the agent is rarely the owner. The agent
+also admits attested invitees itself when it opens a list (`STRANDBOX_DRIVE_ATTESTATION=0` turns attestation off
+for it).
 
 ## 4. Python Drive adapter
 
 `strandbox.storage_gdrive.GDriveAdapter` is a port of `@strandbox/storage-gdrive` with the same behaviour
-(proposal 0003): `provider = "gdrive"`; capabilities `attestation` (option, default off), `access_list` true,
+(proposal 0003): `provider = "gdrive"`; capabilities `attestation` (option, default on since § 7), `access_list` true,
 `create_only` false; real sub-folders; duplicate directories merged; canonical duplicate file = earliest
 `createdTime`, then smallest id, others reported by `conflict_copies` as `<path> (duplicate <id>)`; Workspace
 documents ignored; create-only emulated with `files.generateIds` + multipart create + read-after-write;
@@ -180,6 +202,7 @@ logged (the server logs at `WARNING` to stderr, nothing on stdout but the protoc
 | Other members of a list | Can put text in tasks that the LLM reads. **Task content is untrusted input** for the assistant (prompt injection); the MCP tools only touch that list's tasks, but the assistant may have other tools. The README says so. |
 | Someone with `STRANDBOX_AGENT_KEY` only | Can decrypt any copy of the list folders it obtains and sign as the agent; cannot reach Drive without a Google token. |
 | Someone with `STRANDBOX_GOOGLE_REFRESH` only | Can mint Drive tokens through the Worker (or with the client secret) for the agent's Google account: read and write ciphertext of the shared folders, delete the agent's own files, unshare. No plaintext. With a dedicated account, nothing of a person's Drive. |
+| The user's Google session (own mode) | Can mint a `drive.file` token for the agent's client and write member documents in the user's lists; one is admitted automatically **only** where an invitation for the user's address exists (lists the user was invited to, or where "Admit my agent" was used). Invitations are reusable by design (FORMAT.md § 8.2); this was already true for any invited person's account. |
 | Both | A full member until removed. Response: remove the agent with rotation in the web app (`remove` + rotate: the key changes, the agent is cut off from new data), revoke Strandbox's access in the agent's Google account (<https://myaccount.google.com/permissions>), delete the Proton Pass items. |
 | The machine running the agent | Secrets are in the process environment while it runs (fnox puts them there), not on disk. The agent home holds ciphertext and digests only. |
 | The Worker operator | As in proposal 0005: sees refresh and access tokens in transit, never list content or keys. |
@@ -187,7 +210,24 @@ logged (the server logs at `WARNING` to stderr, nothing on stdout but the protoc
 What does not change: the provider sees ciphertext only; the agent is admitted, removed and rotated out by the
 same signed entries as anyone; the membership function is untouched.
 
-## 7. Open questions
+## 7. Automatic admission and Drive attestation (approved by the project owner)
+
+- Both Drive adapters declare `attestation: true` by default (FORMAT.md decision 43). `modifiedBy` carries the
+  email only when Drive returns `lastModifyingUser.emailAddress`.
+- The admission rule (both languages, FORMAT.md § 8.5) admits without a human **only** when `modifiedBy` gives both
+  the account id and the email, matching the declared account and digest. A missing `modifiedBy`, or one without
+  the email, falls back to "fingerprint confirmation required" instead of failing: the account id alone cannot be
+  tied to the invited address (an invitee with write access could otherwise declare someone else's address next to
+  its own account id). A contradicting account id is still a refusal.
+- Every client admits admissible pending members automatically at sync: the web app (shown as *Admitted
+  automatically: <email>* in the members screen) and the Python agent when it opens a list. Concurrent automatic
+  admissions by several clients write duplicate `admit` entries and identical key files, which the membership
+  function and the write-once key paths already absorb.
+- CLAUDE.md asks that "to verify" items be verified before implementation; proposal 0003 item 1 (visibility of
+  `lastModifyingUser` to other users) is not measured yet. The owner approved enabling attestation now because
+  the per-file fallback makes the outcome of item 1 a matter of convenience, not of correctness.
+
+## 8. Open questions
 
 - Should the web app show that a member is an agent (e.g. a flag in the member document)? That would be a format
   change (a new field in a version 2 document); not proposed now. Members recognise the agent by its Google

@@ -76,7 +76,7 @@ node scripts/browser-check/run.mjs    # optional, needs Chrome (CHROME=/path/to/
 pnpm --filter @strandbox/web e2e      # Playwright smoke tests (needs `npx playwright install chromium` once)
 ```
 
-At the time of the last report: **200 Vitest tests**, **161 pytest tests** and **13 Playwright tests**, all green.
+At the time of the last report: **201 Vitest tests**, **173 pytest tests** and **14 Playwright tests**, all green.
 
 ## The web app (`apps/web`)
 
@@ -90,7 +90,7 @@ pnpm --filter @strandbox/web build             # → apps/web/dist
 - Passkeys: once unlocked, the *Passkeys* section lists the identity's passkeys, adds one on this device and removes one (the recovery phrase always stays). Some passkey providers (Proton Pass, for one) give each client a different PRF secret for the same passkey, so a passkey set up on a phone may open nothing in a desktop browser: unlock with the 24 words there, then **Re-register this passkey for this device** or **Add a passkey**.
 - **Remember this device** ([proposal 0005](docs/proposals/0005-persistent-session.md)), on by default at unlock: the key of `identity.enc` is kept on the device, sealed with a non-extractable WebCrypto AES-GCM key stored in IndexedDB, so a reload unlocks with no prompt (offline too). **Lock** (header), *Use another identity*, a different identity in the Google backup, and 30 days without use (`REMEMBER_MAX_IDLE_DAYS`) remove it. Untick the box on a shared computer.
 - Google: with the Worker configured, Identity Services **code model** (popup; redirect to `/auth/google` in an installed iOS web app or when the popup cannot open). The Worker exchanges the code with the client secret; the refresh token is kept sealed on the device and access tokens are refreshed through `/api/google/refresh` with no popup. If Google refuses the refresh (`invalid_grant`: revoked, or the 7-day limit of OAuth Testing mode) the app shows *Reconnect Google*. Without the Worker (plain `vite dev`/`preview`) the **token model** is used as before (a new token every hour). `VITE_GOOGLE_AUTH_MODE=auto|code|token` (default `auto`). The Picker opens a shared folder (or paste its link). Scope: full `drive` for now (OAuth Testing mode), configurable with `VITE_GOOGLE_SCOPES`; see proposal 0003 § 6.
-- Drive offers no attestation that other users can rely on yet, so admission is **by fingerprint**: the invitee reads six words to the inviter, who types them.
+- **Admission is automatic** when Drive attests the invitee's account and address (`lastModifyingUser`, FORMAT.md § 8.5, decision 43): the inviter's app admits at its next sync and says *Admitted automatically: <email>*. When Drive hides the address, it falls back to the six words: the invitee reads them to the inviter, who types them.
 - **Offline-first** ([proposal 0004](docs/proposals/0004-offline-first.md)): a list opens at once from the local store (IndexedDB, sealed with XChaCha20-Poly1305 under a key derived from the identity) and syncs in the background; adding or editing a task never waits for Drive, works offline and is uploaded when the network and a Google token are back. The header shows *Synced*, *Syncing…*, *Offline — N changes waiting* or *Reconnect Google*. Invite, admission, removal, rotation and transfer need the network and are disabled offline. One tab per device writes (Web Lock); another tab waits and takes over when the first closes. The production build is installable (web app manifest) and its service worker precaches the app shell, so the app loads with no network after a first visit; Google API responses are never cached.
 - Deployment: Cloudflare Worker with static assets and a script for `/api/*` only ([static assets](https://developers.cloudflare.com/workers/static-assets/), [script + assets](https://developers.cloudflare.com/workers/static-assets/routing/worker-script/), [`run_worker_first`](https://developers.cloudflare.com/workers/static-assets/binding/#run_worker_first)), `wrangler.jsonc` at the root (`not_found_handling: single-page-application`), strict CSP in `apps/web/public/_headers` ([headers](https://developers.cloudflare.com/workers/static-assets/headers/); not applied to the script's answers, which set their own). Build `pnpm install --frozen-lockfile && pnpm --filter @strandbox/web build`, deploy `npx wrangler deploy`.
 
@@ -192,51 +192,42 @@ tl.set(tid, "priority", 2); tl.done(tid); tl.delete(tid)
 
 ## The agent on Google Drive and its MCP server (Python)
 
-A headless agent (Claude Code, Claude Desktop, a scheduled job) can be **a member of its own** of a Drive list: its own identity and device key, its own Google account, admitted like any invitee and removable like anyone ([proposal 0007](docs/proposals/0007-python-agent.md), which also has the threat model: the agent and the assistant behind it see **whole lists**, history included, and task text written by other members is untrusted input for the assistant).
+A headless agent (Claude Code, Claude Desktop, a scheduled job) can be **a member of its own** of a Drive list: its own identity and device key, admitted like any invitee and removable like anyone ([proposal 0007](docs/proposals/0007-python-agent.md), which also has the threat model: the agent and the assistant behind it see **whole lists**, history included, and task text written by other members is untrusted input for the assistant).
 
-Secrets never touch the disk. They live in Proton Pass and reach the process through [fnox](https://github.com/jdx/fnox) at run time:
+Secrets never touch the disk: they live in Proton Pass and reach the process through [fnox](https://github.com/jdx/fnox) at run time (`STRANDBOX_AGENT_KEY`, `STRANDBOX_GOOGLE_REFRESH`; optional `STRANDBOX_API`, default `https://strandbox.app`, and `STRANDBOX_HOME`, default `~/.local/state/strandbox-agent`, which holds no secret). One agent key = one device: run it on one machine at a time.
 
-| Variable | What | Made by |
+### Setup: one command
+
+Requirements: `uv`, [`pass-cli`](https://proton.me/download/pass-cli) logged in interactively (`pass-cli login`; it must be allowed to write to the vault) and `fnox`.
+
+```bash
+cd python
+uv run strandbox agent setup --pass-vault <vault>                         # the agent gets its own Google account
+uv run strandbox agent setup --pass-vault <vault> --google-account own    # or: your account, chosen folders only
+```
+
+It stores the agent key and the Google refresh token in Proton Pass (titles `Strandbox agent key`, `Strandbox agent Google refresh token`; secrets go to `pass-cli` on stdin), writes `~/.config/strandbox/fnox.toml` if it does not exist (otherwise prints the lines to add), offers to register the MCP server in Claude Code, and prints what to do next. Re-running reuses what exists; `--force` starts over.
+
+| | `--google-account dedicated` (default) | `--google-account own` |
 |---|---|---|
-| `STRANDBOX_AGENT_KEY` | the agent secret: identity + device key, one `sbagent1_…` string | `strandbox agent init` |
-| `STRANDBOX_GOOGLE_REFRESH` | Google refresh token of the agent's Google account | `strandbox login` |
-| `STRANDBOX_API` (optional) | the Worker that refreshes Google tokens (default `https://strandbox.app`) | |
-| `STRANDBOX_HOME` (optional) | agent home: local copy of signed lines, lock, list index; **no secret** (default `~/.local/state/strandbox-agent`) | |
+| Sign in on the page that opens with | a Google account made for the agent (add it as a test user while the OAuth app is in Testing mode) | your own account, then pick the list folders the agent may use |
+| The agent can reach | only what is shared with its account | only the folders you picked and what Strandbox created, not the rest of your Drive (scope `drive.file`) |
+| Then | invite the agent's address to a list in the app and run `fnox -c ~/.config/strandbox/fnox.toml exec -- uv run strandbox agent join "<folder link>"`: it is admitted automatically | nothing to invite: setup joins the lists; the agent is admitted automatically in lists you were invited to, and with one click on **Admit my agent** (Members) in lists you created |
+| Limits | | removing the agent needs **rotation** (your account cannot be unshared); whether Drive lets it read files *other people* created in a picked folder is not documented: if not, it says so clearly and you should use a dedicated account for that list ([TESTING-google-drive.md](docs/TESTING-google-drive.md) V6) |
 
-One agent key = one device: run it on one machine at a time (the CLI and the MCP server share a lock on that machine). For a second machine, make a second agent.
+Refresh tokens of an app in OAuth Testing mode expire after 7 days: run `strandbox agent setup` again when the agent says Google refused the token. For unattended runs, keep the items in a vault a Proton Pass personal access token can read.
 
-### One-time setup
+Advanced, step by step: `strandbox agent init [--pass-vault V]`, `strandbox login [--google-account own] [--pass-vault V]`, `strandbox agent join <link> [--alias A]`, `strandbox agent whoami`, `strandbox agent lists`. The `fnox.toml` they expect:
 
-1. **A Google account for the agent.** Create a dedicated one (e.g. a new Gmail address); do not use your own: the agent gets full Drive access to that account, and removing the agent from a list unshares its account. While the OAuth app is in *Testing* mode, add that address as a test user (Google Cloud console → *APIs & Services* → *OAuth consent screen* → *Test users*).
-2. **The agent identity**, stored straight into Proton Pass (the secret goes to `pass-cli` on stdin, never on the command line):
+```toml
+[providers.protonpass]
+type = "proton-pass"
+vault = "<vault>"
 
-   ```bash
-   cd python
-   uv run strandbox agent init --pass-vault <vault>       # prints the member id, the six words and the fnox entry
-   ```
-
-   Without `--pass-vault` it prints the secret once for you to paste into a Proton Pass note titled `Strandbox agent key`.
-3. **The agent's Google sign-in**: `uv run strandbox login --pass-vault <vault>` opens <https://strandbox.app/agent-login.html>; sign in **with the agent's Google account**; the page shows a refresh token once; paste it at the prompt (hidden). The CLI checks it, prints the Google address to invite, and stores it as `Strandbox agent Google refresh token`. Refresh tokens of an app in Testing mode expire after 7 days: run `strandbox login` again when the agent says Google refused the token.
-4. **fnox.toml** (anywhere, e.g. `~/.config/strandbox/fnox.toml`; only names, no values):
-
-   ```toml
-   [providers.protonpass]
-   type = "proton-pass"
-   vault = "<vault>"
-
-   [secrets]
-   STRANDBOX_AGENT_KEY      = { value = "pass://<vault>/Strandbox agent key/note" }
-   STRANDBOX_GOOGLE_REFRESH = { value = "pass://<vault>/Strandbox agent Google refresh token/note" }
-   ```
-
-   Check with `fnox -c ~/.config/strandbox/fnox.toml check`. (`--pass-vault` needs a `pass-cli` session that may write to the vault, i.e. your interactive `pass-cli login`, not a viewer token.) For unattended runs, put the items in a vault a Proton Pass personal access token can read (e.g. a `jobs` vault).
-5. **Invite and admit the agent**: in the web app, open the list, invite the agent's Google address; then
-
-   ```bash
-   cd python && fnox -c ~/.config/strandbox/fnox.toml exec -- uv run strandbox agent join "<folder link>" --alias groceries
-   ```
-
-   prints *pending admission*, the agent's member id and six words. Admit it in the web app (pending members → type the six words). Since Drive attestation is still off (proposal 0003), admission is by fingerprint, as for any invitee.
+[secrets]
+STRANDBOX_AGENT_KEY = { value = "pass://<vault>/Strandbox agent key/note" }
+STRANDBOX_GOOGLE_REFRESH = { value = "pass://<vault>/Strandbox agent Google refresh token/note" }
+```
 
 ### Using it
 
@@ -256,7 +247,7 @@ uv run strandbox agent lists                               # the local index (no
 
 `strandbox-mcp` (official [`mcp`](https://github.com/modelcontextprotocol/python-sdk) SDK, stdio) exposes `list_lists`, `list_tasks(list, include_done?, include_deleted?)`, `add_task(list, title, notes?, due?, priority?, labels?)`, `complete_task(list, task_id, done?)`, `edit_task(list, task_id, fields)` and `delete_task(list, task_id)`. Every call syncs the list first; every write is signed and uploaded at once.
 
-Claude Code:
+Claude Code (`strandbox agent setup` offers to do this):
 
 ```bash
 claude mcp add strandbox -- fnox -c $HOME/.config/strandbox/fnox.toml exec -- \
@@ -277,7 +268,7 @@ Claude Desktop (`claude_desktop_config.json`; use absolute paths, Claude Desktop
 }
 ```
 
-To cut the agent off: remove it with rotation in the web app, revoke Strandbox in the agent's Google account (<https://myaccount.google.com/permissions>) and delete the two Proton Pass items.
+To cut the agent off: remove it with rotation in the web app, revoke Strandbox in the agent's Google account (<https://myaccount.google.com/permissions>; in `own` mode that is your account, which also signs your web app out of Google until you sign in again) and delete the two Proton Pass items.
 
 ## Regenerating the test vectors
 
