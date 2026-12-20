@@ -1,6 +1,8 @@
 import type { IdentityFile } from "@strandbox/crypto";
 import { useState } from "react";
+import { Button, useToast } from "../feedback.js";
 import { PrfUnavailableError, passkeyCredentialIds } from "../identity.js";
+import { IconKey, IconShield } from "../ui.js";
 
 /** A short, stable label for a credential id (base64): enough to tell passkeys apart, not a secret. */
 export const shortCredentialId = (id: string): string => (id.length > 12 ? `${id.slice(0, 12)}…` : id);
@@ -39,8 +41,11 @@ interface OfferProps {
 export function PasskeyOffer({ credentialId, canCreate, onReRegister, onAdd, onDismiss }: OfferProps) {
   const { busy, error, guard } = useGuard();
   return (
-    <section className="card" data-testid="passkey-offer">
-      <h2>Make your passkey work on this device</h2>
+    <section className="card attention" data-testid="passkey-offer">
+      <h2 className="section-title">
+        <IconKey />
+        Make your passkey work on this device
+      </h2>
       <p>
         Your passkey <code>{shortCredentialId(credentialId)}</code> answered but did not unlock your identity here: its provider gives this
         device another secret for the same passkey.
@@ -50,13 +55,19 @@ export function PasskeyOffer({ credentialId, canCreate, onReRegister, onAdd, onD
           {error}
         </p>
       )}
-      <div className="row">
-        <button type="button" disabled={busy !== null} onClick={() => guard("re", onReRegister)}>
+      <div className="row wrap">
+        <Button disabled={busy !== null} pending={busy === "re"} pendingLabel="Re-registering…" onClick={() => guard("re", onReRegister)}>
           Re-register this passkey for this device
-        </button>
-        <button type="button" className="secondary" disabled={busy !== null || !canCreate} onClick={() => guard("add", onAdd)}>
+        </Button>
+        <Button
+          className="secondary"
+          disabled={busy !== null || !canCreate}
+          pending={busy === "add"}
+          pendingLabel="Adding…"
+          onClick={() => guard("add", onAdd)}
+        >
           Add a passkey
-        </button>
+        </Button>
         <button type="button" className="link" disabled={busy !== null} onClick={onDismiss}>
           Not now
         </button>
@@ -81,10 +92,14 @@ interface Props {
 export function Passkeys({ file, canCreate, backupError, onAdd, onRemove }: Props) {
   const { busy, error, guard } = useGuard();
   const [confirm, setConfirm] = useState<string | null>(null);
+  const notify = useToast();
   const ids = passkeyCredentialIds(file);
   return (
-    <section className="card" data-testid="passkeys">
-      <h3>Passkeys</h3>
+    <section className="card passkeys" data-testid="passkeys">
+      <h3 className="section-title">
+        <IconShield />
+        Passkeys
+      </h3>
       {error && (
         <p className="error" role="alert">
           {error}
@@ -101,12 +116,26 @@ export function Passkeys({ file, canCreate, backupError, onAdd, onRemove }: Prop
         <ul className="lists">
           {ids.map((id) => (
             <li key={id} className="row spread">
-              <code title={id}>{shortCredentialId(id)}</code>
+              <code title={id}>
+                <IconKey size={16} />
+                {shortCredentialId(id)}
+              </code>
               {confirm === id ? (
                 <span>
-                  <button type="button" className="danger" disabled={busy !== null} onClick={() => guard(id, () => onRemove(id))}>
+                  <Button
+                    className="danger"
+                    disabled={busy !== null}
+                    pending={busy === id}
+                    pendingLabel="Removing…"
+                    onClick={() =>
+                      guard(id, async () => {
+                        await onRemove(id);
+                        notify("Passkey removed.");
+                      })
+                    }
+                  >
                     Confirm removal
-                  </button>{" "}
+                  </Button>{" "}
                   <button type="button" className="link" onClick={() => setConfirm(null)}>
                     Cancel
                   </button>
@@ -126,10 +155,21 @@ export function Passkeys({ file, canCreate, backupError, onAdd, onRemove }: Prop
           ))}
         </ul>
       )}
-      <button type="button" className="secondary" disabled={busy !== null || !canCreate} onClick={() => guard("add", onAdd)}>
-        {busy === "add" ? "Adding…" : "Add a passkey on this device"}
-      </button>
-      <p className="muted small">The 24-word recovery phrase always unlocks your identity, whatever passkeys you remove.</p>
+      <Button
+        className="secondary"
+        disabled={busy !== null || !canCreate}
+        pending={busy === "add"}
+        pendingLabel="Adding…"
+        onClick={() =>
+          guard("add", async () => {
+            await onAdd();
+            notify("Passkey added.");
+          })
+        }
+      >
+        Add a passkey on this device
+      </Button>
+      <p className="hint">The 24-word recovery phrase always unlocks your identity, whatever passkeys you remove.</p>
     </section>
   );
 }

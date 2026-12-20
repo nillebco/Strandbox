@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DifferentIdentityError, IDENTITY_BACKUP, syncIdentityBackup } from "./backup.js";
 import { readConfig, rpIdFor } from "./config.js";
 import { describeError, isNetworkError } from "./errors.js";
+import { Button, useAction } from "./feedback.js";
 import { GoogleAuth, pickFolder, REDIRECT_PATH, type SavedToken } from "./google.js";
 import { kv } from "./idb.js";
 import { addPasskey, remembered, removePasskey, reRegisterPasskey, saveIdentityFile, type Unlocked, unlockRemembered } from "./identity.js";
@@ -13,6 +14,7 @@ import { PasskeyOffer, Passkeys } from "./screens/Passkeys.js";
 import { Unlock } from "./screens/Unlock.js";
 import { Vault } from "./sealed.js";
 import { ListSession, type SessionEnv } from "./session.js";
+import { IconAlert, IconLock, Logo } from "./ui.js";
 
 // visible to Google and to collaborators, so people can tell their lists apart in Drive (proposal 0003 § amendment)
 const GOOGLE_TOKEN = "google/token";
@@ -259,7 +261,13 @@ export function App() {
   };
 
   let body: React.ReactNode;
-  if (!me && booting) body = <p className="muted">Loading…</p>;
+  if (!me && booting)
+    body = (
+      <p className="muted loading" role="status">
+        <Logo size={48} />
+        Loading…
+      </p>
+    );
   else if (!me)
     body = (
       <Unlock
@@ -280,8 +288,11 @@ export function App() {
     );
   else if (lock === "busy")
     body = (
-      <section className="card">
-        <h2>Strandbox is open in another tab</h2>
+      <section className="card busy-tab">
+        <h2 className="section-title">
+          <IconAlert />
+          Strandbox is open in another tab
+        </h2>
         <p>
           Use that tab, or close it and reload this one. Two tabs of the same device would overwrite each other's files on Google Drive.
         </p>
@@ -291,23 +302,17 @@ export function App() {
     body = (
       <>
         {!signedIn && online && (
-          <p className="warn" role="status">
-            Your Google session ended.{" "}
-            <button
-              type="button"
-              onClick={() =>
-                void auth.signIn("").then(
-                  () => {
-                    setAuthError(null);
-                    return session.sync();
-                  },
-                  (e) => setAuthError(describeError(e)),
-                )
-              }
-            >
-              Reconnect Google
-            </button>
-          </p>
+          <ReconnectBanner
+            onReconnect={() =>
+              auth.signIn("").then(
+                () => {
+                  setAuthError(null);
+                  return session.sync();
+                },
+                (e) => setAuthError(describeError(e)),
+              )
+            }
+          />
         )}
         <ListView session={session} onBack={() => setSession(null)} />
       </>
@@ -367,13 +372,16 @@ export function App() {
     );
 
   return (
-    <div className="app">
+    <div className={`app${!me ? " locked" : session && lock !== "busy" ? " in-list" : ""}`}>
       <header className="top">
-        <h1>Strandbox</h1>
+        <h1 className="brand">
+          <Logo size={28} small />
+          Strandbox
+        </h1>
         {me && (
           <button
             type="button"
-            className="link"
+            className="lock"
             onClick={() => {
               session?.stop();
               setSession(null);
@@ -385,14 +393,16 @@ export function App() {
                 .finally(() => setMe(null));
             }}
           >
-            Lock
+            <IconLock size={18} />
+            <span className="label">Lock</span>
           </button>
         )}
       </header>
       <main>
         {authError && (
           <p className="error" role="alert" data-testid="auth-error">
-            {authError}{" "}
+            <IconAlert size={18} />
+            <span className="grow">{authError}</span>
             <button type="button" className="link" onClick={() => setAuthError(null)}>
               dismiss
             </button>
@@ -407,5 +417,19 @@ export function App() {
         </a>
       </footer>
     </div>
+  );
+}
+
+/** The Google session ended while a list is open: one tap reconnects, and the button says so while it runs. */
+function ReconnectBanner({ onReconnect }: { onReconnect: () => Promise<unknown> }) {
+  const { run, pending } = useAction();
+  return (
+    <p className="warn" role="status">
+      <IconAlert size={18} />
+      <span className="grow">Your Google session ended.</span>
+      <Button pending={pending !== null} pendingLabel="Reconnecting…" onClick={() => void run("reconnect", onReconnect)}>
+        Reconnect Google
+      </Button>
+    </p>
   );
 }
