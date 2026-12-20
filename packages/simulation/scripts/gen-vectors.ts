@@ -29,7 +29,7 @@ import {
   identityFromSecrets,
   keyId,
   mergeEpochId,
-  removeEpochId,
+  rotateEpochId,
   utf8,
   wrapEpochKey,
 } from "@strandbox/crypto";
@@ -83,34 +83,32 @@ async function primitives() {
   };
   const cpRaw = buildCheckpointLine({ device: dev, seq: 2, prev: hashLine(opRaw), ts: TS, heads });
 
-  const entries: { op: MembershipOp; epoch: string }[] = [
-    { epoch: genesis, op: { op: "invite", provider: "memory", email: "bob@example.com" } },
-    { epoch: genesis, op: { op: "admit", member: "bbbbbbbbbbbbbbbbbbbbbbbb" } },
-    {
-      epoch: genesis,
-      op: {
-        op: "remove",
-        member: "bbbbbbbbbbbbbbbbbbbbbbbb",
-        seen: { d_bbbbbbbbbbbbbbbb: [2, "cd".repeat(32)] },
-        cutoff: { d_bbbbbbbbbbbbbbbb: [7, "ef".repeat(32)] },
-      },
-    },
+  const other = "bbbbbbbbbbbbbbbbbbbbbbbb";
+  const seen = { d_bbbbbbbbbbbbbbbb: [2, "cd".repeat(32)] as [number, string] };
+  const ops: MembershipOp[] = [
+    { op: "invite", provider: "memory", email: "bob@example.com" },
+    { op: "admit", member: other },
+    { op: "remove", gen: 0, member: other, seen },
+    { op: "rotate", gen: 0, cutoff: { [other]: { d_bbbbbbbbbbbbbbbb: [7, "ef".repeat(32)] }, cccccccccccccccccccccccc: {} } },
+    { op: "transfer", gen: 0, member: "cccccccccccccccccccccccc", seen: {} },
+    { op: "leave", seen },
   ];
   const membership: unknown[] = [];
   let prev = genesisPrev("membership", listId, dev.deviceId);
-  let removeEpoch = "";
-  for (const [i, e] of entries.entries()) {
-    const raw = canonicalize(buildMembershipEntry(id, { seq: i + 1, prev, ts: TS, epoch: e.epoch }, e.op));
-    membership.push({ seq: i + 1, prev, ts: TS, epoch: e.epoch, op: e.op, raw });
+  let rotateEpoch = "";
+  for (const [i, op] of ops.entries()) {
+    const raw = canonicalize(buildMembershipEntry(id, { seq: i + 1, prev, ts: TS, epoch: genesis }, op));
+    membership.push({ seq: i + 1, prev, ts: TS, epoch: genesis, op, raw });
     prev = hashLine(raw);
-    if (e.op.op === "remove") removeEpoch = removeEpochId(listId, genesis, prev);
+    if (op.op === "rotate") rotateEpoch = rotateEpochId(listId, genesis, prev);
   }
-  const sibling = removeEpochId(listId, genesis, "12".repeat(32));
-  const parents = [removeEpoch, sibling].sort();
+  const sibling = rotateEpochId(listId, genesis, "12".repeat(32));
+  const parents = [rotateEpoch, sibling].sort();
+  const mergeOp: MembershipOp = { op: "merge", parents };
   const mergeRaw = canonicalize(
-    buildMembershipEntry(id, { seq: 4, prev, ts: TS, epoch: mergeEpochId(listId, parents) }, { op: "merge", parents }),
+    buildMembershipEntry(id, { seq: ops.length + 1, prev, ts: TS, epoch: mergeEpochId(listId, parents) }, mergeOp),
   );
-  membership.push({ seq: 4, prev, ts: TS, epoch: mergeEpochId(listId, parents), op: { op: "merge", parents }, raw: mergeRaw });
+  membership.push({ seq: ops.length + 1, prev, ts: TS, epoch: mergeEpochId(listId, parents), op: mergeOp, raw: mergeRaw });
 
   const nameNonce = new Uint8Array(24).fill(0x50);
   const manifest = buildManifest(id, listId, TS, "Groceries ☕", key, { id: "tasks", schema: 1 }, nameNonce);
@@ -131,7 +129,7 @@ async function primitives() {
     key_id: [{ key_hex: hex(key), key_id: keyId(key) }],
     epoch_ids: {
       genesis,
-      remove: { parent: genesis, entry: "12".repeat(32), id: sibling },
+      rotate: { parent: genesis, entry: "12".repeat(32), id: sibling },
       merge: { parents, id: mergeEpochId(listId, parents) },
     },
     genesis_prev: {
@@ -142,7 +140,7 @@ async function primitives() {
     op_line: { ...op, raw: opRaw },
     checkpoint_line: { seq: 2, prev: hashLine(opRaw), ts: TS, heads, raw: cpRaw },
     membership_entry: membership,
-    remove_epoch: removeEpoch,
+    rotate_epoch: rotateEpoch,
     manifest: {
       created: TS,
       name: "Groceries ☕",
@@ -170,6 +168,15 @@ async function people(cloud: MemoryCloud, names: string[]): Promise<Actor[]> {
   );
 }
 
+const expectedOf = (engine: ListEngine, report: Awaited<ReturnType<ListEngine["sync"]>>) => ({
+  epoch: report.epoch,
+  heads: report.heads,
+  owner: report.owner,
+  active: report.active,
+  issues: report.issues,
+  state: engine.state(),
+});
+
 function writeList(
   cloud: MemoryCloud,
   name: string,
@@ -186,10 +193,7 @@ function writeList(
     dir,
     actors.map((a) => a.adapter.acct),
   );
-  writeFileSync(
-    join(ROOT, "lists", `${name}.expected.json`),
-    json({ epoch: report.epoch, heads: report.heads, active: report.active, issues: report.issues, state: engine.state() }),
-  );
+  writeFileSync(join(ROOT, "lists", `${name}.expected.json`), json(expectedOf(engine, report)));
   writeFileSync(
     join(ROOT, "lists", `${name}.secrets.json`),
     json({
@@ -215,7 +219,7 @@ function writeList(
   return dir;
 }
 
-/** A `tasks` list exercising everything v2 adds: concurrent removals, merge, cutoff, stale epoch, checkpoints. */
+/** A `tasks` list exercising everything v2 adds: owner role, removal with and without rotation, leave, transfer, merge. */
 async function tasksList() {
   const cloud = new MemoryCloud();
   const actors = await people(cloud, ["alice", "bob", "carol", "dave"]);
@@ -239,13 +243,28 @@ async function tasksList() {
   for (const e of engines) await e.sync();
   await B.transact((d) => setDone(d, "01KCV0000000000000000MILK0"));
   await A.sync();
-  // two concurrent removals, then two concurrent merges
+  // the owner removes Carol without rotation: a line she writes afterwards is still accepted
   await A.remove(carol.me.identity.memberId);
-  await B.remove(dave.me.identity.memberId);
+  await (await forge(cloud, A.folder.id, carol, A.listId, now())).op(genesis, "from carol, after her removal (no rotation)");
+  // Dave leaves; Bob (not the owner) forges a removal of the owner
+  await D.sync();
+  await D.leave();
+  const bobFile = `membership/${bob.me.device.deviceId}.jsonl`;
+  const forged = buildMembershipEntry(
+    bob.me.identity,
+    { seq: 1, prev: genesisPrev("membership", A.listId, bob.me.device.deviceId), ts: now(), epoch: genesis },
+    { op: "remove", gen: 0, member: alice.me.identity.memberId, seen: {} },
+  );
+  cloud.tamper(A.folder.id, bobFile, utf8(`${canonicalize(forged)}\n`), { accountId: "acct-bob" });
+  // two devices of the owner rotate concurrently, then both merge
+  const A2 = await ListEngine.open(alice.adapter, A.folder, { identity: alice.me.identity, device: generateDevice() }, TASKS_APP, { now });
   await A.sync();
-  await B.sync();
+  await A.rotate();
+  await A2.rotate();
+  await A.sync();
+  await A2.sync();
   await A.maintain();
-  await B.maintain();
+  await A2.maintain();
   await A.sync();
   await B.sync();
   await A.transact((d) => deleteTask(d, "01KCV000000000000000BREAD0"));
@@ -253,13 +272,18 @@ async function tasksList() {
     (d) => void createTask(d, { title: "After the merge", parent: "01KCV0000000000000000MILK0" }, "01KCV0000000000000000AFTER"),
   );
   await A.checkpoint();
-  // a removed member writes beyond its cutoff; a remaining member writes at an old epoch after acknowledging the removal
-  await (await forge(cloud, A.folder.id, carol, A.listId, now())).op(genesis, "from carol, after her removal");
-  await (await forge(cloud, A.folder.id, bob, A.listId, now())).op(genesis, "from bob, at a stale epoch");
+  // after the rotation Carol's lines are cut at what the owner had read
+  await (await forge(cloud, A.folder.id, carol, A.listId, now())).op(genesis, "from carol, after the rotation");
+  // ownership goes to Bob
+  await A.sync();
+  await A.transfer(bob.me.identity.memberId);
+  await B.sync();
+  await B.transact((d) => void createTask(d, { title: "From the new owner" }, "01KCV0000000000000000OWNER"));
   const report = await A.sync();
   await B.sync();
   if (canonicalize(A.state()) !== canonicalize(B.state())) throw new Error("A and B diverge");
-  if (report.issues.length !== 2 || report.epoch === null) throw new Error("unexpected report");
+  if (report.issues.length !== 2 || report.epoch === null || report.owner !== bob.me.identity.memberId)
+    throw new Error("unexpected report");
   const dir = writeList(cloud, "ts-written", A, report, actors, TASKS_APP, ["alice", "bob"]);
 
   // tampered variant: the 2nd line of Bob's log is altered (ts changed, signature kept)
@@ -276,10 +300,7 @@ async function tasksList() {
   const a2 = cloud2.addAccount(alice.adapter.acct);
   const fresh = await ListEngine.open(a2, cloud2.loadFolder("t", readDirSnapshot(tdir)), alice.me, TASKS_APP);
   const rep = await fresh.sync();
-  writeFileSync(
-    join(ROOT, "lists", "tampered.expected.json"),
-    json({ epoch: rep.epoch, heads: rep.heads, active: rep.active, issues: rep.issues, state: fresh.state() }),
-  );
+  writeFileSync(join(ROOT, "lists", "tampered.expected.json"), json(expectedOf(fresh, rep)));
   cpSync(join(ROOT, "lists", "ts-written.secrets.json"), join(ROOT, "lists", "tampered.secrets.json"));
 }
 

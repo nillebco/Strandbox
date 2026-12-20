@@ -12,7 +12,10 @@ from pathlib import Path
 
 from strandbox.encoding import b64
 from strandbox.engine import ListEngine, Me
+from strandbox.jcs import canonicalize
 from strandbox.keys import generate_device, generate_identity
+from strandbox.log import genesis_prev
+from strandbox.membership import build_membership_entry
 from strandbox.storage import LocalDirAdapter
 from strandbox_tasks import doc as ops
 
@@ -43,6 +46,7 @@ def write_expected(lists: Path, name: str, engine: ListEngine, report, actors: d
     expected = {
         "epoch": report.epoch,
         "heads": report.heads,
+        "owner": report.owner,
         "active": report.active,
         "issues": [
             {"path": i.path, **({"line": i.line} if i.line is not None else {}), "reason": i.reason}
@@ -91,10 +95,12 @@ def start(lists: Path, name: str, actors: dict, app) -> list[ListEngine]:
 
 
 def tasks_list(lists: Path) -> None:
-    """A `tasks` list exercising everything v2 adds: concurrent removals, merge, cutoff, stale epoch, checkpoints."""
+    """A `tasks` list exercising what v2 adds: owner role, removal with/without rotation, leave, transfer, merge."""
     actors = people(lists, ["alice", "bob", "carol", "dave"])
     A, B, C, D = start(lists, "py-written", actors, ops.TASKS_APP)
+    root = lists / "py-written"
     genesis = A.epoch
+    alice, bob, carol = (actors[n][1] for n in ("alice", "bob", "carol"))
     A.transact(lambda d: ops.create_task(d, "Fix the leak", priority=3, labels=["roof"], task_id="T-LEAK"))
     C.transact(lambda d: ops.create_task(d, "Mow the lawn", due="2027-04-01", task_id="T-MOW"))
     D.transact(lambda d: ops.create_task(d, "Buy light bulbs 💡", labels=["groceries", "home"], task_id="T-BULB"))
@@ -102,26 +108,46 @@ def tasks_list(lists: Path) -> None:
         e.sync()
     B.transact(lambda d: ops.done(d, "T-MOW"))
     A.sync()
-    # two concurrent removals, then two concurrent merges
-    A.remove(actors["carol"][1].identity.member_id)
-    B.remove(actors["dave"][1].identity.member_id)
+    # the owner removes Carol without rotation: a line she writes afterwards is still accepted
+    A.remove(carol.identity.member_id)
+    Forge(root, carol, A.list_id, now()).op(genesis, "from carol, after her removal (no rotation)")
+    # Dave leaves; Bob (not the owner) forges a removal of the owner
+    D.sync()
+    D.leave()
+    forged = build_membership_entry(
+        bob.identity,
+        seq=1,
+        prev=genesis_prev("membership", A.list_id, bob.device.device_id),
+        ts=now(),
+        epoch=genesis,
+        op={"op": "remove", "gen": 0, "member": alice.identity.member_id, "seen": {}},
+    )
+    (root / "membership" / f"{bob.device.device_id}.jsonl").write_text(canonicalize(forged) + "\n")
+    # two devices of the owner rotate concurrently, then both merge
+    A2 = ListEngine.open(actors["alice"][0], A.folder, Me(alice.identity, generate_device()), ops.TASKS_APP, now=now)
     A.sync()
-    B.sync()
+    A.rotate()
+    A2.rotate()
+    A.sync()
+    A2.sync()
     A.maintain()
-    B.maintain()
+    A2.maintain()
     A.sync()
     B.sync()
     A.transact(lambda d: ops.delete(d, "T-BULB"))
     B.transact(lambda d: ops.create_task(d, "After the merge (Python)", parent="T-LEAK", task_id="T-AFTER"))
     A.checkpoint()
-    # a removed member writes beyond its cutoff; a remaining member writes at a stale epoch
-    root = lists / "py-written"
-    Forge(root, actors["carol"][1], A.list_id, now()).op(genesis, "from carol, after her removal")
-    Forge(root, actors["bob"][1], A.list_id, now()).op(genesis, "from bob, at a stale epoch")
+    # after the rotation Carol's lines are cut at what the owner had read
+    Forge(root, carol, A.list_id, now()).op(genesis, "from carol, after the rotation")
+    # ownership goes to Bob
+    A.sync()
+    A.transfer(bob.identity.member_id)
+    B.sync()
+    B.transact(lambda d: ops.create_task(d, "From the new owner", task_id="T-OWNER"))
     report = A.sync()
     B.sync()
     assert A.state_json() == B.state_json()
-    assert len(report.issues) == 2 and report.epoch is not None
+    assert len(report.issues) == 2 and report.epoch is not None and report.owner == bob.identity.member_id
     write_expected(lists, "py-written", A, report, actors, ops.TASKS_APP)
 
 

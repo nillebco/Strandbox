@@ -17,7 +17,7 @@ from strandbox.keys import (
     identity_from_secrets,
     key_id,
     merge_epoch_id,
-    remove_epoch_id,
+    rotate_epoch_id,
     unwrap_epoch_key,
 )
 from strandbox.log import (
@@ -50,7 +50,7 @@ def test_hashes_and_ids():
         assert key_id(H(c["key_hex"])) == c["key_id"]
     e = P["epoch_ids"]
     assert genesis_epoch_id(L) == e["genesis"]
-    assert remove_epoch_id(L, e["remove"]["parent"], e["remove"]["entry"]) == e["remove"]["id"]
+    assert rotate_epoch_id(L, e["rotate"]["parent"], e["rotate"]["entry"]) == e["rotate"]["id"]
     assert merge_epoch_id(L, list(reversed(e["merge"]["parents"]))) == e["merge"]["id"]
     g = P["genesis_prev"]
     assert (
@@ -79,9 +79,18 @@ def test_membership_entries_byte_identical():
     for c in P["membership_entry"]:
         e = build_membership_entry(IDENT, seq=c["seq"], prev=c["prev"], ts=c["ts"], epoch=c["epoch"], op=c["op"])
         assert canonicalize(e) == c["raw"]
-        if c["op"]["op"] == "remove":
-            last = remove_epoch_id(L, c["epoch"], hash_line(c["raw"]))
-    assert last == P["remove_epoch"]
+        if c["op"]["op"] == "rotate":
+            last = rotate_epoch_id(L, c["epoch"], hash_line(c["raw"]))
+    assert last == P["rotate_epoch"]
+    assert sorted({c["op"]["op"] for c in P["membership_entry"]}) == [
+        "admit",
+        "invite",
+        "leave",
+        "merge",
+        "remove",
+        "rotate",
+        "transfer",
+    ]
 
 
 def test_manifest_and_key_envelope():
@@ -126,7 +135,12 @@ def test_read_frozen_lists(name, reader, tmp_path):
     r = e.sync()
     expected = json.loads((VEC / "lists" / f"{name}.expected.json").read_text())
     assert [i.as_dict() for i in r.issues] == [dict(sorted(i.items())) for i in expected["issues"]]
-    assert (r.epoch, r.heads, r.active) == (expected["epoch"], expected["heads"], expected["active"])
+    assert (r.epoch, r.heads, r.owner, r.active) == (
+        expected["epoch"],
+        expected["heads"],
+        expected["owner"],
+        expected["active"],
+    )
     assert e.state_json() == canonicalize(expected["state"])
     assert snapshot(tmp_path / name) == snapshot(VEC / "lists" / name)  # reading writes nothing
 
@@ -134,10 +148,18 @@ def test_read_frozen_lists(name, reader, tmp_path):
 def test_frozen_lists_show_the_v2_cases():
     for name in ("ts-written", "py-written"):
         expected = json.loads((VEC / "lists" / f"{name}.expected.json").read_text())
-        assert sorted(i["reason"] for i in expected["issues"]) == ["beyond removal cutoff", "stale epoch"]
-        assert len(expected["active"]) == 2 and expected["heads"] == [expected["epoch"]]
+        secrets = json.loads((VEC / "lists" / f"{name}.secrets.json").read_text())["members"]
+        assert sorted(i["reason"] for i in expected["issues"]) == ["beyond rotation cutoff", "not signed by the owner"]
+        # Alice created the list and transferred it to Bob; Carol was removed, Dave left
+        assert expected["owner"] == secrets["bob"]["member_id"]
+        assert expected["active"] == sorted(secrets[n]["member_id"] for n in ("alice", "bob"))
+        assert expected["heads"] == [expected["epoch"]]
         keys = VEC / "lists" / name / "keys" / expected["epoch"]
-        assert len(list(keys.iterdir())) == 2  # two concurrent mergers, two candidate keys
+        assert len(list(keys.iterdir())) == 2  # two devices merged concurrently: two candidate keys
+        titles = [t["title"] for t in expected["state"]["tasks"].values()]
+        assert (
+            "from carol, after her removal (no rotation)" in titles and "from carol, after the rotation" not in titles
+        )
 
 
 def test_unknown_app_or_schema_refused_before_any_write(tmp_path):

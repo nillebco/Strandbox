@@ -29,7 +29,7 @@ import {
   identityFromSecrets,
   keyId,
   mergeEpochId,
-  removeEpochId,
+  rotateEpochId,
   unwrapEpochKey,
 } from "@strandbox/crypto";
 import { MemoryCloud } from "@strandbox/storage-memory";
@@ -52,7 +52,7 @@ describe("v2 primitive vectors (identical TS ↔ Python)", () => {
     for (const c of P.key_id) expect(keyId(fromHex(c.key_hex))).toBe(c.key_id);
     const e = P.epoch_ids;
     expect(genesisEpochId(L)).toBe(e.genesis);
-    expect(removeEpochId(L, e.remove.parent, e.remove.entry)).toBe(e.remove.id);
+    expect(rotateEpochId(L, e.rotate.parent, e.rotate.entry)).toBe(e.rotate.id);
     expect(mergeEpochId(L, [...e.merge.parents].reverse())).toBe(e.merge.id);
     expect(genesisPrev("log", L, P.genesis_prev.device_id)).toBe(P.genesis_prev.log);
     expect(genesisPrev("membership", L, P.genesis_prev.device_id)).toBe(P.genesis_prev.membership);
@@ -81,9 +81,9 @@ describe("v2 primitive vectors (identical TS ↔ Python)", () => {
       expect(canonicalize(buildMembershipEntry(ident, { seq: m.seq, prev: m.prev, ts: m.ts, epoch: m.epoch }, m.op as MembershipOp))).toBe(
         m.raw,
       );
-      if (m.op.op === "remove") last = removeEpochId(L, m.epoch, hashLine(m.raw));
+      if (m.op.op === "rotate") last = rotateEpochId(L, m.epoch, hashLine(m.raw));
     }
-    expect(last).toBe(P.remove_epoch);
+    expect(last).toBe(P.rotate_epoch);
     const m = P.manifest;
     expect(canonicalize(buildManifest(ident, L, m.created, m.name, fromHex(m.key_hex), m.app, fromHex(m.nonce_hex)))).toBe(m.raw);
     const parsed = parseManifest(JSON.parse(m.raw));
@@ -126,16 +126,22 @@ describe("v2 frozen lists (interoperability)", () => {
         const r = await e.sync();
         const x = expected(name);
         expect(r.issues).toEqual(x.issues);
-        expect([r.epoch, r.heads, r.active]).toEqual([x.epoch, x.heads, x.active]);
+        expect([r.epoch, r.heads, r.owner, r.active]).toEqual([x.epoch, x.heads, x.owner, x.active]);
         expect(canonicalize(e.state())).toBe(canonicalize(x.state));
         unchanged(); // reading writes nothing
       });
-  it("the frozen task lists show the v2 cases: two candidate keys for the merge epoch, cutoff and stale-epoch issues", () => {
+  it("the frozen task lists show the v2 cases: owner transferred, removal without and with rotation, merged rotations", () => {
     for (const name of ["ts-written", "py-written"]) {
       const x = expected(name);
-      expect(x.issues.map((i: { reason: string }) => i.reason).sort()).toEqual(["beyond removal cutoff", "stale epoch"]);
+      const secrets = JSON.parse(readFileSync(join(VEC, "lists", `${name}.secrets.json`), "utf8")).members;
+      expect(x.issues.map((i: { reason: string }) => i.reason).sort()).toEqual(["beyond rotation cutoff", "not signed by the owner"]);
+      expect(x.owner).toBe(secrets.bob.member_id);
+      expect(x.active).toEqual([secrets.alice.member_id, secrets.bob.member_id].sort());
       expect(x.heads).toEqual([x.epoch]);
       expect(readdirSync(join(VEC, "lists", name, "keys", x.epoch))).toHaveLength(2);
+      const titles = Object.values(x.state.tasks as Record<string, { title: string }>).map((t) => t.title);
+      expect(titles).toContain("from carol, after her removal (no rotation)");
+      expect(titles).not.toContain("from carol, after the rotation");
     }
   });
   it("refuses an unknown application or schema before writing anything", async () => {

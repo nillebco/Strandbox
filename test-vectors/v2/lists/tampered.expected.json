@@ -1,47 +1,38 @@
 {
- "epoch": "e_y6bpzjf26gsnl6zqjaktldinrlypigdu",
+ "epoch": "e_2poqa2kqfpd5c7rpvvmx5to2ng7xkwq5",
  "heads": [
-  "e_y6bpzjf26gsnl6zqjaktldinrlypigdu"
+  "e_2poqa2kqfpd5c7rpvvmx5to2ng7xkwq5"
  ],
+ "owner": "4jw5xisbkj6lpz2kx7wbvrn5",
  "active": [
-  "rl56ura4kruqamjidndsyygv",
-  "s44hphcebadcss5tngqpiuan"
+  "4jw5xisbkj6lpz2kx7wbvrn5",
+  "pgyqjcrgzzatfskud2hnkszg"
  ],
  "issues": [
   {
-   "path": "log/d_m3vcry3dslenh5gs.jsonl",
-   "reason": "file truncated"
+   "path": "log/d_avnsela5jrk55v5s.jsonl",
+   "line": 3,
+   "reason": "beyond rotation cutoff"
   },
   {
-   "path": "log/d_m3vcry3dslenh5gs.jsonl",
+   "path": "log/d_i2k3go2d5oh5l32n.jsonl",
    "line": 2,
    "reason": "invalid signature"
   },
   {
-   "path": "log/d_o22r3zm5mrlscazu.jsonl",
-   "line": 3,
-   "reason": "beyond removal cutoff"
+   "path": "membership/d_i2k3go2d5oh5l32n.jsonl",
+   "line": 1,
+   "reason": "not signed by the owner"
   }
  ],
  "state": {
   "settings": {
    "name": "Groceries ☕",
    "ntfy_server": "https://ntfy.sh",
-   "ntfy_topic": "mletahkguufhc6vq5hb732t2ka",
-   "epoch": "e_y6bpzjf26gsnl6zqjaktldinrlypigdu"
+   "ntfy_topic": "zdtr53rpko7py4t5ear5g22vpe",
+   "epoch": "e_2poqa2kqfpd5c7rpvvmx5to2ng7xkwq5"
   },
   "tasks": {
-   "01KCV0000000000000000COFFE": {
-    "title": "Coffee",
-    "done": false,
-    "due": null,
-    "priority": 0,
-    "order": "01KCV0000000000000000COFFE",
-    "parent": null,
-    "deleted": false,
-    "notes": "",
-    "labels": []
-   },
    "01KCV000000000000000BREAD0": {
     "title": "Bread 🥖",
     "done": false,
@@ -53,9 +44,31 @@
     "notes": "",
     "labels": []
    },
+   "01MA997TG4VK3PY2QFMWJB9274": {
+    "title": "from carol, after her removal (no rotation)",
+    "done": false,
+    "due": null,
+    "priority": 0,
+    "order": "01MA997TG4VK3PY2QFMWJB9274",
+    "parent": null,
+    "deleted": false,
+    "notes": "",
+    "labels": []
+   },
+   "01KCV0000000000000000COFFE": {
+    "title": "Coffee",
+    "done": false,
+    "due": null,
+    "priority": 0,
+    "order": "01KCV0000000000000000COFFE",
+    "parent": null,
+    "deleted": false,
+    "notes": "",
+    "labels": []
+   },
    "01KCV0000000000000000MILK0": {
     "title": "Milk",
-    "done": false,
+    "done": true,
     "due": null,
     "priority": 0,
     "order": "01KCV0000000000000000MILK0",

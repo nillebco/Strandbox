@@ -1,19 +1,20 @@
 {
- "epoch": "e_s3cs53q4ms656k52hkmdpiabaal33kgt",
+ "epoch": "e_2mnq4e324w5yv4mwoioj2ycnrzwoeyzh",
  "heads": [
-  "e_s3cs53q4ms656k52hkmdpiabaal33kgt"
+  "e_2mnq4e324w5yv4mwoioj2ycnrzwoeyzh"
  ],
+ "owner": "zwefgrntnpv6efbrrhnvmh2s",
  "active": [
-  "cdc7fsvopyv7vnpi3twl7ihw",
-  "tlxde5p6vr2iqruh6qhwy245"
+  "s2ovlj74r3tic5dr5kbbht4k",
+  "zwefgrntnpv6efbrrhnvmh2s"
  ],
  "issues": [],
  "state": {
   "settings": {
    "name": "kv-py-written",
-   "ntfy_topic": "o4dynh5mwwr3pay7mnd37cio6e",
+   "epoch": "e_2mnq4e324w5yv4mwoioj2ycnrzwoeyzh",
    "ntfy_server": "https://ntfy.sh",
-   "epoch": "e_s3cs53q4ms656k52hkmdpiabaal33kgt"
+   "ntfy_topic": "wsijy4vshzqvk66frsf5wxisia"
   },
   "entries": {
    "gate-code": "ask ☎",

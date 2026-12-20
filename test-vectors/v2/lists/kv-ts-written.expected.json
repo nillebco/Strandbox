@@ -1,19 +1,20 @@
 {
- "epoch": "e_oq73h4wjww4gnmkztkaqan7hmklmjttc",
+ "epoch": "e_qbzeddez2jnibyks2x26jntsp7munrtd",
  "heads": [
-  "e_oq73h4wjww4gnmkztkaqan7hmklmjttc"
+  "e_qbzeddez2jnibyks2x26jntsp7munrtd"
  ],
+ "owner": "dna2qupbx6zrqqou2mp6a2js",
  "active": [
-  "2j2s3ihho5sbkcnp76tjc5mr",
-  "zymd3ti3at4aqvetyupcxcnc"
+  "dna2qupbx6zrqqou2mp6a2js",
+  "gd2ef6ddtzsojvi4zvca5ve7"
  ],
  "issues": [],
  "state": {
   "settings": {
    "name": "Notebook",
    "ntfy_server": "https://ntfy.sh",
-   "ntfy_topic": "wc6gl5ifr4aupwsz34ahustvwu",
-   "epoch": "e_oq73h4wjww4gnmkztkaqan7hmklmjttc"
+   "ntfy_topic": "obzxcliagoxprddc4gdxmqfy2m",
+   "epoch": "e_qbzeddez2jnibyks2x26jntsp7munrtd"
   },
   "entries": {
    "wifi": "guests ☕",

@@ -1,80 +1,103 @@
 {
- "epoch": "e_ztdt4ev7jb5ud6radr2q6vn7i2yaoymm",
+ "epoch": "e_oetib6vlib3ipwhajdzlevpzc4tmmu4x",
  "heads": [
-  "e_ztdt4ev7jb5ud6radr2q6vn7i2yaoymm"
+  "e_oetib6vlib3ipwhajdzlevpzc4tmmu4x"
  ],
+ "owner": "fyzjpzewln7be6rzt2spp4yx",
  "active": [
-  "344yjkhlk46nynpfr36p3p6c",
-  "dkdihvbvnjl2pu5ebukxtvri"
+  "fyzjpzewln7be6rzt2spp4yx",
+  "y6jv573c2jwnrzv4jql7fovo"
  ],
  "issues": [
   {
-   "path": "log/d_sed36vs7pj5cdqjm.jsonl",
+   "path": "log/d_hqolyv3y6xpeaohz.jsonl",
    "line": 3,
-   "reason": "beyond removal cutoff"
+   "reason": "beyond rotation cutoff"
   },
   {
-   "path": "log/d_zwcjnko3t2vpcbv5.jsonl",
-   "line": 9,
-   "reason": "stale epoch"
+   "path": "membership/d_6hj3betuzw2zogd7.jsonl",
+   "line": 1,
+   "reason": "not signed by the owner"
   }
  ],
  "state": {
   "settings": {
-   "epoch": "e_ztdt4ev7jb5ud6radr2q6vn7i2yaoymm",
-   "ntfy_topic": "qlia7bzxl257tmilkzwlqynlby",
-   "ntfy_server": "https://ntfy.sh",
-   "name": "py-written"
+   "ntfy_topic": "6ku6pl5qaqjozxutpqks5slefa",
+   "epoch": "e_oetib6vlib3ipwhajdzlevpzc4tmmu4x",
+   "name": "py-written",
+   "ntfy_server": "https://ntfy.sh"
   },
   "tasks": {
-   "T-LEAK": {
-    "title": "Fix the leak",
+   "T-AFTER": {
+    "order": "T-AFTER",
+    "parent": "T-LEAK",
+    "title": "After the merge (Python)",
+    "priority": 0,
     "due": null,
     "done": false,
-    "parent": null,
+    "deleted": false,
+    "labels": [],
+    "notes": ""
+   },
+   "T-LEAK": {
     "priority": 3,
-    "notes": "",
     "order": "T-LEAK",
+    "done": false,
+    "due": null,
+    "deleted": false,
     "labels": [
      "roof"
     ],
-    "deleted": false
+    "notes": "",
+    "title": "Fix the leak",
+    "parent": null
+   },
+   "T-MOW": {
+    "labels": [],
+    "deleted": false,
+    "done": true,
+    "order": "T-MOW",
+    "due": "2027-04-01",
+    "priority": 0,
+    "parent": null,
+    "title": "Mow the lawn",
+    "notes": ""
+   },
+   "01MA998HBXNBN1CH1V70YXZJCZ": {
+    "due": null,
+    "parent": null,
+    "priority": 0,
+    "deleted": false,
+    "order": "01MA998HBXNBN1CH1V70YXZJCZ",
+    "labels": [],
+    "title": "from carol, after her removal (no rotation)",
+    "done": false,
+    "notes": ""
    },
    "T-BULB": {
-    "deleted": true,
-    "notes": "",
-    "priority": 0,
-    "order": "T-BULB",
-    "title": "Buy light bulbs 💡",
-    "parent": null,
     "labels": [
      "groceries",
      "home"
     ],
     "done": false,
-    "due": null
+    "deleted": true,
+    "order": "T-BULB",
+    "title": "Buy light bulbs 💡",
+    "parent": null,
+    "notes": "",
+    "due": null,
+    "priority": 0
    },
-   "T-AFTER": {
+   "T-OWNER": {
+    "labels": [],
+    "order": "T-OWNER",
+    "done": false,
     "due": null,
     "deleted": false,
-    "notes": "",
-    "labels": [],
-    "parent": "T-LEAK",
-    "done": false,
     "priority": 0,
-    "order": "T-AFTER",
-    "title": "After the merge (Python)"
-   },
-   "T-MOW": {
-    "due": "2027-04-01",
+    "title": "From the new owner",
     "parent": null,
-    "done": true,
-    "notes": "",
-    "title": "Mow the lawn",
-    "deleted": false,
-    "labels": [],
-    "order": "T-MOW",
-    "priority": 0
+    "notes": ""
    }
   }
  }
