@@ -124,3 +124,16 @@ def test_cli_refuses_a_home_inside_the_list_directory(tmp_path):
     assert r.exit_code != 0
     assert "must not be inside the list directory" in r.output
     assert not (lst / "list.json").exists()
+
+
+def test_cli_default_account_label_is_not_the_email_and_lists_hold_no_address(tmp_path):
+    home, rec, lst = tmp_path / "home", tmp_path / "recovery.txt", tmp_path / "shared"
+    run("init", "--home", home, "--email", "a@example.org", "--recovery-out", rec)
+    assert "@" not in json.loads((home / "config.json").read_text())["account_id"]
+    lst.mkdir()
+    r = runner.invoke(app, ["create", "--home", str(home), "--recovery-file", str(rec), str(lst), "--name", "x"])
+    assert r.exit_code == 0, r.output
+    r = runner.invoke(app, ["invite", "--home", str(home), "--recovery-file", str(rec), str(lst), "b@example.org"])
+    assert r.exit_code == 0, r.output
+    files = [p for p in lst.rglob("*") if p.is_file()]
+    assert files and not [p for p in files if b"@example.org" in p.read_bytes()]

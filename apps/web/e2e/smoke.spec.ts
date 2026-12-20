@@ -137,7 +137,11 @@ test("two Google accounts share a list: invite, open by link, admission by finge
   await bob.getByRole("button", { name: "Add" }).click();
   await alice.getByRole("button", { name: "Tasks" }).click();
   await expect(alice.getByRole("button", { name: "Pack", exact: true })).toBeVisible({ timeout: 15_000 });
-  for (const f of drive.files.values()) expect(new TextDecoder().decode(f.data)).not.toMatch(/Book the train|Pack|Weekend/);
+  // no task, list name or email address in clear on Drive (format v3, docs/proposals/0006)
+  for (const f of drive.files.values()) expect(new TextDecoder().decode(f.data)).not.toMatch(/Book the train|Pack|Weekend|@example\.com/);
+  // the emails shown come from Drive's access list
+  await alice.getByRole("button", { name: "Members" }).click();
+  await expect(alice.locator("ul.members").first()).toContainText("bob@example.com", { timeout: 15_000 });
   await ctxA.close();
   await ctxB.close();
 });
