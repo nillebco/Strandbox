@@ -87,6 +87,8 @@ Why a duplicate gives an attacker nothing new: any collaborator with write acces
 
 The engine passes the list name to `createFolder`. On Drive the folder name is plaintext metadata visible to Google and to every collaborator, while the list name is encrypted in `list.json`. The adapter therefore names the folder with a configurable function; the default is the neutral `Strandbox list`.
 
+> Amendment (2026-12-20): the web app names the folder `Strandbox – <list name>`. Several lists named `Strandbox list` could not be told apart in Drive, and invitations went to the wrong one. The trade-off is that the list name becomes visible to Google and to anyone the folder is shared with; task contents stay encrypted. The adapter's default stays neutral for other clients. Folders are referenced by id, so renaming one in Drive is safe.
+
 ### 8. Owner role mapping (FORMAT.md § 8.1)
 
 The approved design is unchanged: one protocol owner, removal by unshare, explicit rotation, fingerprint admission when there is no attestation. On Drive:

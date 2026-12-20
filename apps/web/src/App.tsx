@@ -12,6 +12,8 @@ import { Vault } from "./sealed.js";
 import { ListSession, type SessionEnv } from "./session.js";
 
 const IDENTITY_BACKUP = "identity.enc";
+// visible to Google and to collaborators, so people can tell their lists apart in Drive (proposal 0003 § amendment)
+const driveFolderName = (listName: string) => `Strandbox – ${listName.trim().slice(0, 100) || "list"}`;
 const cfg = readConfig(import.meta.env as Record<string, string | undefined>);
 
 function rp(): { rpId: string | null; rpError: string | null } {
@@ -85,6 +87,7 @@ export function App() {
       new GDriveAdapter({
         getAccessToken: auth.getAccessToken,
         isOffline: () => !navigator.onLine,
+        folderName: driveFolderName,
         shareMessage:
           "A Strandbox list was shared with you. Open https://strandbox.app, sign in with this Google account and choose this folder.",
       }),
