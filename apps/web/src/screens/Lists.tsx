@@ -1,8 +1,11 @@
 import { useEffect, useState } from "react";
 import { parseFolderId } from "../config.js";
+import type { Vault } from "../sealed.js";
 import { type KnownList, knownLists } from "../session.js";
 
 interface Props {
+  vault: Vault | null;
+  online: boolean;
   signedIn: boolean;
   email: string | null;
   canPick: boolean;
@@ -13,7 +16,7 @@ interface Props {
   onPick: () => Promise<string | null>;
 }
 
-export function Lists({ signedIn, email, canPick, onSignIn, onSignOut, onCreate, onOpen, onPick }: Props) {
+export function Lists({ vault, online, signedIn, email, canPick, onSignIn, onSignOut, onCreate, onOpen, onPick }: Props) {
   const [lists, setLists] = useState<KnownList[]>([]);
   const [name, setName] = useState("");
   const [link, setLink] = useState("");
@@ -21,8 +24,10 @@ export function Lists({ signedIn, email, canPick, onSignIn, onSignOut, onCreate,
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    knownLists().then(setLists, () => setLists([]));
-  }, []);
+    if (vault) knownLists(vault).then(setLists, () => setLists([]));
+  }, [vault]);
+  const drive = online && signedIn;
+  const needs = !online ? "You are offline: this needs Google Drive." : !signedIn ? "Sign in with Google first." : null;
 
   const guard = async (what: string, fn: () => Promise<void>) => {
     setBusy(what);
@@ -36,33 +41,29 @@ export function Lists({ signedIn, email, canPick, onSignIn, onSignOut, onCreate,
     }
   };
 
-  if (!signedIn)
-    return (
-      <section className="card">
-        <h2>Connect Google Drive</h2>
-        <p>Lists are folders in your Google Drive. Strandbox only ever stores encrypted files there.</p>
-        {error && (
-          <p className="error" role="alert">
-            {error}
-          </p>
-        )}
-        <button type="button" disabled={busy !== null} onClick={() => guard("signin", onSignIn)}>
-          Sign in with Google
-        </button>
-      </section>
-    );
-
   return (
     <>
+      {!signedIn && (
+        <section className="card">
+          <h2>Connect Google Drive</h2>
+          <p>Lists are folders in your Google Drive. Strandbox only ever stores encrypted files there.</p>
+          {!online && <p className="muted small">You are offline: lists already on this device still open.</p>}
+          <button type="button" disabled={busy !== null || !online} onClick={() => guard("signin", onSignIn)}>
+            Sign in with Google
+          </button>
+        </section>
+      )}
       <section className="card">
         <div className="row spread">
           <h2>Your lists</h2>
-          <span className="muted small">
-            {email}{" "}
-            <button type="button" className="link" onClick={onSignOut}>
-              sign out
-            </button>
-          </span>
+          {signedIn && (
+            <span className="muted small">
+              {email}{" "}
+              <button type="button" className="link" onClick={onSignOut}>
+                sign out
+              </button>
+            </span>
+          )}
         </div>
         {error && (
           <p className="error" role="alert">
@@ -95,10 +96,11 @@ export function Lists({ signedIn, email, canPick, onSignIn, onSignOut, onCreate,
           }}
         >
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Groceries" aria-label="List name" maxLength={200} />
-          <button type="submit" disabled={busy !== null || !name.trim()}>
+          <button type="submit" disabled={busy !== null || !name.trim() || !drive}>
             {busy === "create" ? "Creating…" : "Create"}
           </button>
         </form>
+        {needs && <p className="muted small">{needs}</p>}
         <p className="muted small">Creates a folder named “Strandbox list” in your Drive. The list name itself is encrypted.</p>
       </section>
       <section className="card">
@@ -107,7 +109,7 @@ export function Lists({ signedIn, email, canPick, onSignIn, onSignOut, onCreate,
           <button
             type="button"
             className="secondary"
-            disabled={busy !== null}
+            disabled={busy !== null || !drive}
             onClick={() =>
               guard("pick", async () => {
                 const id = await onPick();
@@ -133,10 +135,11 @@ export function Lists({ signedIn, email, canPick, onSignIn, onSignOut, onCreate,
             placeholder="https://drive.google.com/drive/folders/…"
             aria-label="Folder link"
           />
-          <button type="submit" className="secondary" disabled={busy !== null || !link.trim()}>
+          <button type="submit" className="secondary" disabled={busy !== null || !link.trim() || !drive}>
             Open
           </button>
         </form>
+        {needs && <p className="muted small">{needs}</p>}
       </section>
     </>
   );

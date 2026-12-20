@@ -30,8 +30,8 @@ export function ListView({ session, onBack }: { session: ListSession; onBack: ()
           ← Lists
         </button>
         <h2 data-testid="list-name">{name}</h2>
-        <span className="muted small" data-testid="sync-state">
-          {session.busy ? "syncing…" : session.lastSync ? `synced ${session.lastSync.toLocaleTimeString()}` : ""}
+        <span className="muted small" data-testid="sync-state" role="status">
+          {session.status}
         </span>
       </header>
       {session.error && (
@@ -75,7 +75,7 @@ function Waiting({ session }: { session: ListSession }) {
         {myFingerprint(session)}
       </p>
       <p className="muted small">This page checks for changes every few seconds.</p>
-      <button type="button" className="secondary" onClick={() => void session.sync().catch(() => undefined)}>
+      <button type="button" className="secondary" disabled={!session.canAct} onClick={() => void session.sync().catch(() => undefined)}>
         Check now
       </button>
     </section>
@@ -87,7 +87,8 @@ function Tasks({ session }: { session: ListSession }) {
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const tasks: Task[] = listTasks(session.doc);
-  const act = (fn: (doc: typeof session.doc) => void) => session.act((e) => e.transact(fn)).catch(() => undefined);
+  // applied locally at once, uploaded in the background (proposal 0004)
+  const act = (fn: (doc: typeof session.doc) => void) => session.write(fn).catch(() => undefined);
   return (
     <section className="card">
       <form
@@ -178,10 +179,12 @@ function Members({ session }: { session: ListSession }) {
   const iAmOwner = r?.owner === session.myId;
   const attested = session.adapter.capabilities.attestation;
   const emailOf = (id: string) => e.memberDoc(id)?.accounts.find((a) => a.provider === "gdrive")?.email ?? "";
+  // invite, admission, removal, rotation, transfer and leave all need Google Drive (proposal 0004)
+  const off = !session.canAct;
 
   useEffect(() => {
     void session.sync({ access: true }).catch(() => undefined);
-    session.adapter.isPendingOwner(e.folder).then(setPendingOwner, () => setPendingOwner(false));
+    if (session.canAct) session.adapter.isPendingOwner(e.folder).then(setPendingOwner, () => setPendingOwner(false));
   }, [session, e.folder]);
 
   useEffect(() => {
@@ -207,6 +210,13 @@ function Members({ session }: { session: ListSession }) {
 
   return (
     <>
+      {off && (
+        <p className="warn" data-testid="needs-network">
+          {session.online
+            ? "Reconnect Google to invite, admit, remove or change the owner."
+            : "Offline: inviting, admitting, removing members and changing the owner or the key need a connection to Google Drive."}
+        </p>
+      )}
       <section className="card">
         <h3>You</h3>
         <p className="muted small">Your six words (the same in every list):</p>
@@ -216,7 +226,11 @@ function Members({ session }: { session: ListSession }) {
         {pendingOwner && (
           <p>
             You were offered the ownership of this Drive folder.{" "}
-            <button type="button" onClick={() => run("You now own the Drive folder.", () => session.adapter.acceptOwnership(e.folder))}>
+            <button
+              type="button"
+              disabled={off}
+              onClick={() => run("You now own the Drive folder.", () => session.adapter.acceptOwnership(e.folder))}
+            >
               Accept Drive ownership
             </button>
           </p>
@@ -225,6 +239,7 @@ function Members({ session }: { session: ListSession }) {
           <button
             type="button"
             className="danger"
+            disabled={off}
             onClick={() =>
               confirm("Leave this list? You will need a new identity to come back.") &&
               run("You left the list.", () => session.run((x) => x.leave()))
@@ -250,6 +265,7 @@ function Members({ session }: { session: ListSession }) {
                   <button
                     type="button"
                     className="secondary"
+                    disabled={off}
                     onClick={() =>
                       confirm(`Remove ${emailOf(id)}? Their Drive access is removed; the key does not change.`) &&
                       run("Removed.", () => session.run((x) => x.remove(id)))
@@ -260,6 +276,7 @@ function Members({ session }: { session: ListSession }) {
                   <button
                     type="button"
                     className="danger"
+                    disabled={off}
                     onClick={() =>
                       confirm(`Remove ${emailOf(id)} and rotate the key? They cannot decrypt anything written from now on.`) &&
                       run("Removed; key rotated.", () => session.run((x) => x.remove(id, { rotate: true })))
@@ -270,6 +287,7 @@ function Members({ session }: { session: ListSession }) {
                   <button
                     type="button"
                     className="secondary"
+                    disabled={off}
                     onClick={() =>
                       confirm(
                         `Make ${emailOf(id)} the owner of this list? You will no longer be able to remove members or rotate the key.`,
@@ -291,6 +309,7 @@ function Members({ session }: { session: ListSession }) {
           <button
             type="button"
             className="secondary"
+            disabled={off}
             onClick={() =>
               confirm("Rotate the list key? (after losing a device, for example)") &&
               run("Key rotated.", () => session.run((x) => x.rotate()))
@@ -326,7 +345,7 @@ function Members({ session }: { session: ListSession }) {
             placeholder="friend@gmail.com"
             aria-label="Email to invite"
           />
-          <button type="submit" disabled={!email.trim() || busy === "invite"}>
+          <button type="submit" disabled={off || !email.trim() || busy === "invite"}>
             {busy === "invite" ? "Inviting…" : "Invite"}
           </button>
         </form>
@@ -365,7 +384,7 @@ function Members({ session }: { session: ListSession }) {
                       autoComplete="off"
                     />
                   )}
-                  <button type="submit" disabled={!attested && !(words[p.memberId] ?? "").trim()}>
+                  <button type="submit" disabled={off || (!attested && !(words[p.memberId] ?? "").trim())}>
                     Admit
                   </button>
                 </form>
@@ -389,8 +408,10 @@ function SyncStatus({ session }: { session: ListSession }) {
     <section className="card">
       <h3>Sync</h3>
       <dl className="kv">
+        <dt>Status</dt>
+        <dd>{session.status}</dd>
         <dt>Last sync</dt>
-        <dd>{session.lastSync?.toLocaleString() ?? "never"}</dd>
+        <dd>{session.lastSync?.toLocaleString() ?? "not yet in this session"}</dd>
         <dt>Epoch</dt>
         <dd className="mono">{r?.epoch ?? "merge pending"}</dd>
         <dt>Drive folder</dt>
@@ -400,7 +421,12 @@ function SyncStatus({ session }: { session: ListSession }) {
           </a>
         </dd>
       </dl>
-      <button type="button" className="secondary" onClick={() => void session.sync({ access: true }).catch(() => undefined)}>
+      <button
+        type="button"
+        className="secondary"
+        disabled={!session.canAct}
+        onClick={() => void session.sync({ access: true }).catch(() => undefined)}
+      >
         Sync now
       </button>
       <h4>Access without a key</h4>
