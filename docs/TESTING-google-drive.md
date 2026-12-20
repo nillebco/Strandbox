@@ -43,10 +43,12 @@ Write down what you see at each ✔ (it goes into REPORT.md).
 7. **Open a shared list**: **Choose a folder in Google Drive** (the Picker, tab *Shared with me*) or paste the folder link from the email → **Open**.
 8. ✔ Bob sees **Waiting for admission** and six words.
 
-### Admission (out of band)
+### Admission (automatic, or out of band)
 
-9. Bob reads his six words to Alice **by phone or in person** (not in the chat where the invite was sent).
-10. Alice: **Members** → *Waiting for admission* shows Bob's email. ✔ First type a wrong word: the app refuses with `fingerprint mismatch`. Then type Bob's six words → **Admit**.
+Since FORMAT.md decision 43 the Drive adapter trusts `lastModifyingUser` when Drive gives both the account and its address (V1).
+
+9. ✔ Alice: **Members** shows *Admitted automatically: bob@…* within about 5 s of Bob opening the list (her client checked the invitation and Drive's word for Bob's account and address). Record ✔/✘.
+10. Only if instead *Waiting for admission* asks for six words (Drive hid Bob's address from Alice): Bob reads his six words to Alice **by phone or in person**; ✔ a wrong word gives `fingerprint mismatch`; Bob's six words → **Admit**.
 11. ✔ Within about 5 s Bob's page shows the list name and Alice's tasks.
 
 ### Working together
@@ -89,7 +91,7 @@ Use the API Explorer ("Try this method") on <https://developers.google.com/works
 
 | # | Question | How | Record |
 |---|---|---|---|
-| V1 | Does another collaborator see `lastModifyingUser.permissionId` and `emailAddress`? | the request above | both fields present? If yes for both accounts, attestation can be enabled (`attestation: true` in `GDriveAdapter`) and admission no longer needs the six words |
+| V1 | Does another collaborator see `lastModifyingUser.permissionId` and `emailAddress`? | the request above, and step 9 | both fields present? Attestation is on by default since decision 43: with both, admission is automatic; without the address, the app falls back to the six words (no failure either way) |
 | V3 | Who owns a file Bob created in Alice's folder? Does a folder ownership transfer move the files inside? | `owners` of Bob's `log/…` file before and after step 18 | owner email(s) |
 | V3b | After removal (step 19), can the removed account still open its own files? | Alice, removed: open <https://drive.google.com/drive/shared-with-me> and search `d_` | visible / not |
 | V4 | Can a writer list the folder's permissions? | step 13 on **Bob's** side, before step 18 | list shown, or "Access list unavailable" |
@@ -111,6 +113,29 @@ Goal: find out whether the narrow `drive.file` scope is enough, so the app can l
 6. After admission, both add tasks: ✔/✘ changes propagate both ways (also check that `changes.list` reports the other account's files).
 
 If any ✘ appears, keep the full `drive` scope (the current default). Record the result in REPORT.md § "Google Drive".
+
+## 4a. The agent (proposal 0007)
+
+Needs the Worker and the web build deployed with this branch (`/agent-login.html`, `X-Strandbox-Client`), `pass-cli` logged in, `fnox`, and a Proton Pass vault (here `agents`).
+
+**Dedicated account** (a third Google account, `agent@…`, added as a test user):
+
+1. `cd python && uv run strandbox agent setup --pass-vault agents`: sign in with the **agent's** account on the page that opens, paste the token. ✔/✘ both items appear in Proton Pass; `~/.config/strandbox/fnox.toml` is written; answer `y` to register the MCP server if you use Claude Code.
+2. Alice invites `agent@…` to a list; then `fnox -c ~/.config/strandbox/fnox.toml exec -- uv run strandbox agent join "<folder link>"`. ✔/✘ Alice's Members screen says *Admitted automatically: agent@…* within about 5 s.
+3. `fnox -c ~/.config/strandbox/fnox.toml exec -- uv run strandbox-tasks --drive "<folder link>" add "From the agent"`: ✔/✘ the task shows in Alice's app.
+4. Rerun step 1: ✔/✘ everything is *reused*, nothing is asked.
+
+**Own account** (`--google-account own`, scope `drive.file`):
+
+5. `uv run strandbox agent setup --pass-vault agents-own --google-account own --fnox-file ~/.config/strandbox/fnox-own.toml`: sign in with **Alice's** account; ✔/✘ the consent screen only asks for files Strandbox uses (not the whole Drive); choose Alice's list folders in the Picker, plus one list **Bob created** and shared with her. ✔/✘ the CLI lists the lists it joined.
+6. In a list Alice created: Members → **Admit my agent**. ✔/✘ admitted; `strandbox-tasks --drive <link> list` (with `fnox-own.toml`) shows the tasks.
+
+| # | Question | How | Record |
+|---|---|---|---|
+| V6 | With `drive.file`, does picking a **folder** give the token access to the files **other accounts** created in it? (undocumented: the Picker docs only say picking grants access to the picked items) | step 5–6 on the list Bob created, and on Alice's list once Bob has written to it | ✔ the agent reads Bob's member document and log / ✘ the agent stops with "Google Drive does not give this agent the files other members wrote…" |
+| V7 | Is the popup `redirect_uri` of the agent page accepted (`postmessage`)? | step 1 | ✔, or `redirect_uri_mismatch` (then retry with `/agent-login.html?redirect_uri=origin`) |
+
+If V6 is ✘, own mode only works for lists whose files were all created by the user's own Strandbox (lists the user created, before anyone else writes): use the dedicated mode for shared lists.
 
 ## 4b. Offline check (proposal 0004)
 
@@ -139,4 +164,4 @@ Then repeat section 2 with Alice and Bob on two different computers, and run V5.
 
 ## What to send back
 
-The ✔/✘ of sections 2–4b (including 2b), the V1–V5 answers, the propagation time measured at step 12, and any message from the *Sync* tab's issue list or from the browser console (they never contain keys or task content).
+The ✔/✘ of sections 2–4b (including 2b and 4a), the V1–V7 answers, the propagation time measured at step 12, and any message from the *Sync* tab's issue list or from the browser console (they never contain keys or task content).

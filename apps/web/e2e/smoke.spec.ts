@@ -107,7 +107,8 @@ async function newIdentity(page: Page) {
 test("two Google accounts share a list: invite, open by link, admission by fingerprint, tasks both ways", async ({ browser }) => {
   const drive = new FakeDrive();
   drive.addAccount("alice@example.com");
-  drive.addAccount("bob@example.com");
+  // Drive hides Bob's address from other users: no attestation of his address, admission by fingerprint (FORMAT.md § 8.5)
+  drive.addAccount("bob@example.com", { emailVisible: false });
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
   await mockGoogle(ctxA, drive, "token-1");
@@ -167,12 +168,45 @@ test("two Google accounts share a list: invite, open by link, admission by finge
   await ctxB.close();
 });
 
+test("an invitee whose address Drive attests is admitted automatically, and the inviter is told", async ({ browser }) => {
+  const drive = new FakeDrive();
+  drive.addAccount("alice@example.com");
+  drive.addAccount("bob@example.com");
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  await mockGoogle(ctxA, drive, "token-1");
+  await mockGoogle(ctxB, drive, "token-2");
+  const alice = await ctxA.newPage();
+  const bob = await ctxB.newPage();
+  await withAuthenticator(alice, true);
+  await withAuthenticator(bob, true);
+  await newIdentity(alice);
+  await alice.getByLabel("List name").fill("Party");
+  await alice.getByRole("button", { name: "Create" }).click();
+  await alice.getByLabel("New task").fill("Balloons");
+  await alice.getByRole("button", { name: "Add" }).click();
+  await alice.getByRole("button", { name: "Members" }).click();
+  await alice.getByLabel("Email to invite").fill("bob@example.com");
+  await alice.getByRole("button", { name: "Invite" }).click();
+  await expect(alice.getByText(/Shared with bob@example.com/)).toBeVisible();
+  const folder = [...drive.files.values()].find((f) => f.name.startsWith("Strandbox – "));
+  if (!folder) throw new Error("no list folder");
+  await newIdentity(bob);
+  await bob.getByLabel("Folder link").fill(`https://drive.google.com/drive/folders/${folder.id}`);
+  await bob.getByRole("button", { name: "Open", exact: true }).click();
+  // no six words: Alice's client admits Bob at its next sync
+  await expect(alice.getByTestId("auto-admitted")).toContainText("Admitted automatically: bob@example.com", { timeout: 15_000 });
+  await expect(bob.getByRole("button", { name: "Balloons", exact: true })).toBeVisible({ timeout: 15_000 });
+  await ctxA.close();
+  await ctxB.close();
+});
+
 test("offline: the app loads with no network, shows the list from the local store, queues a task and flushes it once back online", async ({
   browser,
 }) => {
   const drive = new FakeDrive();
   drive.addAccount("alice@example.com");
-  drive.addAccount("bob@example.com");
+  drive.addAccount("bob@example.com", { emailVisible: false });
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
   await mockGoogle(ctxA, drive, "token-1");

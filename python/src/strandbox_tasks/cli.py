@@ -1,4 +1,8 @@
-"""strandbox-tasks: minimal agent CLI operating on a list stored in a local directory.
+"""strandbox-tasks: minimal agent CLI operating on a list stored in a local directory, or on Google Drive.
+
+`strandbox-tasks --drive <folder link or id> <command> …` works on a Drive list as the agent member set up with
+`strandbox agent init` / `strandbox login` (secrets from STRANDBOX_AGENT_KEY and STRANDBOX_GOOGLE_REFRESH, see
+strandbox_tasks.agent and docs/proposals/0007-python-agent.md). Otherwise:
 
 The agent "home" directory contains:
 - config.json   : {"storage", "provider", "account_id", "email"}
@@ -7,8 +11,10 @@ The agent "home" directory contains:
 The recovery phrase is read from $STRANDBOX_RECOVERY_PHRASE or from the --recovery-file file.
 """
 
+import contextlib
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -39,16 +45,38 @@ from strandbox.storage import (
 )
 from strandbox.ydoc import set_settings
 
+from . import agent as agent_mod
 from .api import TaskList
 from .doc import TASKS_APP
 
 StorageError = (StorageAccessError, StorageConflictError, StorageNotFoundError)
 
 app = typer.Typer(
-    pretty_exceptions_enable=False, help="Strandbox — task lists (format v2), offline POC", no_args_is_help=True
+    pretty_exceptions_enable=False,
+    help="Strandbox — task lists on a local or synced directory, or on Google Drive (--drive)",
+    no_args_is_help=True,
 )
 
-HomeOpt = Annotated[Path, typer.Option("--home", envvar="STRANDBOX_HOME", help="Agent home directory")]
+DRIVE_PREFIX = "gdrive:"
+
+
+@app.callback()
+def _root(
+    drive: Annotated[
+        str | None,
+        typer.Option(
+            "--drive",
+            help="Work on a Google Drive list (folder link or id) as the agent member; put it before the command",
+        ),
+    ] = None,
+) -> None:
+    if drive is not None:  # main() turns `--drive X cmd` into `cmd gdrive:X`; anything else is a misuse
+        raise typer.BadParameter("put --drive before the command: strandbox-tasks --drive <folder> <command> …")
+
+
+HomeOpt = Annotated[
+    Path | None, typer.Option("--home", envvar="STRANDBOX_HOME", help="Agent home directory (local storage)")
+]
 RecOpt = Annotated[
     Path | None,
     typer.Option("--recovery-file", envvar="STRANDBOX_RECOVERY_FILE", help="Recovery phrase file"),
@@ -62,7 +90,18 @@ def _write_secret(p: Path, data: str) -> None:
         f.write(data)
 
 
-def _load(home: Path, recovery_file: Path | None) -> tuple[LocalDirAdapter, Me]:
+def _need_home(home: Path | None) -> Path:
+    if home is None:
+        raise typer.BadParameter("--home (or STRANDBOX_HOME) is required for a local list")
+    return home
+
+
+def _is_drive(lst: Path | str) -> bool:
+    return str(lst).startswith(DRIVE_PREFIX)
+
+
+def _load(home: Path | None, recovery_file: Path | None) -> tuple[LocalDirAdapter, Me]:
+    home = _need_home(home)
     cfg = json.loads((home / "config.json").read_text())
     phrase = os.environ.get("STRANDBOX_RECOVERY_PHRASE")
     if phrase is None and recovery_file is not None:
@@ -98,7 +137,23 @@ def _store(home: Path, lst: Path) -> FileStore:
     return FileStore(home / "store" / list_id)
 
 
-def _open(home: Path, recovery_file: Path | None, lst: Path) -> ListEngine:
+# the agent's lock, held from the open of a Drive list until the command ends (released by main(), or by the next
+# open in the same process)
+_drive_lock = contextlib.ExitStack()
+
+
+def _open_drive(lst: Path | str) -> ListEngine:
+    """Drive list as the agent member, under the agent's lock (proposal 0007 § 1)."""
+    _drive_lock.close()
+    a = agent_mod.Agent.from_env()
+    _drive_lock.enter_context(a.lock())
+    return a.open(str(lst)[len(DRIVE_PREFIX) :])
+
+
+def _open(home: Path | None, recovery_file: Path | None, lst: Path) -> ListEngine:
+    if _is_drive(lst):
+        return _open_drive(lst)
+    home = _need_home(home)
     _check_home(home, lst)
     adapter, me = _load(home, recovery_file)
     # auto_upgrade: the owner's sync removes the email addresses of a v2 list from the folder (docs/proposals/0006)
@@ -135,6 +190,7 @@ def init(
     """Generates the identity, the dedicated device key and the recovery key."""
     if storage not in ("synced", "simulated"):
         raise typer.BadParameter("storage must be 'synced' or 'simulated'")
+    home = _need_home(home)
     home.mkdir(parents=True, exist_ok=True)
     if (home / "identity.enc").exists():
         raise typer.BadParameter("identity already exists")
@@ -173,6 +229,11 @@ def create(home: HomeOpt, lst: ListArg, name: Annotated[str, typer.Option()], re
 
     Synced storage: the directory may already exist (the folder you shared), but must not hold a list.
     """
+    if _is_drive(lst):
+        raise typer.BadParameter(
+            "create a Drive list in the web app, share it with the agent, then `strandbox agent join`"
+        )
+    home = _need_home(home)
     _check_home(home, lst)
     adapter, me = _load(home, recovery_file)
     adapter._base = lst.resolve().parent
@@ -293,6 +354,35 @@ def set_cmd(home: HomeOpt, lst: ListArg, task_id: str, field: str, value: str, r
 
 
 @app.command()
+def edit(
+    home: HomeOpt,
+    lst: ListArg,
+    task_id: str,
+    title: Annotated[str | None, typer.Option()] = None,
+    notes: Annotated[str | None, typer.Option()] = None,
+    due: Annotated[str | None, typer.Option(help="ISO date, or 'none' to clear")] = None,
+    priority: Annotated[int | None, typer.Option(min=0, max=3)] = None,
+    label: Annotated[list[str] | None, typer.Option(help="Replaces the labels (repeat the option)")] = None,
+    recovery_file: RecOpt = None,
+) -> None:
+    """Changes several fields of a task at once (one set operation per field)."""
+    fields: dict[str, Any] = {
+        k: v
+        for k, v in {"title": title, "notes": notes, "priority": priority, "labels": label}.items()
+        if v is not None
+    }
+    if due is not None:
+        fields["due"] = None if due.lower() == "none" else due
+    if not fields:
+        raise typer.BadParameter("nothing to change: give --title, --notes, --due, --priority or --label")
+    tl = TaskList(_open(home, recovery_file, lst))
+    if task_id not in tl.tasks(include_deleted=True):
+        raise ValueError(f"unknown task: {task_id}")
+    for k, v in fields.items():
+        tl.set(task_id, k, v)
+
+
+@app.command()
 def done(
     home: HomeOpt,
     lst: ListArg,
@@ -385,13 +475,48 @@ def leave(home: HomeOpt, lst: ListArg, recovery_file: RecOpt = None) -> None:
         typer.echo("You left the list. You can now remove the folder from your storage provider's app.")
 
 
+_NO_LIST = {"init", "whoami", "create"}
+
+
+def rewrite_drive_args(argv: list[str]) -> list[str]:
+    """`--drive X cmd args…` → `cmd gdrive:X args…` (the list argument of every list command)."""
+    out = list(argv)
+    for i, a in enumerate(out):
+        if a == "--drive" or a.startswith("--drive="):
+            value = a.split("=", 1)[1] if "=" in a else (out[i + 1] if i + 1 < len(out) else "")
+            del out[i : i + (1 if "=" in a else 2)]
+            if not value or i >= len(out) or out[i].startswith("-"):
+                raise typer.BadParameter("usage: strandbox-tasks --drive <folder link or id> <command> …")
+            if out[i] in _NO_LIST:
+                raise typer.BadParameter(f"{out[i]} does not work on a Drive list")
+            out.insert(i + 1, DRIVE_PREFIX + value)
+            return out
+        if not a.startswith("-"):
+            return out  # the command: a later --drive belongs to it (and is refused by the callback)
+    return out
+
+
 def main() -> None:
     """Console entry point: expected failures are printed as one line instead of a traceback."""
     try:
-        app()
-    except (ValueError, PermissionError, FileNotFoundError, *StorageError) as e:
+        args = rewrite_drive_args(sys.argv[1:])
+    except typer.BadParameter as e:
+        typer.echo(f"error: {e.message}", err=True)
+        raise SystemExit(2) from None
+    try:
+        app(args=args, prog_name="strandbox-tasks")
+    except (
+        ValueError,
+        PermissionError,
+        FileNotFoundError,
+        agent_mod.GoogleAuthError,
+        agent_mod.DriveApiError,
+        *StorageError,
+    ) as e:
         typer.echo(f"error: {e}", err=True)
         raise SystemExit(1) from None
+    finally:
+        _drive_lock.close()
 
 
 if __name__ == "__main__":

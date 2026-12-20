@@ -327,6 +327,7 @@ function Members({ session }: { session: ListSession }) {
   const iAmOwner = r?.owner === session.myId;
   const attested = session.adapter.capabilities.attestation;
   const emailOf = (id: string) => e.emailOf(id);
+  const myEmail = emailOf(session.myId);
   // invite, admission, removal, rotation, transfer and leave all need Google Drive (proposal 0004)
   const off = !session.canAct;
   const folderLink = `https://drive.google.com/drive/folders/${e.folder.id}`;
@@ -550,60 +551,97 @@ function Members({ session }: { session: ListSession }) {
         </p>
       </section>
 
+      {session.autoAdmitted.length > 0 && (
+        <section className="card" data-testid="auto-admitted">
+          {session.autoAdmitted.map((a) => (
+            <p key={a.memberId} className="ok small">
+              Admitted automatically: {a.email || a.memberId}
+            </p>
+          ))}
+        </section>
+      )}
       {(r?.pending.length ?? 0) > 0 && (
         <section className="card attention">
           <h3 className="section-title">
             <IconAlert />
             Waiting for admission
           </h3>
-          {!attested && (
+          {r?.pending.some((p) => p.reason === "fingerprint confirmation required") && (
             <p className="muted small">
-              Ask each person for the six words their Strandbox shows, through a channel you trust (call, in person), and type them here.
+              {attested ? "Google Drive does not show who wrote some of these. " : ""}Ask each person for the six words their Strandbox
+              shows, through a channel you trust (call, in person), and type them here.
             </p>
           )}
           <ul className="members">
-            {r?.pending.map((p) => (
-              <li key={p.memberId}>
-                <div className="person">
-                  <Avatar label={p.email || p.memberId} />
-                  <div>
-                    <strong>{p.email || p.memberId}</strong>
-                    <div className="muted small">
-                      {p.reason === "fingerprint confirmation required" || p.reason === "ok" ? p.memberId : p.reason}
+            {r?.pending.map((p) => {
+              const needsWords = p.reason === "fingerprint confirmation required";
+              // an agent running on my own Google account (proposal 0007): I vouch for it with an invitation for my address
+              const myAgent = p.reason === "no valid invitation for this email" && !!myEmail && lower(p.email) === lower(myEmail);
+              return (
+                <li key={p.memberId}>
+                  <div className="person">
+                    <Avatar label={p.email || p.memberId} />
+                    <div>
+                      <strong>{p.email || p.memberId}</strong>
+                      <div className="muted small">
+                        {myAgent ? `uses your Google account — ${p.memberId}` : needsWords || p.reason === "ok" ? p.memberId : p.reason}
+                      </div>
                     </div>
                   </div>
-                </div>
-                <form
-                  className="row"
-                  onSubmit={(ev) => {
-                    ev.preventDefault();
-                    void run(
-                      "Admitted.",
-                      () => session.run((x) => x.admit(p.memberId, attested ? undefined : (words[p.memberId] ?? ""))),
-                      `admit:${p.memberId}`,
-                    );
-                  }}
-                >
-                  {!attested && (
-                    <input
-                      value={words[p.memberId] ?? ""}
-                      onChange={(ev) => setWords({ ...words, [p.memberId]: ev.target.value })}
-                      placeholder="their six words"
-                      aria-label={`Six words of ${p.email}`}
-                      autoComplete="off"
-                    />
+                  {myAgent ? (
+                    <Button
+                      type="button"
+                      disabled={off || busy !== null}
+                      pending={busy === `admit:${p.memberId}`}
+                      pendingLabel="Admitting…"
+                      onClick={() =>
+                        void run(
+                          "Admitted.",
+                          () =>
+                            session.run(async (x) => {
+                              await x.invite(myEmail);
+                              await x.admit(p.memberId);
+                            }),
+                          `admit:${p.memberId}`,
+                        )
+                      }
+                    >
+                      Admit my agent
+                    </Button>
+                  ) : (
+                    <form
+                      className="row"
+                      onSubmit={(ev) => {
+                        ev.preventDefault();
+                        void run(
+                          "Admitted.",
+                          () => session.run((x) => x.admit(p.memberId, needsWords ? (words[p.memberId] ?? "") : undefined)),
+                          `admit:${p.memberId}`,
+                        );
+                      }}
+                    >
+                      {needsWords && (
+                        <input
+                          value={words[p.memberId] ?? ""}
+                          onChange={(ev) => setWords({ ...words, [p.memberId]: ev.target.value })}
+                          placeholder="their six words"
+                          aria-label={`Six words of ${p.email}`}
+                          autoComplete="off"
+                        />
+                      )}
+                      <Button
+                        type="submit"
+                        disabled={off || busy !== null || (needsWords && !(words[p.memberId] ?? "").trim())}
+                        pending={busy === `admit:${p.memberId}`}
+                        pendingLabel="Admitting…"
+                      >
+                        Admit
+                      </Button>
+                    </form>
                   )}
-                  <Button
-                    type="submit"
-                    disabled={off || busy !== null || (!attested && !(words[p.memberId] ?? "").trim())}
-                    pending={busy === `admit:${p.memberId}`}
-                    pendingLabel="Admitting…"
-                  >
-                    Admit
-                  </Button>
-                </form>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}

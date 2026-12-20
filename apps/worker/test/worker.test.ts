@@ -159,6 +159,37 @@ describe("Worker /api/google (proposal 0005)", () => {
     expect(g.calls).toHaveLength(0);
   });
 
+  it("lets a non-browser agent (no Origin, X-Strandbox-Client: agent) refresh, revoke and ask the status, not exchange a code", async () => {
+    const g = fakeGoogle(() => ({ status: 200, body: { access_token: "ya29.new", expires_in: 3599 } }));
+    const agent = (path: string, body: unknown, headers: Record<string, string> = {}) =>
+      new Request(`${ORIGIN}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Requested-With": "XmlHttpRequest", "X-Strandbox-Client": "agent", ...headers },
+        body: JSON.stringify(body),
+      });
+    const ok = await handleApi(agent("/api/google/refresh", { refresh_token: "1//refresh" }), env, g.f);
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ access_token: "ya29.new", expires_in: 3599 });
+    expect((await handleApi(agent("/api/google/status", {}), env, g.f)).status).toBe(200);
+    expect((await handleApi(agent("/api/google/revoke", { token: "1//refresh" }), env, g.f)).status).toBe(200);
+    // the code exchange stays browser-only
+    const token = await handleApi(agent("/api/google/token", { code: "c", redirect_uri: "postmessage" }), env, g.f);
+    expect(token.status).toBe(403);
+    expect(await token.json()).toEqual({ error: "origin_not_allowed" });
+    // still required: the refresh token, X-Requested-With, JSON; and the agent header only waives a missing Origin
+    expect((await handleApi(agent("/api/google/refresh", {}), env, g.f)).status).toBe(400);
+    expect((await handleApi(agent("/api/google/refresh", { refresh_token: "r" }, { "X-Requested-With": "" }), env, g.f)).status).toBe(403);
+    expect((await handleApi(agent("/api/google/refresh", { refresh_token: "r" }, { "Content-Type": "text/plain" }), env, g.f)).status).toBe(
+      415,
+    );
+    expect(
+      (await handleApi(agent("/api/google/refresh", { refresh_token: "r" }, { "X-Strandbox-Client": "other" }), env, g.f)).status,
+    ).toBe(403);
+    const forged = await handleApi(agent("/api/google/refresh", { refresh_token: "r" }, { Origin: "https://evil.example" }), env, g.f);
+    expect(forged.status).toBe(403);
+    expect(g.calls.map((c) => c.form.get("grant_type") ?? "revoke")).toEqual(["refresh_token", "revoke"]);
+  });
+
   it("maps an unreachable or garbled Google to 502 without details", async () => {
     const down = fakeGoogle(() => "throw");
     const r1 = await handleApi(req("/api/google/refresh", { refresh_token: "r" }), env, down.f);

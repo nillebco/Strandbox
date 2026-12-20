@@ -6,7 +6,8 @@
  *   the earliest created, then the smallest id; the others are reported as conflict copies (FORMAT.md § 10.4).
  * - Drive has no create-only write and no revision check (capability `createOnly: false`): create-only is emulated
  *   with a pre-generated id and a read-after-write check; `rev` is the content MD5, checked before each update.
- * - Attestation (`lastModifyingUser`) is off unless enabled: its visibility to other users is undocumented.
+ * - Attestation (`lastModifyingUser`) is on by default (FORMAT.md decision 43): `modifiedBy` carries the email only when
+ *   Drive shows it, and the kernel falls back to the fingerprint for a file whose writer's email is hidden.
  *
  * Endpoints: https://developers.google.com/workspace/drive/api/reference/rest/v3 (files, permissions, changes, about).
  */
@@ -55,7 +56,7 @@ interface Permission {
 }
 
 export interface GDriveOptions extends HttpOptions {
-  /** Trust `lastModifyingUser` as the author attestation (default false: to verify, see proposal 0003). */
+  /** Trust `lastModifyingUser` as the author attestation (default true, FORMAT.md decision 43; false = fingerprints only). */
   attestation?: boolean;
   /** Drive folder name for a new list; the list name itself is encrypted (default: "Strandbox list"). */
   folderName?: (listName: string) => string;
@@ -111,7 +112,7 @@ export class GDriveAdapter implements StorageAdapter {
 
   constructor(private readonly o: GDriveOptions) {
     this.http = new DriveHttp(o);
-    this.capabilities = { attestation: o.attestation ?? false, accessList: true, createOnly: false };
+    this.capabilities = { attestation: o.attestation ?? true, accessList: true, createOnly: false };
   }
 
   // ------------------------------------------------------------------ account and folders
