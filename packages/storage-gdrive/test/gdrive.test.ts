@@ -1,9 +1,9 @@
-import { CREATE_ONLY, ListEngine, StorageConflictError, StorageExistsError, StorageNotFoundError } from "@strandbox/core";
+import { CREATE_ONLY, ListEngine, MemoryStore, StorageConflictError, StorageExistsError, StorageNotFoundError } from "@strandbox/core";
 import { fingerprint, generateDevice, generateIdentity, utf8 } from "@strandbox/crypto";
 import { createTask, listTasks, setDone, TASKS_APP } from "@strandbox/tasks";
 import { describe, expect, it } from "vitest";
 import { type FakeAccount, FakeDrive } from "../src/fake.js";
-import { GDriveAdapter, type GDriveOptions } from "../src/index.js";
+import { DriveOfflineError, GDriveAdapter, type GDriveOptions } from "../src/index.js";
 
 const noSleep: number[] = [];
 function adapterFor(drive: FakeDrive, acct: FakeAccount, opts: Partial<GDriveOptions> = {}) {
@@ -205,6 +205,27 @@ describe("HTTP behaviour", () => {
     expect(d.calls.length - before).toBe(1);
   });
 
+  it("fails fast with DriveOfflineError while offline: no request, no backoff on network failures", async () => {
+    const d = new FakeDrive();
+    const alice = d.addAccount("alice@example.com");
+    let offline = true;
+    const sleeps: number[] = [];
+    let fetches = 0;
+    const A = adapterFor(d, alice, {
+      isOffline: () => offline,
+      sleep: async (ms) => void sleeps.push(ms),
+      fetch: async (url, init) => {
+        fetches++;
+        if (offline) throw new TypeError("Failed to fetch");
+        return d.fetch(url, init);
+      },
+    });
+    await expect(A.account()).rejects.toBeInstanceOf(DriveOfflineError);
+    expect({ fetches, sleeps: sleeps.length }).toEqual({ fetches: 0, sleeps: 0 });
+    offline = false;
+    expect((await A.account()).email).toBe("alice@example.com");
+  });
+
   it("never puts the token in an error message", async () => {
     const d = new FakeDrive();
     const alice = d.addAccount("alice@example.com");
@@ -392,6 +413,34 @@ describe("request budget (each Drive call costs a round trip in the browser)", (
       created: true,
       written: true,
       reopened: true,
+    });
+  });
+
+  it("offline-first: the list opens from the local store with no call, writes cost nothing until the flush", async () => {
+    const d = new FakeDrive();
+    const alice = d.addAccount("alice@example.com");
+    const me = { identity: await generateIdentity(), device: generateDevice() };
+    const opts = { store: new MemoryStore(), deferWrites: true };
+    const c0 = d.calls.length;
+    const L = await ListEngine.create(adapterFor(d, alice), me, TASKS_APP, "L", opts);
+    const created = d.calls.length - c0;
+    const c1 = d.calls.length;
+    await L.transact((doc) => {
+      createTask(doc, { title: "Milk" });
+    });
+    expect(d.calls.length).toBe(c1);
+    expect(await L.flush()).toBe(2); // the settings line written at creation, and the task
+    const flushed = d.calls.length - c1;
+    const c2 = d.calls.length;
+    const O = await ListEngine.openLocal(adapterFor(d, alice), L.folder, me, TASKS_APP, opts);
+    expect(d.calls.length).toBe(c2);
+    expect(O && listTasks(O.doc).map((t) => t.title)).toEqual(["Milk"]);
+    await O?.sync();
+    const synced = d.calls.length - c2;
+    expect({ created, flushed, synced }).toEqual({
+      created: Math.min(created, 18),
+      flushed: Math.min(flushed, 3),
+      synced: Math.min(synced, 6),
     });
   });
 });

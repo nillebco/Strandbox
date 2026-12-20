@@ -64,6 +64,7 @@ import {
   type LocalStore,
   MemoryStore,
   type StorageAdapter,
+  StorageConflictError,
   StorageExistsError,
 } from "./storage.js";
 import { type AppSpec, captureUpdate, checkAppSpec, docState, REMOTE, setSettings } from "./ydoc.js";
@@ -106,8 +107,15 @@ export interface SyncReport {
 }
 export interface EngineOptions {
   now?: () => string;
-  /** Local persistence of the raw signed lines; in-memory by default. */
+  /** Local persistence of the raw signed lines (and, since proposal 0004, of the last known folder); in-memory by default. */
   store?: LocalStore;
+  /**
+   * Offline-first (docs/proposals/0004): log lines are signed, appended to the local copy and applied to the document
+   * at once, and uploaded by `flush()` (also run by `sync()`). Default false: every write is uploaded immediately.
+   */
+  deferWrites?: boolean;
+  /** Maximum number of concurrent downloads during a sync (default 6). */
+  concurrency?: number;
 }
 interface FileView {
   path: string;
@@ -129,7 +137,27 @@ const cat = (a: Uint8Array, b: Uint8Array) => {
 const startsWith = (a: Uint8Array, prefix: Uint8Array) => a.length >= prefix.length && prefix.every((x, i) => a[i] === x);
 const RE_FILE = /^(log|membership)\/(d_[a-z2-7]+)\.jsonl$/;
 const RE_KEY = /^keys\/(e_[a-z2-7]{32})\/(k_[a-z2-7]{16})\/([a-z2-7]+)\.age$/;
+const RE_MEMBER = /^members\/[a-z2-7]+\.json$/;
 const EMPTY = new Uint8Array(0);
+const NL = 10;
+const countLines = (b: Uint8Array) => b.reduce((n, x) => (x === NL ? n + 1 : n), 0);
+
+/** Runs `fn` on every item with at most `n` calls in flight. */
+async function pool<T>(items: T[], n: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) await fn(items[next++] as T);
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, n), items.length) }, worker));
+}
+
+/** Local store keys (client-private, not part of the format; proposal 0004). */
+const K_MANIFEST = "cache/list.json";
+const K_LISTING = "cache/listing";
+interface CachedListing {
+  listing: FileMeta[];
+  conflicts: string[];
+}
 
 export class ListEngine {
   private _doc = new Y.Doc();
@@ -139,8 +167,18 @@ export class ListEngine {
   private readonly now: () => string;
   private members = new Map<string, { doc: MemberDoc; meta: FileMeta }>();
   private listing: FileMeta[] = [];
+  private conflicts: string[] = [];
   private paths = new Set<string>();
-  private remote = new Map<string, { rev: string; bytes: Uint8Array }>();
+  /** Last known storage content of member documents, log and membership files and own key files, by rev. */
+  private files = new Map<string, { rev: string; bytes: Uint8Array }>();
+  /** Own files: bytes of the local copy known to be on the storage (proposal 0004). */
+  private acked = new Map<string, number>();
+  /** Own files found truncated, diverged or missing: the next flush rewrites them (FORMAT.md § 10.3). */
+  private repairDue = new Set<string>();
+  private readonly deferWrites: boolean;
+  private readonly concurrency: number;
+  /** Serializes the local critical sections (reconciliation, recomputation, appends); network calls run outside. */
+  private tail: Promise<unknown> = Promise.resolve();
   /** Effective content of each log/membership file after reconciliation with the local copy. */
   private eff = new Map<string, Uint8Array>();
   private views = new Map<string, FileView>();
@@ -162,6 +200,8 @@ export class ListEngine {
     checkAppSpec(app);
     this.store = opts.store ?? new MemoryStore();
     this.now = opts.now ?? isoNow;
+    this.deferWrites = opts.deferWrites ?? false;
+    this.concurrency = opts.concurrency ?? 6;
     if (!adapter.capabilities.accessList) this.accessWarnings = null;
   }
 
@@ -195,16 +235,27 @@ export class ListEngine {
     const genesis = genesisEpochId(listId);
     const key = generateListKey();
     e.manifest = buildManifest(me.identity, listId, e.now(), name, key, app);
-    await adapter.write(folder, "list.json", enc(e.manifest), CREATE_ONLY);
-    await e.writeOwnMemberDoc();
-    await adapter.write(
-      folder,
-      `keys/${genesis}/${keyId(key)}/${me.identity.memberId}.age`,
-      await wrapEpochKey(me.identity, me.identity, listId, genesis, key),
-      CREATE_ONLY,
-    );
+    const manifestBytes = enc(e.manifest);
+    const keyPath = `keys/${genesis}/${keyId(key)}/${me.identity.memberId}.age`;
+    const keyBytes = await wrapEpochKey(me.identity, me.identity, listId, genesis, key);
+    await e.store.put(K_MANIFEST, manifestBytes);
+    // the folder is new and known to nobody else: the three files are independent, and the listing is what we wrote
+    const [manifestMeta, memberMeta, keyMeta] = await Promise.all([
+      adapter.write(folder, "list.json", manifestBytes, CREATE_ONLY),
+      e.writeOwnMemberDoc(),
+      adapter.write(folder, keyPath, keyBytes, CREATE_ONLY).then(async (m) => {
+        await e.cacheFile(keyPath, m.rev, keyBytes);
+        return m;
+      }),
+    ]);
     e.keys.set(genesis, new Map([[keyId(key), key]]));
-    await e.sync();
+    await e.exclusive(() =>
+      e.apply(
+        [manifestMeta, memberMeta, keyMeta].map((m) => e.asListed(m)),
+        [],
+      ),
+    );
+    await e.saveListing();
     await e.transact((d) => setSettings(d, { name, ntfy_server: DEFAULT_NTFY, ntfy_topic: newNtfyTopic(), epoch: genesis }));
     return e;
   }
@@ -212,20 +263,53 @@ export class ListEngine {
   /**
    * Opens an existing v2 list (member or invitee). The invitee writes its members/<id>.json if missing.
    * Refuses (UnsupportedAppError), before any write, if the list's application or schema is not `app`'s.
+   * Files already in the local store with an unchanged rev are not downloaded again.
    */
   static async open(adapter: StorageAdapter, folder: FolderRef, me: Me, app: AppSpec, opts: EngineOptions = {}): Promise<ListEngine> {
     const e = new ListEngine(adapter, folder, me, app, opts);
-    e.manifest = parseManifest(JSON.parse(fromUtf8(await adapter.read({ folder, path: "list.json" }))));
+    let manifestBytes = await e.store.get(K_MANIFEST); // list.json is write-once and verified at every sync
+    if (!manifestBytes) manifestBytes = await adapter.read({ folder, path: "list.json" });
+    e.manifest = parseManifest(JSON.parse(fromUtf8(manifestBytes)));
     assertAppSupported(e.manifest, app);
+    await e.store.put(K_MANIFEST, manifestBytes);
+    await e.loadCache();
     await e.sync();
-    if (!e.members.get(e.myId)?.doc.devices.some((d) => d.device_id === me.device.deviceId)) {
+    if (!e.hasOwnDevice()) {
       await e.writeOwnMemberDoc();
       await e.sync();
     }
     return e;
   }
 
-  private async writeOwnMemberDoc(): Promise<void> {
+  /**
+   * Opens a list from the local store only, without a single adapter call (proposal 0004): last known listing,
+   * cached files and the local copy, pending own lines included. Returns null if this device holds no complete
+   * local copy of the list (never opened here, or not yet a device of the member). Call `sync()` later.
+   */
+  static async openLocal(
+    adapter: StorageAdapter,
+    folder: FolderRef,
+    me: Me,
+    app: AppSpec,
+    opts: EngineOptions = {},
+  ): Promise<ListEngine | null> {
+    const e = new ListEngine(adapter, folder, me, app, opts);
+    const manifestBytes = await e.store.get(K_MANIFEST);
+    if (!manifestBytes) return null;
+    e.manifest = parseManifest(JSON.parse(fromUtf8(manifestBytes)));
+    assertAppSupported(e.manifest, app);
+    const cached = await e.loadCache();
+    if (!cached) return null;
+    await e.exclusive(() => e.apply(cached.listing, cached.conflicts));
+    return e.hasOwnDevice() ? e : null;
+  }
+
+  private hasOwnDevice(): boolean {
+    return this.members.get(this.myId)?.doc.devices.some((d) => d.device_id === this.me.device.deviceId) ?? false;
+  }
+
+  /** Writes members/<me>.json (adding this device); returns its listing entry. */
+  private async writeOwnMemberDoc(): Promise<FileMeta> {
     const acct = await this.adapter.account();
     const existing = this.members.get(this.myId);
     const accounts: MemberAccount[] = [
@@ -235,60 +319,155 @@ export class ListEngine {
     const devices = existing ? [...existing.doc.devices] : [];
     if (!devices.some((d) => d.device_id === this.me.device.deviceId)) devices.push(deviceEntry(this.me.device, this.now()));
     const doc = buildMemberDoc(this.me.identity, accounts, devices);
-    await this.adapter.write(this.folder, `members/${this.myId}.json`, enc(doc), existing ? { ifRev: existing.meta.rev } : CREATE_ONLY);
+    const path = `members/${this.myId}.json`;
+    const bytes = enc(doc);
+    const meta = await this.adapter.write(this.folder, path, bytes, existing ? { ifRev: existing.meta.rev } : CREATE_ONLY);
+    await this.cacheFile(path, meta.rev, bytes);
+    return meta;
+  }
+
+  // ------------------------------------------------------------------ local cache (proposal 0004)
+
+  /** Serializes `fn` with the other local critical sections. */
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.tail.then(fn);
+    this.tail = run.catch(() => undefined);
+    return run;
+  }
+
+  private async cacheFile(path: string, rev: string, bytes: Uint8Array): Promise<void> {
+    this.files.set(path, { rev, bytes });
+    await this.store.put(`fc/${path}`, cat(utf8(`${rev}\n`), bytes));
+  }
+
+  /** A write result as a listing entry (modifiedBy only where the storage attests it). */
+  private asListed(m: FileMeta): FileMeta {
+    return this.adapter.capabilities.attestation ? m : { path: m.path, rev: m.rev, size: m.size };
+  }
+
+  /** Records a file this client just wrote in the cached listing. */
+  private async noteWritten(m: FileMeta): Promise<void> {
+    const entry = this.asListed(m);
+    this.listing = [...this.listing.filter((x) => x.path !== m.path), entry].sort((a, b) => (a.path < b.path ? -1 : 1));
+    this.paths.add(m.path);
+    await this.saveListing();
+  }
+
+  private async saveListing(): Promise<void> {
+    await this.store.put(K_LISTING, utf8(JSON.stringify({ listing: this.listing, conflicts: this.conflicts } satisfies CachedListing)));
+  }
+
+  /** Loads the cached listing and the cached files it names; null if anything is missing. */
+  private async loadCache(): Promise<CachedListing | null> {
+    const raw = await this.store.get(K_LISTING);
+    if (!raw) return null;
+    const cached = JSON.parse(fromUtf8(raw)) as CachedListing;
+    let complete = true;
+    for (const m of cached.listing) {
+      if (!this.wanted(m.path)) continue;
+      const b = await this.store.get(`fc/${m.path}`);
+      const nl = b ? b.indexOf(NL) : -1;
+      if (!b || nl < 0 || fromUtf8(b.subarray(0, nl)) !== m.rev) {
+        complete = false;
+        continue;
+      }
+      this.files.set(m.path, { rev: m.rev, bytes: b.slice(nl + 1) });
+    }
+    return complete ? cached : null;
+  }
+
+  /** Files the engine downloads: member documents, log and membership files, key files addressed to this member. */
+  private wanted(path: string): boolean {
+    return RE_MEMBER.test(path) || RE_FILE.test(path) || RE_KEY.exec(path)?.[3] === this.myId;
+  }
+
+  private async ackedOf(path: string): Promise<number | undefined> {
+    if (!this.acked.has(path)) {
+      const b = await this.store.get(`acked/${path}`);
+      if (b) this.acked.set(path, Number(fromUtf8(b)));
+    }
+    return this.acked.get(path);
+  }
+  private async setAcked(path: string, n: number): Promise<void> {
+    if (this.acked.get(path) === n) return;
+    this.acked.set(path, n);
+    await this.store.put(`acked/${path}`, utf8(String(n)));
+  }
+
+  /** Number of own lines (log and membership) not known to be on the storage yet. */
+  pendingLines(): number {
+    let n = 0;
+    for (const kind of ["log", "membership"] as const) {
+      const path = this.ownPath(kind);
+      const l = this.eff.get(path) ?? EMPTY;
+      n += countLines(l.subarray(Math.min(l.length, this.acked.get(path) ?? l.length)));
+    }
+    return n;
   }
 
   // ------------------------------------------------------------------ sync
 
-  /** Reads the folder, reconciles it with the local copy (repairing own files) and recomputes everything. */
+  /**
+   * Reads the folder (changed files only, in parallel), reconciles it with the local copy, recomputes everything,
+   * then flushes own files: pending lines and repairs (FORMAT.md § 10.3).
+   */
   async sync(): Promise<SyncReport> {
-    await this.fetch();
-    await this.recompute();
+    const snap = await this.download();
+    await this.exclusive(() => this.apply(snap.listing, snap.conflicts));
+    await this.flush();
     return this.report();
   }
 
-  private async fetch(): Promise<void> {
-    this.listing = await this.adapter.list(this.folder, "");
-    this.paths = new Set(this.listing.map((m) => m.path));
-    await this.loadMembers();
+  /** Network part of a sync: the listing, and every wanted file whose rev changed. Touches only the file cache. */
+  private async download(): Promise<CachedListing> {
+    const listing = await this.adapter.list(this.folder, "");
+    // § 10.4: conflict copies left by a sync client are reported and otherwise ignored
+    const conflicts = ((await this.adapter.conflictCopies?.(this.folder)) ?? []).sort();
+    const changed = listing.filter((m) => this.wanted(m.path) && this.files.get(m.path)?.rev !== m.rev);
+    await pool(changed, this.concurrency, async (m) => {
+      await this.cacheFile(m.path, m.rev, await this.adapter.read({ folder: this.folder, path: m.path }));
+    });
+    return { listing, conflicts };
+  }
+
+  /** Local part of a sync (under the lock): members, manifest check, reconciliation with the local copy, recomputation. */
+  private async apply(listing: FileMeta[], conflicts: string[]): Promise<void> {
+    this.listing = listing;
+    this.conflicts = conflicts;
+    this.paths = new Set(listing.map((m) => m.path));
+    this.loadMembers();
     const creator = this.members.get(this.manifest.creator);
     if (!creator) throw new Error("list.json: creator's member document not found");
     if (!verifyManifest(this.manifest, fromB64(creator.doc.ed25519_pub))) throw new Error("list.json: invalid signature");
 
-    const byPath = new Map(this.listing.map((m) => [m.path, m]));
+    const listed = new Set(listing.map((m) => m.path).filter((p) => RE_FILE.test(p)));
     const local = (await this.store.keys("raw/")).map((k) => k.slice(4));
-    const all = [...new Set([...this.listing.map((m) => m.path).filter((p) => RE_FILE.test(p)), ...local])].sort();
-    this.fetchIssues = [];
+    const all = [...new Set([...listed, ...local])].sort();
+    this.fetchIssues = conflicts.map((path) => ({ path, reason: "conflict copy" }));
     this.repaired = [];
-    // § 10.4: conflict copies left by a sync client are reported and otherwise ignored
-    for (const path of ((await this.adapter.conflictCopies?.(this.folder)) ?? []).sort())
-      this.fetchIssues.push({ path, reason: "conflict copy" });
+    this.repairDue.clear();
     for (const path of all) {
-      const meta = byPath.get(path);
-      let r: Uint8Array | null = null;
-      if (meta) {
-        const c = this.remote.get(path);
-        r = c?.rev === meta.rev ? c.bytes : await this.adapter.read({ folder: this.folder, path });
-        this.remote.set(path, { rev: meta.rev, bytes: r });
-      } else this.remote.delete(path);
+      if (!listed.has(path)) this.files.delete(path);
+      const r = listed.has(path) ? (this.files.get(path)?.bytes ?? null) : null;
       const l = (await this.store.get(`raw/${path}`)) ?? EMPTY;
+      const own = (RE_FILE.exec(path) as RegExpExecArray)[2] === this.me.device.deviceId;
+      // own files: lines beyond what the storage is known to hold are pending, not truncated (proposal 0004)
+      const acked = own ? ((await this.ackedOf(path)) ?? l.length) : l.length;
       let reason: string | null = null;
-      if (r === null) reason = l.length ? "file missing" : null;
-      else if (!startsWith(r, l)) reason = startsWith(l, r) ? "file truncated" : "chain diverged";
-      if (reason === null) {
-        this.eff.set(path, r ?? EMPTY);
-        continue;
-      }
+      if (r === null) reason = l.length && acked > 0 ? "file missing" : null;
+      else if (startsWith(r, l)) {
+        if (own) await this.setAcked(path, r.length);
+      } else if (startsWith(l, r)) {
+        if (r.length < acked) reason = "file truncated";
+        else if (own) await this.setAcked(path, r.length);
+      } else reason = "chain diverged";
+      this.eff.set(path, r !== null && startsWith(r, l) ? r : l);
+      if (reason === null) continue;
       this.fetchIssues.push({ path, reason });
-      this.eff.set(path, l);
-      if ((RE_FILE.exec(path) as RegExpExecArray)[2] === this.me.device.deviceId) {
-        // § 10.3: the owner rewrites its own file from its local copy.
-        const w = await this.adapter.write(this.folder, path, l, meta ? { ifRev: meta.rev } : CREATE_ONLY);
-        this.remote.set(path, { rev: w.rev, bytes: l });
-        this.paths.add(path);
-        this.repaired.push(path);
-      }
+      if (own) this.repairDue.add(path); // § 10.3: the owner rewrites its own file from its local copy (at the flush)
     }
+    await this.saveListing();
+    await this.recompute();
   }
 
   private badMembers = new Map<string, { rev: string; reason: string }>();
@@ -296,14 +475,16 @@ export class ListEngine {
     return [...this.badMembers].map(([path, b]) => ({ path, reason: b.reason }));
   }
 
-  private async loadMembers() {
+  private loadMembers() {
     const seen = new Set<string>();
-    for (const meta of this.listing.filter((m) => /^members\/[a-z2-7]+\.json$/.test(m.path))) {
+    for (const meta of this.listing.filter((m) => RE_MEMBER.test(m.path))) {
       const id = meta.path.slice(8, -5);
       seen.add(meta.path);
       if (this.members.get(id)?.meta.rev === meta.rev || this.badMembers.get(meta.path)?.rev === meta.rev) continue;
+      const cached = this.files.get(meta.path);
+      if (cached?.rev !== meta.rev) continue; // not downloaded (cannot happen after download())
       try {
-        const doc = validateMemberDoc(JSON.parse(fromUtf8(await this.adapter.read({ folder: this.folder, path: meta.path }))), id);
+        const doc = validateMemberDoc(JSON.parse(fromUtf8(cached.bytes)), id);
         this.members.set(id, { doc, meta });
         this.badMembers.delete(meta.path);
       } catch (e) {
@@ -313,6 +494,53 @@ export class ListEngine {
     }
     for (const id of [...this.members.keys()]) if (!seen.has(`members/${id}.json`)) this.members.delete(id);
     for (const path of [...this.badMembers.keys()]) if (!seen.has(path)) this.badMembers.delete(path);
+  }
+
+  // ------------------------------------------------------------------ flush (proposal 0004)
+
+  /**
+   * Uploads own lines the storage does not hold yet, and rewrites own files found truncated, diverged or missing.
+   * Idempotent: each file is uploaded whole, with the revision check against its last known rev; on a conflict the
+   * file is read again and nothing is uploaded if it already holds the local copy. Returns the number of lines that
+   * reached the storage. With `deferWrites`, runs `maintain()` first when there is something to write.
+   */
+  async flush(): Promise<number> {
+    if (this.deferWrites && this.ms.members.has(this.myId) && (this.pendingLines() > 0 || !this.ms.current)) await this.maintain();
+    let n = 0;
+    for (const kind of ["membership", "log"] as const) n += await this.flushFile(this.ownPath(kind));
+    return n;
+  }
+
+  private async flushFile(path: string): Promise<number> {
+    const l = (await this.store.get(`raw/${path}`)) ?? EMPTY;
+    const known = this.files.get(path);
+    // nothing to upload when the storage already holds the whole local copy (extra remote lines, valid or not, are
+    // the sync's business: adopted, or reported and ignored)
+    if (!l.length || (known && startsWith(known.bytes, l))) return 0;
+    let before = known?.bytes ?? EMPTY;
+    let meta: FileMeta;
+    try {
+      meta = await this.adapter.write(this.folder, path, l, known ? { ifRev: known.rev } : CREATE_ONLY);
+    } catch (e) {
+      if (!(e instanceof StorageConflictError)) throw e;
+      // our view of the file is stale: typically an earlier upload landed but its response was lost
+      const fresh = (await this.adapter.list(this.folder, path.split("/")[0] as string)).find((m) => m.path === path);
+      const r = fresh ? await this.adapter.read({ folder: this.folder, path }) : null;
+      if (fresh && r && startsWith(r, l)) {
+        await this.cacheFile(path, fresh.rev, r);
+        await this.noteWritten(fresh);
+        await this.setAcked(path, l.length);
+        this.repairDue.delete(path);
+        return 0;
+      }
+      before = r && startsWith(l, r) ? r : EMPTY;
+      meta = await this.adapter.write(this.folder, path, l, fresh ? { ifRev: fresh.rev } : CREATE_ONLY);
+    }
+    await this.cacheFile(path, meta.rev, l);
+    await this.noteWritten(meta);
+    await this.setAcked(path, Math.max(l.length, this.acked.get(path) ?? 0));
+    if (this.repairDue.delete(path)) this.repaired.push(path);
+    return countLines(l) - (startsWith(l, before) ? countLines(before) : 0);
   }
 
   private deviceOwner(deviceId: string): { memberId: string; pub: Uint8Array } | null {
@@ -445,17 +673,13 @@ export class ListEngine {
       if (!m || m[3] !== this.myId || this.badKeyFiles.has(path)) continue;
       const [, epoch, kid] = m as unknown as [string, string, string];
       const node = this.ms.nodes.get(epoch);
-      if (!node || this.keys.get(epoch)?.has(kid)) continue;
+      const file = this.files.get(path); // downloaded by download(); never read here, so that this works offline
+      if (!node || !file || this.keys.get(epoch)?.has(kid)) continue;
       try {
-        const { key, by } = await unwrapEpochKey(
-          this.me.identity,
-          await this.adapter.read({ folder: this.folder, path }),
-          { listId: this.listId, epoch, kid },
-          (id) => {
-            const d = this.members.get(id);
-            return d ? fromB64(d.doc.ed25519_pub) : null;
-          },
-        );
+        const { key, by } = await unwrapEpochKey(this.me.identity, file.bytes, { listId: this.listId, epoch, kid }, (id) => {
+          const d = this.members.get(id);
+          return d ? fromB64(d.doc.ed25519_pub) : null;
+        });
         if (!this.ms.admitted.has(by) || node.excluded.has(by)) continue; // the wrapper may be admitted by entries not read yet
         this.keys.set(epoch, new Map([...(this.keys.get(epoch) ?? []), [kid, key]]));
       } catch {
@@ -464,7 +688,8 @@ export class ListEngine {
     }
   }
 
-  private report(): SyncReport {
+  /** The report of the current state, without syncing. */
+  report(): SyncReport {
     const pending: PendingMember[] = [];
     for (const id of [...this.members.keys()].sort())
       if (!this.ms.members.has(id) && !this.ms.gone.has(id)) {
@@ -509,19 +734,26 @@ export class ListEngine {
     return h;
   }
 
-  /** Appends lines built from the current head of an own file, then recomputes. Returns the raw lines. */
+  /**
+   * Appends lines built from the current head of an own file to the local copy, then recomputes; uploads them at
+   * once unless writes are deferred (membership entries are always uploaded at once). Returns the raw lines.
+   * If the upload fails the lines stay in the local copy and the next flush uploads them (proposal 0004).
+   */
   private async append(kind: "log" | "membership", build: (seq: number, prev: string) => string[]): Promise<string[]> {
     const path = this.ownPath(kind);
-    const v = this.views.get(path);
-    const last = v?.lines.at(-1);
-    const raws = build((last?.line.seq ?? 0) + 1, last?.hash ?? genesisPrev(kind, this.listId, this.me.device.deviceId));
-    const bytes = cat(v?.bytes ?? EMPTY, utf8(raws.map((r) => `${r}\n`).join("")));
-    const rev = this.remote.get(path)?.rev;
-    const meta = await this.adapter.write(this.folder, path, bytes, rev ? { ifRev: rev } : CREATE_ONLY);
-    this.remote.set(path, { rev: meta.rev, bytes });
-    this.paths.add(path);
-    this.eff.set(path, bytes);
-    await this.recompute();
+    const raws = await this.exclusive(async () => {
+      const v = this.views.get(path);
+      const last = v?.lines.at(-1);
+      const out = build((last?.line.seq ?? 0) + 1, last?.hash ?? genesisPrev(kind, this.listId, this.me.device.deviceId));
+      const base = v?.bytes ?? EMPTY;
+      const bytes = cat(base, utf8(out.map((r) => `${r}\n`).join("")));
+      if ((await this.ackedOf(path)) === undefined) await this.setAcked(path, this.files.get(path)?.bytes.length ?? 0);
+      await this.store.put(`raw/${path}`, bytes);
+      this.eff.set(path, bytes);
+      await this.recompute();
+      return out;
+    });
+    if (!this.deferWrites || kind === "membership") await this.flushFile(path);
     return raws;
   }
 
@@ -539,12 +771,10 @@ export class ListEngine {
       const m = this.members.get(id);
       if (!m || this.paths.has(path)) continue;
       try {
-        await this.adapter.write(
-          this.folder,
-          path,
-          await wrapEpochKey(this.me.identity, { memberId: id, ageRecipient: m.doc.age_recipient }, this.listId, epoch, key),
-          CREATE_ONLY,
-        );
+        const bytes = await wrapEpochKey(this.me.identity, { memberId: id, ageRecipient: m.doc.age_recipient }, this.listId, epoch, key);
+        const meta = await this.adapter.write(this.folder, path, bytes, CREATE_ONLY);
+        if (id === this.myId) await this.cacheFile(path, meta.rev, bytes);
+        await this.noteWritten(meta);
       } catch (e) {
         if (!(e instanceof StorageExistsError)) throw e; // same path = same key: already done
       }
@@ -692,7 +922,7 @@ export class ListEngine {
     const raw = await this.appendMembership(cur.id, { op: "rotate", gen: this.gen, cutoff });
     const epoch = rotateEpochId(this.listId, cur.id, hashLine(raw));
     await this.publishKey(epoch, generateListKey(), this.ms.members);
-    await this.recompute();
+    await this.exclusive(() => this.recompute());
     const node = this.node(epoch);
     if (node && this.ms.current === epoch) await this.commit(node, (d) => setSettings(d, { ntfy_topic: newNtfyTopic(), epoch }));
     return epoch;
@@ -735,7 +965,13 @@ export class ListEngine {
 
   /** Applies `fn` to the document; writes a log line (preceded by a checkpoint when due) if the transaction is not empty. */
   async transact(fn: (doc: Y.Doc) => void): Promise<boolean> {
-    return this.commit(await this.requireCurrent(), fn);
+    if (!this.deferWrites) return this.commit(await this.requireCurrent(), fn);
+    // deferred: no network here; maintain() runs at the next flush (proposal 0004)
+    if (!this.ms.members.has(this.myId)) throw new Error("you are not an active member of this list");
+    const cur = this.node(this.ms.current);
+    // § 8.4: with several heads, a merge entry must be written before anything else
+    if (!cur) throw new Error("a merge is pending: connect to the storage to write");
+    return this.commit(cur, fn);
   }
 
   private async commit(cur: EpochNode, fn: (doc: Y.Doc) => void): Promise<boolean> {

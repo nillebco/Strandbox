@@ -1,13 +1,13 @@
 # Strandbox POC report — milestones J0, J1 and J4 (Google Drive, first web app)
 
-Last updated: 2026-12-20 (Google Drive adapter and web app). Scope: J0 and J1 offline; J4 (Google Drive) and a first web app, tested against a fake Drive only. **Milestone order changed: J4 (Google Drive) now comes before J2 (Dropbox)**, because the first real two-person test uses two Google accounts on <https://strandbox.app>. Dropbox, ntfy and the MCP server are still out of scope.
+Last updated: 2026-12-20 (offline-first web client, proposal 0004). Scope: J0 and J1 offline; J4 (Google Drive) and a first web app, tested against a fake Drive only. **Milestone order changed: J4 (Google Drive) now comes before J2 (Dropbox)**, because the first real two-person test uses two Google accounts on <https://strandbox.app>. Dropbox, ntfy and the MCP server are still out of scope.
 
 ## Summary
 
 | | Result |
 |---|---|
-| `pnpm test` | **112 Vitest tests green** (crypto 10, core 29, tasks 5, storage-memory 1, simulation 46 including the simulations with the Python agent, storage-gdrive 18, web 3) |
-| `pnpm --filter @strandbox/web e2e` | **3 Playwright tests green** (Chromium 1.65.2, virtual WebAuthn authenticator with and without PRF, Google mocked: GIS stub + fake Drive) |
+| `pnpm test` | **132 Vitest tests green** (crypto 10, core 29, tasks 5, storage-memory 1, simulation 60 including the simulations with the Python agent and 14 offline-first tests, storage-gdrive 21, web 6) |
+| `pnpm --filter @strandbox/web e2e` | **4 Playwright tests green** (Chromium 1.65.2, virtual WebAuthn authenticator with and without PRF, Google mocked: GIS stub + fake Drive; one test reloads the app with no network) |
 | `cd python && uv run pytest` | **91 tests green** (including Hypothesis and the shared-vector tests, v1 and v2) |
 | `pnpm typecheck`, `pnpm lint` (Biome), `ruff check`, `ruff format --check` | green (Biome: 4 style warnings in the web CSS/components, no error) |
 | Real Google | **not run**: no test against the real Drive API, GIS or the Picker yet — see § 3c and [docs/TESTING-google-drive.md](docs/TESTING-google-drive.md) |
@@ -143,10 +143,39 @@ Design: [proposal 0003](docs/proposals/0003-google-drive.md), FORMAT.md § 3, §
 - Nothing ran against real Google (Drive API, GIS popup, Picker, CSP in production): the manual test is the next step.
 - Attestation stays off until V1 of the testing guide is answered; then `attestation: true` removes the six-word step. If attestation is on and `lastModifyingUser` is missing for a member document, admission fails with `modifiedBy ≠ declared account` (a per-file fallback to the fingerprint would be a kernel change in both languages — open question).
 - `drive.file` is untested (experiment in the guide); the full `drive` scope is only acceptable in OAuth Testing mode.
-- No 500 ms write debounce: every task change is one Drive upload. No offline queue, no PWA/service worker, no Yjs state cache (the document is rebuilt from the local copy and Drive at each open).
+- ~~No 500 ms write debounce, no offline queue, no PWA/service worker~~ — see § 3d (writes are local and flushed in the background; consecutive writes made during a flush go up in the next one). Still no Yjs state cache: the document is rebuilt from the cached lines at each open.
 - Two devices of one member updating `members/<id>.json` at once can lose one device until its next open (proposal 0002/0003).
 - The Picker origins in the CSP are taken from Google's scripts' documented hosts, not observed in production (V5).
 - The Python CLI has no Drive API adapter; it can still use a Drive folder through Google Drive for desktop (`--storage synced`).
+
+## 3d. Offline-first web client (2026-12-20)
+
+Design: [proposal 0004](docs/proposals/0004-offline-first.md). **No format change** (no version bump, no new vectors): only client-local state and the moment uploads happen change; the uploaded bytes are what an online v2 client writes. Python is unchanged.
+
+- **Kernel (TypeScript only, engine options).** `ListEngine.openLocal` opens from the local store without any adapter call (cached `list.json`, last listing, member documents, log/membership files and own key files tagged by rev, plus the local copy; null when incomplete). `deferWrites: true` makes `transact` append to the local copy and apply to the document only; `flush()` (also run at the end of `sync()`) uploads each own file whole with the revision check; on a conflict it re-reads the file and uploads nothing if the storage already holds the local copy (a lost response), re-uploads on a strict prefix, and repairs a divergence (§ 10.3). An `acked/<path>` length per own file separates pending lines from real truncation (absent = old rule). Membership entries are still uploaded at once, but stay queued if that fails. Offline writes are refused while a merge is pending (§ 8.4). `sync()` downloads only files whose rev changed, 6 at a time, and re-uses the cache across reloads; `create` writes its three first files in parallel and builds its listing locally. The local critical sections run under an internal lock, so a write never waits for a sync's network phase.
+- **Drive adapter.** `isOffline()` option: requests fail at once with `DriveOfflineError` instead of 5 retries with backoff (≈ 31 s) while the browser is offline.
+- **Web app.** The engine's store is sealed (XChaCha20-Poly1305, HKDF of the identity seed, AAD = member id + key name; tested: nothing readable at rest, a moved or tampered value or another identity reads as absent); the list index (it holds list names) moved into it; clear-text local copies of earlier versions are imported once. Lists open from the store and sync in the background; the header shows *Synced*, *Syncing…*, *Offline — N changes waiting* or *Reconnect Google*; flushes happen after each write, on `online`, on visibility and at each poll tick. Network actions are disabled offline with an explanation; known lists show and open without Google sign-in. The device Web Lock now queues a second tab, which takes over when the first closes (chosen over a BroadcastChannel follower: no read-only engine mode needed). A bug found by the e2e test and fixed: the change feed's start token was taken after the first sync, so a change in between was missed.
+- **Installable.** `manifest.json` and a hand-written service worker generated at build time (cache-first app shell, same-origin GET only, never Google traffic; old caches deleted on activation). CSP: `worker-src 'self'; manifest-src 'self'`; `/sw.js` gets `Cache-Control: no-cache` in `_headers` (Cloudflare applies `_headers` rules cumulatively and documents an existing file as served as-is under the SPA fallback).
+- **Tests.** Simulation: open from cache with an adapter that throws on every call (tasks and kvnotes), offline transact then flush, a flush failing before the upload and retried, a flush whose upload landed but whose response was lost, the storage already holding the lines, pending vs real truncation, offline writes surviving a restart, two members converging after one was offline, the merge rule, synchronous mode unchanged, bounded parallel downloads (> 1 and ≤ 6), a failed sync leaving the engine usable. Drive: call budget of the offline-first flow, fail-fast offline. Playwright: load once, go offline, reload (served by the service worker), unlock, see the tasks, add one (*Offline — 1 change waiting*), members actions disabled, back online, *Reconnect Google*, *Synced*, the task reaches the fake Drive (only ciphertext) and Bob; the cache holds only same-origin URLs.
+
+**Measured on the fake Drive** (`packages/storage-gdrive/scripts/measure.ts`, 100 ms artificial latency per call; "before" = the engine of `main`, measured before any change):
+
+| Flow | Before | After (web app, offline-first) |
+|---|---|---|
+| Create a list, until usable | 25 calls, 2.09 s | 18 calls, 1.04 s (+ 2 calls in the background) |
+| Add a task | 2 calls, 0.21 s | 0 calls, 4 ms (flushed in the background: 2 calls for any number of pending tasks) |
+| Open after a reload | 12 calls, 1.07 s | **0 calls, 27 ms** from the store (+ 5 calls, 0.41 s background sync) |
+| Open after a reload, online path (`open`) | 12 calls, 1.07 s | 5 calls, 0.41 s |
+
+**Not done / limits.**
+
+- The document is rebuilt by decrypting every cached line at each open (no encrypted snapshot yet); fine at the sizes measured, linear in history.
+- `navigator.onLine` is trusted to say "offline"; a network that is up but cannot reach Google shows *Syncing…* until a request fails, then *Offline*. When no Google token is held nothing is attempted, so such a network shows *Reconnect Google*.
+- Playwright's offline emulation leaves `navigator.onLine` true in a reloaded document; the test toggles the network once after the reload (the page itself was loaded with no network).
+- The manifest has only an SVG icon (`sizes: any`); some platforms want PNG icons for installation — to check on strandbox.app (TESTING-google-drive.md § 4b).
+- A new service worker activates at once but the open page keeps its version until the next reload; there is no "new version" prompt.
+- The two-tab takeover and the sealed-store migration of earlier clear-text data have no automated test.
+- The Content-Type Cloudflare gives `manifest.json` and `sw.js`, and the headers in production, are to verify with `curl` (§ 4b step 8).
 
 ## 4. Results of the "to verify" items
 
