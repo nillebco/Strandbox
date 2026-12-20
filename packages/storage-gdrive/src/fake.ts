@@ -392,6 +392,16 @@ export class FakeDrive {
         this.change(f.id);
         return json(200, { id: f.id });
       }
+      if (m === "PATCH" && !r.query.has("removeParents")) {
+        // metadata update (files.update): only the name is modelled; writers may rename (Drive roles reference)
+        if (!this.canWrite(a, f))
+          return err(403, "insufficientFilePermissions", "The user does not have sufficient permissions for this file.");
+        const b = JSON.parse(new TextDecoder().decode(this.body(rawBody)) || "{}") as { name?: string };
+        if (typeof b.name === "string") f.name = b.name;
+        f.version++;
+        this.change(f.id);
+        return json(200, this.view(f, a));
+      }
       if (m === "DELETE") {
         if (f.owner !== a.permissionId)
           return err(403, "insufficientFilePermissions", "The user does not have sufficient permissions for this file.");

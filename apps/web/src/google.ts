@@ -496,7 +496,8 @@ export class GoogleAuth {
 
 /** Google Picker restricted to folders; resolves to the picked folder id, or null if cancelled. */
 /**
- * Prefilled search, so list folders ("Strandbox – <name>", older "Strandbox list") come first; the user can clear it.
+ * Prefilled search, so list folders ("Strandbox · <list code>", older "Strandbox – <name>" and "Strandbox list") come
+ * first; the user can clear it.
  * https://developers.google.com/workspace/drive/picker/reference/picker.view.setquery
  */
 const PICKER_QUERY = "Strandbox";

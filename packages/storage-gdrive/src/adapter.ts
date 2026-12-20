@@ -18,6 +18,7 @@ import {
   type FileMeta,
   type FileRef,
   type FolderRef,
+  listCode,
   type StorageAdapter,
   StorageConflictError,
   StorageExistsError,
@@ -58,8 +59,11 @@ interface Permission {
 export interface GDriveOptions extends HttpOptions {
   /** Trust `lastModifyingUser` as the author attestation (default true, FORMAT.md decision 43; false = fingerprints only). */
   attestation?: boolean;
-  /** Drive folder name for a new list; the list name itself is encrypted (default: "Strandbox list"). */
-  folderName?: (listName: string) => string;
+  /**
+   * Drive folder name for a new list. The folder name is visible to Google and to everyone the folder is shared with,
+   * while the list name is encrypted: the default, `Strandbox · <list code>`, does not use it (proposal 0003 § 7).
+   */
+  folderName?: (listName: string, listId: string | undefined) => string;
   /** Parent folder for new lists (default: My Drive root). */
   parentId?: string;
   /** Lets the user choose a list folder (e.g. Google Picker); returns its file id. */
@@ -85,6 +89,16 @@ interface Tree {
   ids: Set<string>;
 }
 
+/** Default Drive folder name of a list: neutral (no list name) but distinguishable (proposal 0003 § 7). */
+export const driveFolderName = (listId: string | undefined): string => (listId ? `Strandbox · ${listCode(listId)}` : "Strandbox list");
+/**
+ * Is this folder name one Strandbox gave a list folder before the list code (so that it may be renamed)? Only the
+ * exact names: "Strandbox list" (adapter default) and "Strandbox – <list name>" (web app, 2026-12-20) for one of
+ * the given names of the list. A name the user chose never matches.
+ */
+export function isLegacyFolderName(folderName: string, listNames: string[]): boolean {
+  return folderName === "Strandbox list" || listNames.some((n) => folderName === `Strandbox – ${n.trim().slice(0, 100) || "list"}`);
+}
 const t = (f: DriveFile) => Date.parse(f.createdTime ?? "") || 0;
 /** Canonical order for duplicate names: earliest createdTime, then smallest id. */
 export const canonicalOrder = (a: DriveFile, b: DriveFile): number => t(a) - t(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -109,6 +123,8 @@ export class GDriveAdapter implements StorageAdapter {
   private changeTokens = new Map<string, string>();
   /** Directory ids per list and path, canonical first. Directories are never moved or renamed, so ids stay valid. */
   private dirIds = new Map<string, Map<string, string[]>>();
+  /** Metadata of each list folder from the last scan (name, ownership). */
+  private roots = new Map<string, DriveFile>();
 
   constructor(private readonly o: GDriveOptions) {
     this.http = new DriveHttp(o);
@@ -134,8 +150,8 @@ export class GDriveAdapter implements StorageAdapter {
     return { provider: "gdrive", id: await this.o.pickFolder() };
   }
 
-  async createFolder(name: string): Promise<FolderRef> {
-    const id = await this.createDir(this.o.folderName?.(name) ?? "Strandbox list", this.o.parentId);
+  async createFolder(name: string, hints: { listId?: string } = {}): Promise<FolderRef> {
+    const id = await this.createDir(this.o.folderName?.(name, hints.listId) ?? driveFolderName(hints.listId), this.o.parentId);
     const subs = await Promise.all(LIST_SUBFOLDERS.map((sub) => this.createDir(sub, id)));
     const dirs = new Map<string, string[]>([["", [id]]]);
     for (const [i, sub] of LIST_SUBFOLDERS.entries()) dirs.set(sub, [subs[i] as string]);
@@ -221,6 +237,7 @@ export class GDriveAdapter implements StorageAdapter {
     for (const [path, ids] of this.knownDirs(folder)) for (const id of ids) dirPath.set(id, path);
     const [root, first] = await Promise.all([this.meta(folder.id), this.children([...dirPath.keys()])]);
     if (root.trashed || root.mimeType !== FOLDER_MIME) throw new StorageNotFoundError(folder.id);
+    this.roots.set(folder.id, root);
     const tree: Tree = { dirs: new Map([["", [folder.id]]]), files: new Map(), duplicates: [], ids: new Set([folder.id]) };
     const dirGroups = new Map<string, DriveFile[]>();
     const fileGroups = new Map<string, DriveFile[]>();
@@ -448,6 +465,28 @@ export class GDriveAdapter implements StorageAdapter {
         path,
       );
     tree?.files.delete(path);
+  }
+
+  /**
+   * Gives a list folder still named the old way (`isLegacyFolderName`: "Strandbox list" or "Strandbox – <list name>")
+   * its neutral name `Strandbox · <list code>`, when this account owns the folder; any other name is the user's and
+   * is left alone. Uses the folder metadata of the last scan, so it costs one request only when it renames.
+   * files.update (`PATCH /drive/v3/files/{id}`, body `{name}`) accepts the drive.file scope
+   * (https://developers.google.com/workspace/drive/api/reference/rest/v3/files/update), which covers the folders
+   * this app created or the user picked (https://developers.google.com/workspace/drive/api/guides/api-specific-auth);
+   * `name` is writable (https://developers.google.com/workspace/drive/api/reference/rest/v3/files).
+   * Returns the new name, or null when nothing was renamed.
+   */
+  async renameLegacyFolder(folder: FolderRef, listId: string, listNames: string[]): Promise<string | null> {
+    const root = this.roots.get(folder.id) ?? (await this.meta(folder.id));
+    if (!root.ownedByMe || !isLegacyFolderName(root.name, listNames)) return null;
+    const name = driveFolderName(listId);
+    const f = await this.http.json<DriveFile>(
+      { method: "PATCH", url: `${DRIVE_API}/files/${encodeURIComponent(folder.id)}`, query: { fields: FILE_FIELDS }, json: { name } },
+      folder.id,
+    );
+    this.roots.set(folder.id, f);
+    return name;
   }
 
   // ------------------------------------------------------------------ sharing

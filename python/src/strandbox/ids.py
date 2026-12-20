@@ -20,6 +20,14 @@ def new_list_id() -> str:
     return b32(random_bytes(16))
 
 
+def list_code(list_id: str) -> str:
+    """The list code (same as `listCode` in TypeScript): the first 8 characters of the list id, which is in clear in
+    list.json, e.g. "ABCD-EFGH". A short, stable, non-secret label naming the list's folder where folder names are
+    visible to others (Google Drive: "Strandbox · ABCD-EFGH"). A label, not an identifier."""
+    c = list_id[:8].upper()
+    return f"{c[:4]}-{c[4:]}" if len(c) > 4 else c
+
+
 def new_ntfy_topic() -> str:
     return b32(random_bytes(16))
 

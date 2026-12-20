@@ -4,6 +4,7 @@ import pytest
 from fake_gdrive import FOLDER, FakeAccount, FakeDrive
 
 from strandbox.engine import ListEngine, Me
+from strandbox.ids import list_code
 from strandbox.keys import fingerprint, generate_device, generate_identity
 from strandbox.storage import (
     MemoryStore,
@@ -44,6 +45,38 @@ def test_declares_drive_capabilities():
     assert (c.attestation, c.access_list, c.create_only) == (True, True, False)
     assert adapter_for(d, a, attestation=False).capabilities.attestation is False
     assert adapter_for(d, a).provider == "gdrive"
+
+
+def test_names_a_new_list_folder_with_the_list_code_never_the_list_name():
+    d = FakeDrive()
+    alice = d.add_account("alice@example.com")
+    e = ListEngine.create(adapter_for(d, alice), member(), TASKS_APP, "Secret plans")
+    assert d.files[e.folder.id].name == f"Strandbox · {list_code(e.list_id)}"
+    assert list_code("abcdefgh234567abcdefgh2345") == "ABCD-EFGH"
+
+
+def test_renames_only_owned_folders_that_still_carry_an_old_strandbox_name():
+    d = FakeDrive()
+    alice = d.add_account("alice@example.com")
+    bob = d.add_account("bob@example.com")
+    lid = "abcdefgh234567abcdefgh2345"
+    legacy = adapter_for(d, alice, folder_name=lambda n, _i: f"Strandbox – {n}")
+    A = adapter_for(d, alice)
+    f1 = legacy.create_folder("Groceries")
+    A.list(f1, "")
+    assert A.rename_legacy_folder(f1, lid, ["Groceries"]) == "Strandbox · ABCD-EFGH"
+    assert d.files[f1.id].name == "Strandbox · ABCD-EFGH"
+    assert A.rename_legacy_folder(f1, lid, ["Groceries"]) is None
+    f2 = adapter_for(d, alice, folder_name=lambda _n, _i: "Strandbox list").create_folder("x")
+    assert A.rename_legacy_folder(f2, lid, []) == "Strandbox · ABCD-EFGH"
+    f3 = legacy.create_folder("Groceries")
+    d.files[f3.id].name = "Strandbox – our shopping"
+    assert A.rename_legacy_folder(f3, lid, ["Groceries"]) is None
+    assert d.files[f3.id].name == "Strandbox – our shopping"
+    f4 = legacy.create_folder("Groceries")
+    A.share(f4, "bob@example.com")
+    assert adapter_for(d, bob).rename_legacy_folder(f4, lid, ["Groceries"]) is None
+    assert d.files[f4.id].name == "Strandbox – Groceries"
 
 
 def test_creates_a_neutral_folder_with_subfolders_writes_nested_paths_and_lists_them():

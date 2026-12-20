@@ -72,6 +72,25 @@ def test_own_agent_joins_its_creators_list_on_a_self_invite(setup):
     assert [t["title"] for t in TaskList(e).tasks().values()] == ["Milk"]
 
 
+def test_own_agent_renames_its_users_list_folder_that_still_shows_the_list_name(setup):
+    """Proposal 0003 § 7: a folder named by the web app before the list code ("Strandbox – Home") gets the neutral
+    name when a client of the folder owner opens the list; the agent of that owner does it too."""
+    from strandbox.ids import list_code
+
+    d, olivia, LO, agent, grants = setup
+    d.files[LO.folder.id].name = "Strandbox – Home"
+    grants.add(LO.folder.id)
+    with agent.lock():
+        agent.open(LO.folder.id)
+    assert d.files[LO.folder.id].name == "Strandbox – Home"  # not admitted yet: it cannot read the list name
+    LO.sync()
+    LO.invite("olivia@example.com")
+    assert LO.admit_pending() == [agent.me.identity.member_id]
+    with agent.lock():
+        agent.open(LO.folder.id)
+    assert d.files[LO.folder.id].name == f"Strandbox · {list_code(LO.list_id)}"
+
+
 @pytest.mark.parametrize("grants_children", [False, True])
 def test_files_written_by_other_members_are_out_of_reach_unless_drive_extends_the_pick(setup, grants_children):
     d, olivia, LO, agent, grants = setup

@@ -314,9 +314,9 @@ class ListEngine:
         create_version: int = 3,
     ) -> "ListEngine":
         """`create_version` 2 makes the lists v2 clients made, for upgrade tests only."""
-        folder = adapter.create_folder(name)
-        e = cls(adapter, folder, me, app, now, store, auto_upgrade)
         list_id = new_list_id()
+        folder = adapter.create_folder(name, list_id=list_id)
+        e = cls(adapter, folder, me, app, now, store, auto_upgrade)
         genesis = genesis_epoch_id(list_id)
         key = generate_list_key()
         e.manifest = build_manifest(me.identity, list_id, now(), name, key, app.id, app.schema, v=create_version)

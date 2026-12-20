@@ -1979,3 +1979,32 @@ select {
   background-size: 18px 18px;
   cursor: pointer;
 }
+
+/* ---------- the list's Drive folder (code in the header, link in Members and Sync) ---------- */
+.listhead .list-code {
+  margin: calc(-1 * var(--s2)) 0 var(--s3);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+.folder-link {
+  display: grid;
+  gap: var(--s2);
+  margin: var(--s2) 0;
+}
+.folder-link .folder-name {
+  color: var(--text);
+  white-space: nowrap;
+}
+.folder-link-input {
+  width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+.button-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
+  padding: 0 var(--s3);
+  border-radius: var(--r-md);
+  font-weight: 600;
+}

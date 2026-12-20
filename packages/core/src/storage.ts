@@ -67,7 +67,11 @@ export interface StorageAdapter {
   conflictCopies?(folder: FolderRef): Promise<string[]>;
   account(): Promise<{ accountId: string; email: string }>;
   pickFolder(): Promise<FolderRef>;
-  createFolder(name: string): Promise<FolderRef>;
+  /**
+   * Creates the folder of a new list. `name` is the list name (secret: an adapter whose folder names others can see
+   * must not use it); `hints.listId` is the new list's id (in clear in list.json), e.g. to derive a neutral name.
+   */
+  createFolder(name: string, hints?: { listId?: string }): Promise<FolderRef>;
   /** Recursively lists files under `path` ("" = root). */
   list(folder: FolderRef, path: string): Promise<FileMeta[]>;
   read(file: FileRef): Promise<Uint8Array>;

@@ -184,6 +184,13 @@ class Agent:
 
     # ------------------------------------------------------------------ lists
 
+    def _rename_legacy_folder(self, e: ListEngine) -> None:
+        """Folders the agent's account owns that still carry an old Strandbox name (which showed the list name) get
+        the neutral `Strandbox · <list code>`, as the web app does (proposal 0003 § 7). Never fails the open."""
+        names = [e.list_name(), str(e.state()["settings"].get("name") or "")]
+        with contextlib.suppress(StorageAccessError, StorageNotFoundError, DriveApiError):
+            self.adapter.rename_legacy_folder(e.folder, e.list_id, [n for n in names if n])
+
     def open(self, ref: str) -> ListEngine:
         """Opens (and syncs) a list; the first open writes the agent's member document. Call under `lock()`."""
         folder_id = self.resolve(ref)
@@ -214,6 +221,8 @@ class Agent:
         if e.has_key() and self._file_scoped() and not all(e.identity_known(m) for m in e.report().active):
             # members whose documents Drive hides from a drive.file token: the files others wrote are out of reach
             raise StorageAccessError(DRIVE_FILE_REFUSED.format(folder=folder_id))
+        if e.has_key():
+            self._rename_legacy_folder(e)
         self.admitted = []
         if e.has_key() and me_active(e) and any(p.admissible for p in e.report().pending):
             self.admitted = e.admit_pending()  # automatic admission, as every client does (FORMAT.md § 8.5)

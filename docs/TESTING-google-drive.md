@@ -34,7 +34,7 @@ Write down what you see at each ✔ (it goes into REPORT.md).
 1. Open the app, **Create identity with a passkey**. Write down the 24 words, tick the box, **Continue**.
 2. **Sign in with Google** (Alice's account), accept the Drive consent.
 3. **New list** → `Weekend` → **Create**. Add two tasks, tick one.
-4. ✔ In <https://drive.google.com>, Alice sees a folder **Strandbox list** with `keys/`, `log/`, `members/`, `membership/` and `list.json`. Download `log/d_….jsonl`: no task title in clear.
+4. ✔ In <https://drive.google.com>, Alice sees a folder **Strandbox · XXXX-XXXX** (the code shown under the list name in the app; never the list name) with `keys/`, `log/`, `members/`, `membership/` and `list.json`. Download `log/d_….jsonl`: no task title in clear.
 5. **Members** → invite Bob's Gmail address → **Invite**. ✔ Bob receives Google Drive's share email.
 
 ### Bob

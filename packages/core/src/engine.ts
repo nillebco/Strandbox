@@ -323,9 +323,9 @@ export class ListEngine {
   // ------------------------------------------------------------------ create / open
 
   static async create(adapter: StorageAdapter, me: Me, app: AppSpec, name: string, opts: EngineOptions = {}): Promise<ListEngine> {
-    const folder = await adapter.createFolder(name);
-    const e = new ListEngine(adapter, folder, me, app, opts);
     const listId = newListId();
+    const folder = await adapter.createFolder(name, { listId });
+    const e = new ListEngine(adapter, folder, me, app, opts);
     const genesis = genesisEpochId(listId);
     const key = generateListKey();
     e.manifest = buildManifest(me.identity, listId, e.now(), name, key, app, undefined, opts.createVersion ?? 3);

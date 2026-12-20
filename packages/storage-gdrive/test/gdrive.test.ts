@@ -1,4 +1,12 @@
-import { CREATE_ONLY, ListEngine, MemoryStore, StorageConflictError, StorageExistsError, StorageNotFoundError } from "@strandbox/core";
+import {
+  CREATE_ONLY,
+  ListEngine,
+  listCode,
+  MemoryStore,
+  StorageConflictError,
+  StorageExistsError,
+  StorageNotFoundError,
+} from "@strandbox/core";
 import { fingerprint, generateDevice, generateIdentity, utf8 } from "@strandbox/crypto";
 import { createTask, listTasks, setDone, TASKS_APP } from "@strandbox/tasks";
 import { describe, expect, it } from "vitest";
@@ -42,6 +50,43 @@ describe("GDriveAdapter basics", () => {
     expect((await A.list(folder, "keys")).length).toBe(1);
     await expect(A.read({ folder, path: "nope.json" })).rejects.toBeInstanceOf(StorageNotFoundError);
     expect(await A.account()).toEqual({ accountId: alice.permissionId, email: "alice@example.com" });
+  });
+
+  it("names a new list folder with the list code, never the list name", async () => {
+    const d = new FakeDrive();
+    const alice = d.addAccount("alice@example.com");
+    const A = adapterFor(d, alice);
+    const e = await ListEngine.create(A, { identity: await generateIdentity(), device: generateDevice() }, TASKS_APP, "Secret plans");
+    const name = d.files.get(e.folder.id)?.name;
+    expect(name).toBe(`Strandbox · ${listCode(e.listId)}`);
+    expect(name).toMatch(/^Strandbox · [A-Z2-7]{4}-[A-Z2-7]{4}$/);
+    expect(listCode(e.listId)).toBe(`${e.listId.slice(0, 4).toUpperCase()}-${e.listId.slice(4, 8).toUpperCase()}`);
+  });
+
+  it("renames only folders it owns that still carry an old Strandbox name", async () => {
+    const d = new FakeDrive();
+    const alice = d.addAccount("alice@example.com");
+    const bob = d.addAccount("bob@example.com");
+    const listId = "abcdefgh234567abcdefgh2345";
+    const legacy = adapterFor(d, alice, { folderName: (n) => `Strandbox – ${n}` });
+    const f1 = await legacy.createFolder("Groceries");
+    const A = adapterFor(d, alice);
+    await A.list(f1, "");
+    expect(await A.renameLegacyFolder(f1, listId, ["Groceries"])).toBe("Strandbox · ABCD-EFGH");
+    expect(d.files.get(f1.id)?.name).toBe("Strandbox · ABCD-EFGH");
+    expect(await A.renameLegacyFolder(f1, listId, ["Groceries"])).toBeNull(); // done once
+    const f2 = await adapterFor(d, alice, { folderName: () => "Strandbox list" }).createFolder("x");
+    expect(await A.renameLegacyFolder(f2, listId, [])).toBe("Strandbox · ABCD-EFGH");
+    // a name the user chose, or an old name with another list name, is left alone
+    const f3 = await legacy.createFolder("Groceries");
+    d.files.get(f3.id)!.name = "Strandbox – our shopping";
+    expect(await A.renameLegacyFolder(f3, listId, ["Groceries"])).toBeNull();
+    expect(d.files.get(f3.id)?.name).toBe("Strandbox – our shopping");
+    // not the owner: never renames, even an old name
+    const f4 = await legacy.createFolder("Groceries");
+    await A.share(f4, "bob@example.com");
+    expect(await adapterFor(d, bob).renameLegacyFolder(f4, listId, ["Groceries"])).toBeNull();
+    expect(d.files.get(f4.id)?.name).toBe("Strandbox – Groceries");
   });
 
   it("drops a known directory that was moved out of the list, with what it holds", async () => {

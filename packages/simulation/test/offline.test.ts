@@ -53,9 +53,9 @@ class Flaky implements StorageAdapter {
     this.gate();
     return this.inner.pickFolder();
   }
-  async createFolder(name: string) {
+  async createFolder(name: string, hints?: { listId?: string }) {
     this.gate();
-    return this.inner.createFolder(name);
+    return this.inner.createFolder(name, hints);
   }
   async list(folder: FolderRef, path: string) {
     this.gate();

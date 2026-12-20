@@ -430,6 +430,16 @@ class FakeDrive:
                 f.parents = [x for x in f.parents if x not in gone]
                 self._change(f.id)
                 return _json(200, {"id": f.id})
+            if m == "PATCH":
+                # metadata update (files.update): only the name is modelled; writers may rename (Drive roles)
+                if not self._can_write(a, f):
+                    return _err(403, "insufficientFilePermissions", "The user does not have sufficient permissions.")
+                b = json.loads(raw or b"{}")
+                if isinstance(b.get("name"), str):
+                    f.name = b["name"]
+                f.version += 1
+                self._change(f.id)
+                return _json(200, self._view(f, a))
             if m == "DELETE":
                 if f.owner != a.permission_id:
                     return _err(403, "insufficientFilePermissions", "The user does not have sufficient permissions.")

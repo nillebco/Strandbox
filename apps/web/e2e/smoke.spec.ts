@@ -37,9 +37,12 @@ test("create an identity with a passkey, create a list on (fake) Drive, add a ta
   await expect(page.getByLabel("Done: Milk")).toBeChecked();
   await expect(page.getByRole("button", { name: "Hide completed" })).toBeVisible();
 
-  // only ciphertext on Drive; the folder is named after the list so people can find it
+  // only ciphertext on Drive; the folder name shows the list code, not the list name (proposal 0003 § 7)
   const names = [...drive.files.values()].map((f) => f.name);
-  expect(names).toContain("Strandbox – Groceries");
+  const code = (await page.getByTestId("list-code").textContent())?.trim() ?? "";
+  expect(code).toMatch(/^Strandbox · [A-Z2-7]{4}-[A-Z2-7]{4}$/);
+  expect(names).toContain(code);
+  expect(names.join("\n")).not.toContain("Groceries");
   for (const f of drive.files.values()) expect(new TextDecoder().decode(f.data)).not.toMatch(/Milk|Groceries/);
   // the encrypted identity was backed up to the app data folder
   await expect.poll(() => [...drive.files.values()].some((f) => f.appData && f.name === "identity.enc")).toBe(true);
@@ -140,7 +143,7 @@ test("two Google accounts share a list: invite, open by link, admission by finge
   await alice.getByRole("button", { name: "Invite" }).click();
   await expect(alice.getByText(/already has access/)).toBeVisible();
 
-  const folder = [...drive.files.values()].find((f) => f.name.startsWith("Strandbox – "));
+  const folder = [...drive.files.values()].find((f) => f.name.startsWith("Strandbox · "));
   if (!folder) throw new Error("no list folder");
   await newIdentity(bob);
   await bob.getByLabel("Folder link").fill(`https://drive.google.com/drive/folders/${folder.id}`);
@@ -195,7 +198,7 @@ test("an invitee whose address Drive attests is admitted automatically, and the 
   await alice.getByLabel("Email to invite").fill("bob@example.com");
   await alice.getByRole("button", { name: "Invite" }).click();
   await expect(alice.getByText(/Shared with bob@example.com/)).toBeVisible();
-  const folder = [...drive.files.values()].find((f) => f.name.startsWith("Strandbox – "));
+  const folder = [...drive.files.values()].find((f) => f.name.startsWith("Strandbox · "));
   if (!folder) throw new Error("no list folder");
   await newIdentity(bob);
   await bob.getByLabel("Folder link").fill(`https://drive.google.com/drive/folders/${folder.id}`);
@@ -233,7 +236,7 @@ test("offline: the app loads with no network, shows the list from the local stor
   await alice.getByLabel("Email to invite").fill("bob@example.com");
   await alice.getByRole("button", { name: "Invite" }).click();
   await expect(alice.getByText(/Shared with bob@example.com/)).toBeVisible();
-  const folder = [...drive.files.values()].find((f) => f.name.startsWith("Strandbox – "));
+  const folder = [...drive.files.values()].find((f) => f.name.startsWith("Strandbox · "));
   if (!folder) throw new Error("no list folder");
   await newIdentity(bob);
   await bob.getByLabel("Folder link").fill(`https://drive.google.com/drive/folders/${folder.id}`);
