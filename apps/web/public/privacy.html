@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Privacy policy · Strandbox</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/legal.css" />
+  </head>
+  <body>
+    <main>
+      <header><img src="/favicon.svg" alt="" /><a href="/">Strandbox</a></header>
+      <h1>Privacy policy</h1>
+      <p class="muted">Last updated: 20 December 2026</p>
+
+      <p>
+        Strandbox is an end-to-end encrypted list app. Your lists are stored in your own cloud storage (today, Google Drive) and are
+        encrypted on your device before they leave it. We, the operator named below, cannot read them, and we do not run a server
+        that stores them.
+      </p>
+
+      <h2>Who is responsible</h2>
+      <p>nillebco EURL (France). Contact: <a href="mailto:privacy@strandbox.app">privacy@strandbox.app</a>.</p>
+
+      <h2>What stays on your device</h2>
+      <p>
+        Your identity keys, the encrypted copy of your lists used for offline mode, and, if you choose "Remember this device", the keys
+        needed to unlock without your passkey. They are kept in your browser's storage, encrypted, and are never sent to us. Clearing
+        the site's data in your browser deletes them.
+      </p>
+
+      <h2>What is stored in your Google Drive</h2>
+      <p>
+        Each list is a folder in the Drive of the person who created it, shared with the members they invite. It contains encrypted
+        tasks and list names, signed membership records, and, for each member, a public-key document. Email addresses are not stored
+        in clear: they are replaced by a digest tied to the list. The folder's name (for example "Strandbox – Groceries") is visible to
+        Google and to the people it is shared with. A backup of your encrypted identity is kept in your Drive's hidden application
+        folder. We have no access to any of this.
+      </p>
+
+      <h2>Google user data</h2>
+      <p>
+        Strandbox asks Google for access to Google Drive so that it can create, read and share list folders on your behalf, from your
+        browser. Drive data obtained through Google APIs is used only to provide these features to you, is not transferred to anyone
+        else except as needed to provide them (for example, sharing a folder with the people you invite), is not used for advertising,
+        and is not read by humans. Strandbox's use and transfer of information received from Google APIs adheres to the
+        <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including
+        the Limited Use requirements.
+      </p>
+
+      <h2>Our service on strandbox.app</h2>
+      <p>
+        The website is served by Cloudflare. A small function on the same site exchanges and renews Google sign-in tokens, because
+        Google requires a secret that cannot live in a browser. It handles the sign-in code and tokens only for the duration of each
+        request, stores nothing, and does not log them. The renewal token it returns is kept on your device, encrypted. Cloudflare, as
+        our hosting provider, processes technical data such as IP addresses to deliver the site and protect it from abuse; see
+        <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare's privacy policy</a>.
+      </p>
+
+      <h2>What we do not do</h2>
+      <p>No accounts on our side, no analytics, no advertising, no tracking cookies, no sale or sharing of personal data.</p>
+
+      <h2>Services you use directly</h2>
+      <p>
+        Google (sign-in and Drive) processes your data under
+        <a href="https://policies.google.com/privacy">Google's privacy policy</a>. Your passkey is handled by your device or password
+        manager. Google sends the invitation email when you invite someone.
+      </p>
+
+      <h2>Your rights</h2>
+      <p>
+        Because we hold no personal data about you beyond what Cloudflare processes transiently, most requests are best handled
+        directly: delete a list by deleting its folder in Drive, remove Strandbox's access at
+        <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>, and clear the site's data in your
+        browser. For any other request under the GDPR (access, rectification, erasure, objection), write to the contact above. You can
+        also lodge a complaint with your data protection authority (in France, the <a href="https://www.cnil.fr">CNIL</a>).
+      </p>
+
+      <h2>Changes</h2>
+      <p>We will update this page if the way Strandbox handles data changes, and change the date above.</p>
+
+      <footer class="muted"><a href="/terms.html">Terms of use</a> · <a href="/">Back to Strandbox</a></footer>
+    </main>
+  </body>
+</html>
