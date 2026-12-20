@@ -48,7 +48,7 @@ test("drive.file: a pasted link opens the Picker narrowed to that folder; one se
   await a.getByLabel("Email to invite").fill("bob@example.com");
   await a.getByRole("button", { name: "Invite" }).click();
   await expect(a.getByText(/Shared with bob@example.com/)).toBeVisible();
-  const folder = [...drive.files.values()].find((f) => f.name.startsWith("Strandbox – "));
+  const folder = [...drive.files.values()].find((f) => f.name.startsWith("Strandbox · "));
   if (!folder) throw new Error("no list folder");
 
   await newIdentity(b);

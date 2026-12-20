@@ -1,3 +1,4 @@
+import { listCode } from "@strandbox/core";
 import { useEffect, useState } from "react";
 import { parseFolderId } from "../config.js";
 import { Button, ProgressBar, Spinner } from "../feedback.js";
@@ -100,7 +101,9 @@ export function Lists({ vault, online, signedIn, email, canPick, onSignIn, onSig
                 <Avatar label={l.name} size="lg" />
                 <span className="name">
                   {l.name}
-                  <span className="meta">End-to-end encrypted · Google Drive</span>
+                  <span className="meta">
+                    End-to-end encrypted · Drive folder <span data-testid="list-card-code">{listCode(l.listId)}</span>
+                  </span>
                 </span>
                 {busy === l.folderId ? (
                   <span className="opening">
@@ -135,7 +138,7 @@ export function Lists({ vault, online, signedIn, email, canPick, onSignIn, onSig
         {needs && <p className="hint">{needs}</p>}
         <p className="hint">
           {
-            "Creates a folder named “Strandbox – <list name>” in your Drive. Google and the people you share it with can see that folder name; the tasks stay encrypted."
+            "Creates a folder named “Strandbox · <code>” in your Drive. The code is shown next to the list here, so you can find its folder in Drive; neither the list name nor the tasks are visible there."
           }
         </p>
       </section>

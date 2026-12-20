@@ -97,7 +97,8 @@ test("screens", async ({ browser }) => {
   await page.getByLabel("Email to invite").fill("bob@example.com");
   await page.getByRole("button", { name: "Invite" }).click();
   await expect(page.getByText(/Shared with bob@example.com/)).toBeVisible();
-  const folder = [...drive.files.values()].find((f) => f.name === "Strandbox – Weekend in the Alps");
+  const code = (await page.getByTestId("list-code").textContent())?.trim();
+  const folder = [...drive.files.values()].find((f) => f.name === code);
   if (!folder) throw new Error("no list folder");
   await bob.goto("/");
   await bob.getByRole("button", { name: "Create identity with a passkey" }).click();

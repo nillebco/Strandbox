@@ -1,3 +1,4 @@
+import { listCode } from "@strandbox/core";
 import { fingerprint } from "@strandbox/crypto";
 import { createTask, deleteTask, listTasks, setDone, setTaskField, type Task } from "@strandbox/tasks";
 import { type ComponentProps, createContext, useContext, useEffect, useReducer, useRef, useState } from "react";
@@ -15,6 +16,7 @@ import {
   IconCheck,
   IconChevronDown,
   IconCloudOff,
+  IconLink,
   IconPlus,
   IconSync,
   IconTasks,
@@ -62,6 +64,47 @@ function useSession(s: ListSession) {
   useEffect(() => s.subscribe(bump), [s]);
 }
 
+const folderUrl = (id: string) => `https://drive.google.com/drive/folders/${id}`;
+/** The list's folder name on Drive: neutral, the same code on every device (proposal 0003 § 7). */
+const folderLabel = (s: ListSession) => `Strandbox · ${listCode(s.engine.listId)}`;
+
+/**
+ * The list's Drive folder: its name (to find it in Drive), its link (selectable, for any device), Copy and Open.
+ * The link is what an invitee pastes in Strandbox, or what one opens to look at the encrypted files.
+ */
+function FolderLink({ session, testId }: { session: ListSession; testId: string }) {
+  const notify = useToast();
+  const link = folderUrl(session.engine.folder.id);
+  const copy = () =>
+    void (navigator.clipboard?.writeText(link) ?? Promise.reject(new Error("no clipboard"))).then(
+      () => notify("Link copied."),
+      () => notify("Could not copy: select the link and copy it.", { ok: false }),
+    );
+  return (
+    <div className="folder-link" data-testid={testId}>
+      <div className="muted small">
+        Folder on Google Drive: <strong className="folder-name">{folderLabel(session)}</strong>
+      </div>
+      <input
+        className="folder-link-input mono small"
+        readOnly
+        value={link}
+        aria-label="Drive folder link"
+        onFocus={(ev) => ev.currentTarget.select()}
+      />
+      <div className="row wrap">
+        <button type="button" className="secondary" onClick={copy}>
+          <IconLink size={18} />
+          Copy link
+        </button>
+        <a className="button-link" href={link} target="_blank" rel="noreferrer">
+          Open in Drive
+        </a>
+      </div>
+    </div>
+  );
+}
+
 const myFingerprint = (s: ListSession) => fingerprint(s.engine.me.identity.edPub, s.engine.me.identity.ageRecipient).join(" ");
 
 interface ListViewProps {
@@ -102,6 +145,9 @@ export function ListView({ session, onBack, limitedScope = false, onGrant, onRec
           </span>
         </div>
         <h2 data-testid="list-name">{name}</h2>
+        <p className="list-code muted small" data-testid="list-code" title="The name of this list's folder on Google Drive">
+          {folderLabel(session)}
+        </p>
         <ProgressBar active={tone === "busy"} label="Syncing" />
       </header>
       {session.error && (
@@ -471,6 +517,15 @@ function Members({ session }: { session: ListSession }) {
           {session.online && <DriveButton session={session} className="secondary" />}
         </p>
       )}
+      <section className="card" data-testid="share-link">
+        <h3 className="section-title">
+          <IconLink />
+          Share link
+        </h3>
+        <FolderLink session={session} testId="members-folder-link" />
+        <p className="muted small">Invite people below first: the link only opens the list for Google accounts it is shared with.</p>
+      </section>
+
       <section className="card">
         <h3 className="section-title">You</h3>
         <p className="muted small">Your six words (the same in every list):</p>
@@ -777,13 +832,8 @@ function SyncStatus({ session, onGrant }: { session: ListSession; onGrant: (() =
         <dd>{session.lastSync?.toLocaleString() ?? "not yet in this session"}</dd>
         <dt>Epoch</dt>
         <dd className="mono">{r?.epoch ?? "merge pending"}</dd>
-        <dt>Drive folder</dt>
-        <dd>
-          <a href={`https://drive.google.com/drive/folders/${session.engine.folder.id}`} target="_blank" rel="noreferrer">
-            open in Drive
-          </a>
-        </dd>
       </dl>
+      <FolderLink session={session} testId="sync-folder-link" />
       <DriveButton session={session} className="secondary" pending={pending !== null} pendingLabel="Syncing…" onClick={syncNow}>
         Sync now
       </DriveButton>

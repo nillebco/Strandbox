@@ -16,9 +16,7 @@ import { Vault } from "./sealed.js";
 import { isFolderUnreachable, ListSession, type SessionEnv } from "./session.js";
 import { IconAlert, IconLock, Logo } from "./ui.js";
 
-// visible to Google and to collaborators, so people can tell their lists apart in Drive (proposal 0003 § amendment)
 const GOOGLE_TOKEN = "google/token";
-const driveFolderName = (listName: string) => `Strandbox – ${listName.trim().slice(0, 100) || "list"}`;
 const cfg = readConfig(import.meta.env as Record<string, string | undefined>);
 /** The Google Picker is configured: under drive.file it is the only way to reach a folder the app did not create. */
 const canPick = Boolean(cfg.apiKey || cfg.appId);
@@ -94,7 +92,6 @@ export function App() {
       new GDriveAdapter({
         getAccessToken: auth.getAccessToken,
         isOffline: () => !navigator.onLine,
-        folderName: driveFolderName,
         shareMessage:
           "A Strandbox list was shared with you. Open https://strandbox.app, sign in with this Google account and choose this folder.",
       }),

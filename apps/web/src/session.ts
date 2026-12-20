@@ -11,6 +11,7 @@ import {
   StorageAccessError,
   StorageNotFoundError,
   type SyncReport,
+  settingsMap,
   UnsupportedAppError,
 } from "@strandbox/core";
 import type { GDriveAdapter } from "@strandbox/storage-gdrive";
@@ -154,6 +155,24 @@ export class ListSession {
     }
   }
 
+  private renameTried = false;
+  /**
+   * Once per session: a folder this account owns that still carries an old Strandbox name ("Strandbox – <list name>",
+   * "Strandbox list") is renamed `Strandbox · <list code>`, so Drive no longer shows the list name (proposal 0003 § 7).
+   * Folder names the user chose are left alone. Best effort: never fails the sync.
+   */
+  private async renameLegacyFolder() {
+    if (this.renameTried) return;
+    this.renameTried = true;
+    const e = this.engine;
+    try {
+      const names = [e.listName(), String(settingsMap(e.doc).get("name") ?? "")].filter(Boolean);
+      await this.adapter.renameLegacyFolder(e.folder, e.listId, names);
+    } catch {
+      // not the owner's to rename, no access, offline: the next session tries again
+    }
+  }
+
   private async remember() {
     let name = "(locked)";
     try {
@@ -270,7 +289,10 @@ export class ListSession {
       }
       if (opts.access) this.access = await e.checkAccess().catch(() => null);
       this.lastSync = new Date();
-      if (this.isMember) await this.remember();
+      if (this.isMember) {
+        await this.remember();
+        await this.renameLegacyFolder();
+      }
     });
   }
 

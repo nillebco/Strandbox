@@ -68,7 +68,11 @@ class StorageAdapter(Protocol):
 
     def account(self) -> dict[str, str]: ...
     def pick_folder(self) -> FolderRef: ...
-    def create_folder(self, name: str) -> FolderRef: ...
+    def create_folder(self, name: str, list_id: str | None = None) -> FolderRef:
+        """`name` is the list name (secret: an adapter whose folder names others can see must not use it);
+        `list_id` is the new list's id (in clear in list.json), e.g. to derive a neutral name."""
+        ...
+
     def list(self, folder: FolderRef, path: str) -> list[FileMeta]: ...
     def read(self, folder: FolderRef, path: str) -> bytes: ...
     def write(self, folder: FolderRef, path: str, data: bytes, if_rev: str | None = None) -> FileMeta: ...
@@ -105,7 +109,7 @@ class LocalDirAdapter:
     def pick_folder(self) -> FolderRef:
         raise StorageNotFoundError("pick_folder: pass the folder explicitly on the CLI")
 
-    def create_folder(self, name: str) -> FolderRef:
+    def create_folder(self, name: str, list_id: str | None = None) -> FolderRef:
         if self._base is None:
             raise StorageNotFoundError("no base directory")
         root = (self._base / name).resolve()
@@ -351,7 +355,7 @@ class SyncedDirAdapter:
     def pick_folder(self) -> FolderRef:
         raise StorageNotFoundError("pick_folder: pass the folder explicitly on the CLI")
 
-    def create_folder(self, name: str) -> FolderRef:
+    def create_folder(self, name: str, list_id: str | None = None) -> FolderRef:
         """The directory may already exist (a folder shared beforehand) but must not hold a list yet."""
         if self._base is None:
             raise StorageNotFoundError("no base directory")

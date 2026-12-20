@@ -33,8 +33,10 @@
       <p>
         Each list is a folder in the Drive of the person who created it, shared with the members they invite. It contains encrypted
         tasks and list names, signed membership records, and, for each member, a public-key document. Email addresses are not stored
-        in clear: they are replaced by a digest tied to the list. The folder's name (for example "Strandbox – Groceries") is visible to
-        Google and to the people it is shared with. A backup of your encrypted identity is kept in your Drive's hidden application
+        in clear: they are replaced by a digest tied to the list. The folder's name is visible to Google and to the people it is
+        shared with, so it does not contain the list name: it is "Strandbox · " followed by a short code (for example
+        "Strandbox · K7QM-2XRA") taken from the list's random identifier, which the app shows next to the list. Folders named
+        after their list by an earlier version of the app are renamed this way by their owner's app. A backup of your encrypted identity is kept in your Drive's hidden application
         folder. We have no access to any of this.
       </p>
 

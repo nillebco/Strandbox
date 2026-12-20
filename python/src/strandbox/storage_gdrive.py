@@ -27,10 +27,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from .ids import list_code
 from .storage import (
     Capabilities,
     FileMeta,
@@ -233,6 +235,19 @@ class _Tree:
     ids: set[str]
 
 
+def drive_folder_name(list_id: str | None) -> str:
+    """Default Drive folder name of a list: neutral (no list name) but distinguishable (proposal 0003 § 7)."""
+    return f"Strandbox · {list_code(list_id)}" if list_id else "Strandbox list"
+
+
+def is_legacy_folder_name(folder_name: str, list_names: list[str]) -> bool:
+    """Is this a name Strandbox gave a list folder before the list code (so that it may be renamed)? Only the exact
+    names "Strandbox list" and "Strandbox – <list name>" for one of the given names; a name the user chose never is."""
+    return folder_name == "Strandbox list" or any(
+        folder_name == f"Strandbox – {n.strip()[:100] or 'list'}" for n in list_names
+    )
+
+
 def parse_folder_id(s: str) -> str | None:
     """Accepts a Drive folder link (…/folders/<id>…, ?id=<id>) or a bare id (same rule as the web app)."""
     s = s.strip()
@@ -250,7 +265,7 @@ class GDriveAdapter:
         get_access_token: TokenProvider,
         transport: Transport | None = None,
         attestation: bool = True,
-        folder_name: Callable[[str], str] | None = None,
+        folder_name: Callable[[str, str | None], str] | None = None,
         parent_id: str | None = None,
         share_message: str | None = None,
         max_retries: int = 5,
@@ -267,6 +282,7 @@ class GDriveAdapter:
         self._id_pool: list[str] = []
         # directory ids per list and path, canonical first; directories are never moved or renamed
         self._dir_ids: dict[str, dict[str, list[str]]] = {}
+        self._roots: dict[str, dict[str, Any]] = {}  # metadata of each list folder from the last scan
 
     def folder(self, folder_id: str) -> FolderRef:
         return FolderRef(self.provider, folder_id)
@@ -282,8 +298,10 @@ class GDriveAdapter:
     def pick_folder(self) -> FolderRef:
         raise StorageNotFoundError("pick_folder: pass the folder link or id explicitly")
 
-    def create_folder(self, name: str) -> FolderRef:
-        fid = self._create_dir(self._folder_name(name) if self._folder_name else "Strandbox list", self._parent_id)
+    def create_folder(self, name: str, list_id: str | None = None) -> FolderRef:
+        # the folder name is visible to Google and to collaborators: by default it does not use the list name
+        folder_name = self._folder_name(name, list_id) if self._folder_name else drive_folder_name(list_id)
+        fid = self._create_dir(folder_name, self._parent_id)
         dirs: dict[str, list[str]] = {"": [fid]}
         for sub in LIST_SUBFOLDERS:
             dirs[sub] = [self._create_dir(sub, fid)]
@@ -353,6 +371,19 @@ class GDriveAdapter:
     def _known_dirs(self, folder: FolderRef) -> dict[str, list[str]]:
         return self._dir_ids.setdefault(folder.id, {"": [folder.id]})
 
+    def known_dirs(self, folder: FolderRef) -> dict[str, list[str]]:
+        """Directory ids of a list by path (no content, no name of any file): a client may keep them between runs and
+        give them back with `seed_dirs`, so that its next scan lists every known directory in one round."""
+        return {p: list(ids) for p, ids in self._known_dirs(folder).items()}
+
+    def seed_dirs(self, folder: FolderRef, dirs: dict[str, list[str]]) -> None:
+        """Directory ids from an earlier run (see `known_dirs`). A stale entry costs nothing: a scan drops directories
+        that are gone, and finds new ones level by level."""
+        known = self._known_dirs(folder)
+        for p, ids in dirs.items():
+            if isinstance(p, str) and isinstance(ids, list) and ids and all(isinstance(i, str) for i in ids):
+                known.setdefault(p, list(ids))
+
     def _scan(self, folder: FolderRef) -> _Tree:
         """Breadth-first listing of the whole list folder, with the duplicate-name rule applied."""
         # an inaccessible folder lists as empty: check it first so that a removed member gets "not found"
@@ -361,25 +392,32 @@ class GDriveAdapter:
         for path, ids in self._known_dirs(folder).items():
             for i in ids:
                 dir_path[i] = path
-        root = self._meta(folder.id)
-        first = self._children(list(dir_path))
+        # the two calls are independent: run them at once, as the TypeScript adapter does (Promise.all)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            root_f = pool.submit(self._meta, folder.id)
+            first = self._children(list(dir_path))
+            root = root_f.result()
         if root.get("trashed") or root.get("mimeType") != FOLDER_MIME:
             raise StorageNotFoundError(folder.id)
+        self._roots[folder.id] = root
         tree = _Tree({"": [folder.id]}, {}, [], {folder.id})
         dir_groups: dict[str, list[dict[str, Any]]] = {}
         file_groups: dict[str, list[dict[str, Any]]] = {}
         level = dict(dir_path)
         kids: list[dict[str, Any]] | None = first
         seen: set[str] = set()
+        via: dict[str, str] = {}  # item id -> the directory it was listed in
         while level:
             if kids is None:
                 kids = self._children(list(level))
             seen.update(level)
             nxt: dict[str, str] = {}
             for k in kids:
-                parent_path = next((dir_path[p] for p in k.get("parents") or [] if p in dir_path), None)
-                if parent_path is None or _is_workspace_doc(k) or k["id"] in tree.ids:
+                parent = next((p for p in k.get("parents") or [] if p in dir_path), None)
+                if parent is None or _is_workspace_doc(k) or k["id"] in tree.ids:
                     continue
+                parent_path = dir_path[parent]
+                via[k["id"]] = parent
                 tree.ids.add(k["id"])
                 path = f"{parent_path}/{k['name']}" if parent_path else k["name"]
                 g = dir_groups if k.get("mimeType") == FOLDER_MIME else file_groups
@@ -390,7 +428,18 @@ class GDriveAdapter:
                         nxt[k["id"]] = path
             level = nxt
             kids = None
-        # directories known from an earlier scan but gone now (trashed) are not in dir_groups and are dropped
+
+        def inside(d: str, depth: int = 0) -> bool:
+            """Was directory `d` found in this scan, under the list folder? A directory known from an earlier scan
+            (or run) that was trashed or moved out of the list is not: it is dropped with what it holds."""
+            return d == folder.id or (d in via and depth < 64 and inside(via[d], depth + 1))
+
+        for groups in (dir_groups, file_groups):
+            for path in list(groups):
+                groups[path] = [x for x in groups[path] if inside(via[x["id"]])]
+                if not groups[path]:
+                    del groups[path]
+        tree.ids = {folder.id} | {i for i in tree.ids if i in via and inside(via[i])}
         for path, ds in dir_groups.items():
             tree.dirs[path] = [d["id"] for d in sorted(ds, key=canonical_key)]
         for path, fs in file_groups.items():
@@ -559,6 +608,26 @@ class GDriveAdapter:
             )
         if tree:
             tree.files.pop(path, None)
+
+    def rename_legacy_folder(self, folder: FolderRef, list_id: str, list_names: list[str]) -> str | None:
+        """Gives a list folder still named the old way ("Strandbox list", "Strandbox – <list name>") its neutral name
+        `Strandbox · <list code>`, when this account owns it; any other name is the user's and is left alone. Uses the
+        folder metadata of the last scan: one request, only when it renames. files.update (`PATCH files/{id}`, body
+        `{name}`) accepts drive.file (https://developers.google.com/workspace/drive/api/reference/rest/v3/files/update)
+        for folders the app created or the user picked (https://developers.google.com/workspace/drive/api/guides/api-specific-auth).
+        Returns the new name, or None."""
+        root = self._roots.get(folder.id) or self._meta(folder.id)
+        if not root.get("ownedByMe") or not is_legacy_folder_name(root.get("name", ""), list_names):
+            return None
+        name = drive_folder_name(list_id)
+        self._roots[folder.id] = self.http.json(
+            "PATCH",
+            f"{DRIVE_API}/files/{urllib.parse.quote(folder.id, safe='')}",
+            what=folder.id,
+            query={"fields": FILE_FIELDS},
+            json_body={"name": name},
+        )
+        return name
 
     def list_folders(self) -> tuple[list[str], list[str]]:
         """For a token with the drive.file scope, which only sees the folders the user picked and what the app created:

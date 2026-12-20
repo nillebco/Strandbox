@@ -7,6 +7,7 @@ import contextlib
 import json
 import re
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -71,6 +72,7 @@ from .storage import (
     StorageAdapter,
     StorageConflictError,
     StorageExistsError,
+    StorageNotFoundError,
 )
 from .v3 import archive_id, email_digest, open_archive, seal_archive
 from .ydoc import AppSpec, apply_updates, capture_update, doc_state, doc_state_json, new_doc, set_settings
@@ -84,6 +86,11 @@ RE_ARCHIVE = re.compile(r"^archive/(e_[a-z2-7]{32})/(k_[a-z2-7]{16})/(a_[a-z2-7]
 RE_DEVICE = re.compile(r"^d_[a-z2-7]+$")
 # Issue reason of an archive that fails validation (identical in TypeScript and Python).
 INVALID_ARCHIVE = "invalid archive"
+# Local store keys (client-private, not part of the format; the same as packages/core/src/engine.ts, proposal 0004):
+# `cache/list.json` (write-once, verified at every sync) and `fc/<path>` ("<rev>\n" + the storage content of member
+# documents, log and membership files, archives and key files addressed to this member: signed or encrypted bytes,
+# never decrypted content).
+K_MANIFEST = "cache/list.json"
 
 
 def iso_now() -> str:
@@ -186,8 +193,10 @@ class ListEngine:
         now: Callable[[], str] = iso_now,
         store: LocalStore | None = None,
         auto_upgrade: bool = False,
+        concurrency: int = 6,
     ):
         self.adapter = adapter
+        self.concurrency = max(1, concurrency)  # downloads in flight during a sync (as in TypeScript)
         self.auto_upgrade = auto_upgrade  # the owner's client upgrades a v2 list at its sync (FORMAT.md § 8.7)
         self.folder = folder
         self.me = me
@@ -202,6 +211,10 @@ class ListEngine:
         self._listing: list[FileMeta] = []
         self._paths: set[str] = set()
         self._remote: dict[str, tuple[str, bytes]] = {}
+        # last known storage content of the files the engine reads, by path: (rev, bytes); persisted under fc/
+        self._files: dict[str, tuple[str, bytes]] = {}
+        self._conflicts: list[str] = []
+        self._need_manifest = False
         self._eff: dict[str, bytes] = {}
         self._views: dict[str, _View] = {}
         self._keys: dict[str, dict[str, bytes]] = {}
@@ -301,16 +314,20 @@ class ListEngine:
         create_version: int = 3,
     ) -> "ListEngine":
         """`create_version` 2 makes the lists v2 clients made, for upgrade tests only."""
-        folder = adapter.create_folder(name)
-        e = cls(adapter, folder, me, app, now, store, auto_upgrade)
         list_id = new_list_id()
+        folder = adapter.create_folder(name, list_id=list_id)
+        e = cls(adapter, folder, me, app, now, store, auto_upgrade)
         genesis = genesis_epoch_id(list_id)
         key = generate_list_key()
         e.manifest = build_manifest(me.identity, list_id, now(), name, key, app.id, app.schema, v=create_version)
-        adapter.write(folder, "list.json", _enc(e.manifest), create_only=True)
+        manifest_bytes = _enc(e.manifest)
+        adapter.write(folder, "list.json", manifest_bytes, create_only=True)
+        e.store.put(K_MANIFEST, manifest_bytes)
         e._write_own_member_doc()
         wrapped = wrap_epoch_key(me.identity, me.identity.member_id, me.identity.age_recipient, list_id, genesis, key)
-        adapter.write(folder, f"keys/{genesis}/{key_id(key)}/{me.identity.member_id}.age", wrapped, create_only=True)
+        key_path = f"keys/{genesis}/{key_id(key)}/{me.identity.member_id}.age"
+        w = adapter.write(folder, key_path, wrapped, create_only=True)
+        e._cache_file(key_path, w.rev, wrapped)
         e._keys[genesis] = {key_id(key): key}
         e.sync()
         settings = {"name": name, "ntfy_server": DEFAULT_NTFY, "ntfy_topic": new_ntfy_topic(), "epoch": genesis}
@@ -328,18 +345,101 @@ class ListEngine:
         store: LocalStore | None = None,
         auto_upgrade: bool = False,
     ) -> "ListEngine":
-        """Opens a v2 or v3 list. Refuses (UnsupportedAppError), before any write, if the app or schema differs."""
+        """Opens a v2 or v3 list. Refuses (UnsupportedAppError), before any write, if the app or schema differs.
+
+        Files already in the local store with an unchanged rev are not downloaded again; `list.json` is downloaded
+        once, with the other files of the first sync. An invitee writes its member document, then applies the listing
+        it already has (no second listing of the folder)."""
         e = cls(adapter, folder, me, app, now, store, auto_upgrade)
-        e.manifest = parse_manifest(json.loads(adapter.read(folder, "list.json")))
-        assert_app_supported(e.manifest, app.id, app.schema)
+        e._load_file_cache()
+        cached = e.store.get(K_MANIFEST)  # list.json is write-once and verified at every sync
+        if cached is not None:
+            e.manifest = parse_manifest(json.loads(cached))
+            assert_app_supported(e.manifest, app.id, app.schema)
+        else:
+            e._need_manifest = True  # read by the first download, checked before anything is written
         e.sync()
-        mine = e._members.get(e._my_id)
-        if mine is None or not any(d["device_id"] == me.device.device_id for d in mine[0]["devices"]):
+        if not e._has_own_device():
             e._write_own_member_doc()
-            e.sync()
+            e._fetch(e._listing)
+            e._recompute()
+            if e._migrate():
+                e.sync()
         return e
 
-    def _write_own_member_doc(self) -> None:
+    def _has_own_device(self) -> bool:
+        mine = self._members.get(self._my_id)
+        return mine is not None and any(d["device_id"] == self.me.device.device_id for d in mine[0]["devices"])
+
+    # ------------------------------------------------------------ local file cache (as in TypeScript)
+    def _load_file_cache(self) -> None:
+        for k in self.store.keys("fc/"):
+            b = self.store.get(k)
+            nl = b.find(b"\n") if b is not None else -1
+            if b is not None and nl > 0:
+                self._files[k[3:]] = (b[:nl].decode(), b[nl + 1 :])
+
+    def _cache_file(self, path: str, rev: str, data: bytes) -> None:
+        if self._files.get(path) == (rev, data):
+            return
+        self._files[path] = (rev, data)
+        self.store.put(f"fc/{path}", utf8(f"{rev}\n") + data)
+
+    def _wanted(self, path: str) -> bool:
+        """Files the engine downloads: member documents, log and membership files, archives, own key files."""
+        k = RE_KEY.match(path)
+        mine = k is not None and k.group(3) == self._my_id
+        return bool(mine or RE_MEMBER.match(path) or RE_FILE.match(path) or RE_ARCHIVE.match(path))
+
+    def _read_cached(self, meta: FileMeta) -> bytes:
+        c = self._files.get(meta.path)
+        if c is not None and c[0] == meta.rev:
+            return c[1]
+        data = self.adapter.read(self.folder, meta.path)
+        self._cache_file(meta.path, meta.rev, data)
+        return data
+
+    def _try_read(self, path: str) -> bytes | None:
+        try:
+            return self.adapter.read(self.folder, path)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _download(self) -> list[FileMeta]:
+        """Network part of a sync: the listing, then every wanted file whose rev changed, `concurrency` at a time."""
+        listing = self.adapter.list(self.folder, "")
+        self._conflicts = sorted(getattr(self.adapter, "conflict_copies", lambda _f: [])(self.folder))
+        jobs: list[Callable[[], Any]] = []
+        for m in listing:
+            c = self._files.get(m.path)
+            if self._wanted(m.path) and (c is None or c[0] != m.rev):
+                jobs.append(lambda m=m: (m, self._try_read(m.path)))
+        manifest_meta = next((m for m in listing if m.path == "list.json"), None)
+        if self._need_manifest:
+            if manifest_meta is None:
+                raise StorageNotFoundError("list.json")
+            jobs.append(lambda: (manifest_meta, self.adapter.read(self.folder, "list.json")))
+        if f"members/{self._my_id}.json" not in {m.path for m in listing}:
+            jobs.append(lambda: (None, self.adapter.account()))  # needed to write the member document: warm it up
+        if len(jobs) <= 1 or self.concurrency == 1:
+            results = [j() for j in jobs]
+        else:
+            with ThreadPoolExecutor(max_workers=min(self.concurrency, len(jobs))) as pool:
+                results = list(pool.map(lambda j: j(), jobs))
+        for meta, data in results:
+            if meta is None or data is None:
+                continue  # a failed download is read again, and fails, where the file is used
+            if meta.path == "list.json":
+                manifest = parse_manifest(json.loads(data))
+                assert_app_supported(manifest, self.app.id, self.app.schema)
+                self.manifest = manifest
+                self.store.put(K_MANIFEST, data)
+                self._need_manifest = False
+            else:
+                self._cache_file(meta.path, meta.rev, data)
+        return listing
+
+    def _write_own_member_doc(self) -> FileMeta:
         """In v3 mode the document is of version 2 (digests); a version 1 document is removed first and created
         again, never overwritten in place (the provider's revision history would keep the email, FORMAT.md § 6)."""
         acct = self.adapter.account()
@@ -360,10 +460,20 @@ class ListEngine:
         if existing and v3 and existing[0]["v"] == 1:
             self.adapter.remove(self.folder, path, existing[1].rev)
             existing = None
+        data = _enc(doc)
         if existing:
-            self.adapter.write(self.folder, path, _enc(doc), existing[1].rev)
+            w = self.adapter.write(self.folder, path, data, existing[1].rev)
         else:
-            self.adapter.write(self.folder, path, _enc(doc), create_only=True)
+            w = self.adapter.write(self.folder, path, data, create_only=True)
+        self._wrote(w, data)
+        return w
+
+    def _wrote(self, w: FileMeta, data: bytes) -> None:
+        """Records a file this client just wrote: file cache, known paths, and the listing applied without a new one."""
+        if self._wanted(w.path):
+            self._cache_file(w.path, w.rev, data)
+        self._paths.add(w.path)
+        self._listing = sorted([m for m in self._listing if m.path != w.path] + [w], key=lambda m: m.path)
 
     # ------------------------------------------------------------ sync
     def sync(self) -> SyncReport:
@@ -376,8 +486,9 @@ class ListEngine:
                 break
         return self.report()
 
-    def _fetch(self) -> None:
-        self._listing = self.adapter.list(self.folder, "")
+    def _fetch(self, listing: list[FileMeta] | None = None) -> None:
+        """Downloads (unless `listing` is given: the listing already known, files from the cache) and reconciles."""
+        self._listing = self._download() if listing is None else listing
         self._paths = {m.path for m in self._listing}
         self._load_members()
         self._read_archives()
@@ -393,15 +504,14 @@ class ListEngine:
         self._fetch_issues = []
         self._repaired = []
         # § 10.4: conflict copies left by a sync client are reported and otherwise ignored
-        for path in sorted(getattr(self.adapter, "conflict_copies", lambda _f: [])(self.folder)):
+        for path in self._conflicts:
             self._fetch_issues.append(Issue(path, "conflict copy"))
         archived = {f"membership/{d}.jsonl" for d in self._prefixes}
         for path in sorted({p for p in by_path if RE_FILE.match(p)} | set(local) | archived):
             meta = by_path.get(path)
             r: bytes | None = None
             if meta is not None:
-                c = self._remote.get(path)
-                r = c[1] if c and c[0] == meta.rev else self.adapter.read(self.folder, path)
+                r = self._read_cached(meta)
                 self._remote[path] = (meta.rev, r)
             else:
                 self._remote.pop(path, None)
@@ -425,7 +535,7 @@ class ListEngine:
                 else:
                     w = self.adapter.write(self.folder, path, up, create_only=True)
                 self._remote[path] = (w.rev, up)
-                self._paths.add(path)
+                self._wrote(w, up)
                 self._repaired.append(path)
         self._fetch_issues.extend(self._prefix_issues.values())
 
@@ -442,7 +552,7 @@ class ListEngine:
             if (cached and cached[1].rev == meta.rev) or (bad and bad[0] == meta.rev):
                 continue
             try:
-                doc = validate_member_doc(json.loads(self.adapter.read(self.folder, meta.path)), mid)
+                doc = validate_member_doc(json.loads(self._read_cached(meta)), mid)
                 self._members[mid] = (doc, meta)
                 self._bad_members.pop(meta.path, None)
             except Exception as e:  # noqa: BLE001
@@ -460,6 +570,12 @@ class ListEngine:
         """Tentative keys and archives, until no new identity or key appears; then the archived prefixes."""
         key_paths = sorted(p for p in self._paths if (m := RE_KEY.match(p)) and m.group(3) == self._my_id)
         arch_paths = sorted(p for p in self._paths if RE_ARCHIVE.match(p))
+        by_path = {m.path: m for m in self._listing}
+
+        def read(path: str) -> bytes:
+            meta = by_path.get(path)
+            return self._read_cached(meta) if meta is not None else self.adapter.read(self.folder, path)
+
         for p in list(self._archives):
             if p not in self._paths:
                 del self._archives[p]
@@ -477,7 +593,7 @@ class ListEngine:
                 m = RE_KEY.match(path)
                 epoch, kid = m.group(1), m.group(2)  # type: ignore[union-attr]
                 try:
-                    data = self.adapter.read(self.folder, path)
+                    data = read(path)
                     key, by = unwrap_epoch_key(self.me.identity, data, self.list_id, epoch, kid, pub_of)
                 except UnknownWrapperError:
                     continue
@@ -495,9 +611,7 @@ class ListEngine:
                 if key is None:
                     continue
                 try:
-                    self._archives[path] = self._parse_archive(
-                        self.adapter.read(self.folder, path), epoch, kid, aid, key
-                    )
+                    self._archives[path] = self._parse_archive(read(path), epoch, kid, aid, key)
                     changed = True
                 except Exception:  # noqa: BLE001
                     self._bad_archives.add(path)
@@ -879,7 +993,7 @@ class ListEngine:
         else:
             meta = self.adapter.write(self.folder, path, up, create_only=True)
         self._remote[path] = (meta.rev, up)
-        self._paths.add(path)
+        self._wrote(meta, up)
         self._eff[path] = data
         self._recompute()
         return raws
@@ -902,9 +1016,10 @@ class ListEngine:
             if ident is None or path in self._paths:
                 continue
             data = wrap_epoch_key(self.me.identity, mid, ident["age_recipient"], self.list_id, epoch, key)
-            with contextlib.suppress(StorageExistsError):  # same path = same key: already done
-                self.adapter.write(self.folder, path, data, create_only=True)
-            self._paths.add(path)
+            try:
+                self._wrote(self.adapter.write(self.folder, path, data, create_only=True), data)
+            except StorageExistsError:  # same path = same key: already done
+                self._paths.add(path)
         self._keys.setdefault(epoch, {})[kid] = key
 
     def maintain(self) -> None:
