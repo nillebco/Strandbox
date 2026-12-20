@@ -161,3 +161,91 @@ describe("Google access in code mode (proposal 0005)", () => {
     expect(saved.at(-1)).toEqual({ token: "", expiresAt: 0, hint: "alice@example.com" });
   });
 });
+
+/** Identity Services stub for the token model (and the code model): records requests, answers at once. */
+function fakeGis(scope = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.appdata") {
+  const seen = { token: 0, code: 0 };
+  const ns = {
+    accounts: {
+      oauth2: {
+        initTokenClient: (c: { callback: (r: unknown) => void }) => {
+          const client = {
+            callback: c.callback,
+            requestAccessToken() {
+              seen.token++;
+              client.callback({ access_token: "ya29.hourly", expires_in: 3599, scope });
+            },
+          };
+          return client;
+        },
+        initCodeClient: (c: { callback: (r: unknown) => void }) => ({
+          requestCode() {
+            seen.code++;
+            c.callback({ code: "4/popup", scope });
+          },
+        }),
+        revoke: (_t: string, done: () => void) => done(),
+      },
+    },
+    picker: null,
+  };
+  return { gis: async () => ns as never, seen };
+}
+
+function setupWithGis(answer: Parameters<typeof fakeApi>[0]) {
+  const api = fakeApi(answer);
+  const g = fakeGis();
+  const auth = new GoogleAuth(cfg, {
+    fetch: api.f,
+    online: () => true,
+    storage: memoryStorage(),
+    origin: "https://strandbox.app",
+    standalone: () => false,
+    gis: g.gis,
+  });
+  const saved: (SavedToken | null)[] = [];
+  auth.onToken = (t) => saved.push(t);
+  return { auth, api, g, saved };
+}
+
+describe("Worker without its client secret (proposal 0008)", () => {
+  it("refresh answering 503 not_configured: token model for this page load, the refresh token is kept, a note is flagged", async () => {
+    const { auth, api, g, saved } = setupWithGis((route) =>
+      route === "refresh" ? { status: 503, body: { error: "not_configured" } } : { status: 200, body: { available: false } },
+    );
+    auth.restore(expired);
+    expect(auth.degraded).toBe(false);
+    // not "the token service could not be reached" forever: a reconnect is asked for
+    await expect(auth.getAccessToken()).rejects.toBeInstanceOf(GoogleSignInRequired);
+    expect(auth.degraded).toBe(true);
+    expect(auth.signedIn).toBe(false);
+    expect(saved.at(-1)?.refreshToken).toBe("1//r");
+    // the reconnect (a user gesture) uses the token model, with no further Worker call
+    const before = api.calls.length;
+    await auth.signIn("");
+    expect(g.seen).toEqual({ token: 1, code: 0 });
+    expect(api.calls.length).toBe(before);
+    expect(auth.signedIn).toBe(true);
+    expect(await auth.getAccessToken()).toBe("ya29.hourly");
+    // kept for the next page load, when the Worker may be back
+    expect(saved.at(-1)).toMatchObject({ token: "ya29.hourly", refreshToken: "1//r" });
+  });
+
+  it("a code exchange answering 503 not_configured switches the next sign-in to the token model", async () => {
+    const { auth, g } = setupWithGis((route) =>
+      route === "status" ? { status: 200, body: { available: true } } : { status: 503, body: { error: "not_configured" } },
+    );
+    await expect(auth.signIn("")).rejects.toThrow(/token service is unavailable/);
+    expect(auth.degraded).toBe(true);
+    await auth.signIn("");
+    expect(g.seen).toEqual({ token: 1, code: 1 });
+    expect(auth.signedIn).toBe(true);
+  });
+
+  it("status answering available: false flags the note (token model)", async () => {
+    const { auth, g } = setupWithGis(() => ({ status: 200, body: { available: false } }));
+    await auth.signIn("");
+    expect(g.seen.token).toBe(1);
+    expect(auth.degraded).toBe(true);
+  });
+});

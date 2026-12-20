@@ -8,9 +8,12 @@ import type { FakeDrive } from "@strandbox/storage-gdrive/fake";
  * the code "popup-code" (or fails to open when `popupFails`), and in redirect UX sends the page to its redirect_uri with
  * the code "redirect-code" and the state, as Google does. `window.__gis` counts the requests of this page load.
  */
-export const gisStub = (token: string, opts: { popupFails?: boolean } = {}) => `window.__gis = { token: 0, code: 0 };
+export const gisStub = (
+  token: string,
+  opts: { popupFails?: boolean; tokenExpiresIn?: number } = {},
+) => `window.__gis = { token: 0, code: 0 };
 window.google = { accounts: { oauth2: {
-  initTokenClient(c) { return { callback: c.callback, requestAccessToken() { window.__gis.token++; setTimeout(() => this.callback({ access_token: "${token}", expires_in: 3600 }), 0); } }; },
+  initTokenClient(c) { return { callback: c.callback, requestAccessToken() { window.__gis.token++; setTimeout(() => this.callback({ access_token: "${token}", expires_in: ${opts.tokenExpiresIn ?? 3600}, scope: "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.appdata" }), 0); } }; },
   initCodeClient(c) { window.__gisScope = c.scope; return { requestCode() {
     window.__gis.code++;
     if (c.ux_mode === "redirect") {
@@ -23,7 +26,13 @@ window.google = { accounts: { oauth2: {
 
 /** The Worker's /api/google/* (proposal 0005), mocked. Mutate `state` to change its answers; `calls` records requests. */
 export async function mockApi(context: BrowserContext, opts: { token: string; expiresIn?: number; available?: boolean }) {
-  const state = { available: opts.available ?? true, expiresIn: opts.expiresIn ?? 3599, refreshError: null as string | null };
+  const state = {
+    available: opts.available ?? true,
+    expiresIn: opts.expiresIn ?? 3599,
+    refreshError: null as string | null,
+    /** The Worker lost its client secret: status says unavailable, token and refresh answer 503 not_configured. */
+    notConfigured: false,
+  };
   const calls: { route: string; body: Record<string, unknown> }[] = [];
   await context.route("**/api/google/*", async (route) => {
     const req = route.request();
@@ -32,7 +41,8 @@ export async function mockApi(context: BrowserContext, opts: { token: string; ex
     calls.push({ route: name, body });
     if (req.method() !== "POST" || req.headers()["x-requested-with"] !== "XmlHttpRequest")
       return route.fulfill({ status: 403, json: { error: "missing_header" } });
-    if (name === "status") return route.fulfill({ json: { available: state.available } });
+    if (name === "status") return route.fulfill({ json: { available: state.available && !state.notConfigured } });
+    if (state.notConfigured && name !== "revoke") return route.fulfill({ status: 503, json: { error: "not_configured" } });
     if (name === "token")
       return route.fulfill({
         json: { access_token: opts.token, expires_in: state.expiresIn, refresh_token: `refresh-for-${String(body.code)}`, scope: "drive" },
@@ -91,7 +101,12 @@ window.gapi = { load(_lib, cb) { (cb.callback || cb)(); } };
   };
 })();`;
 
-export async function mockGoogle(context: BrowserContext, drive: FakeDrive, token = "token-1", gis: { popupFails?: boolean } = {}) {
+export async function mockGoogle(
+  context: BrowserContext,
+  drive: FakeDrive,
+  token = "token-1",
+  gis: { popupFails?: boolean; tokenExpiresIn?: number } = {},
+) {
   await context.route("https://accounts.google.com/gsi/client", (r) =>
     r.fulfill({ contentType: "text/javascript", body: gisStub(token, gis) }),
   );

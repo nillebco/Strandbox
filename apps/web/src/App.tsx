@@ -120,8 +120,13 @@ export function App() {
   /** A Google sign-in that failed, shown until dismissed (a sign-in never fails silently). */
   const [authError, setAuthError] = useState<string | null>(null);
 
+  /** Google's token service (the Worker) is unavailable: the token model, one-hour tokens (proposal 0008). */
+  const [degraded, setDegraded] = useState(false);
   useEffect(() => {
-    auth.onChange = setSignedIn;
+    auth.onChange = (s) => {
+      setSignedIn(s);
+      setDegraded(auth.degraded);
+    };
   }, [auth]);
 
   // back from Google in redirect UX (installed iOS web app, or a popup that could not open): take the code out of the
@@ -406,6 +411,11 @@ export function App() {
             <button type="button" className="link" onClick={() => setAuthError(null)}>
               dismiss
             </button>
+          </p>
+        )}
+        {degraded && me && (
+          <p className="muted small" role="status" data-testid="token-service-note">
+            Google's token service is unavailable: Google may ask you to sign in again every hour.
           </p>
         )}
         {body}

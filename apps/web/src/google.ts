@@ -136,7 +136,12 @@ export interface GoogleAuthDeps {
   online?: () => boolean;
   storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">;
   origin?: string;
+  /** Loads Google Identity Services (tests inject a stub). */
+  gis?: () => Promise<GoogleNs>;
 }
+
+/** The Worker runs but has no client secret (`/api/google/*` → 503 `not_configured`): the code model cannot work. */
+const notConfigured = (r: { status: number; body: { error?: string } }) => r.status === 503 && r.body.error === "not_configured";
 
 export class GoogleAuth {
   private tokenClient: TokenClient | null = null;
@@ -146,6 +151,11 @@ export class GoogleAuth {
   private refreshToken: string | undefined;
   private refreshing: Promise<string> | null = null;
   private mode: "code" | "token" | null;
+  /**
+   * The Worker answered that it cannot exchange or refresh (no client secret, proposal 0008): token model for this
+   * page load. The refresh token is kept (sealed) for the next page load.
+   */
+  private workerDown = false;
   private readonly doFetch: typeof fetch;
   /** Called when Google access was obtained or lost (for the UI). */
   onChange: (signedIn: boolean) => void = () => {};
@@ -162,7 +172,18 @@ export class GoogleAuth {
 
   /** Drive is usable without a prompt: a live access token, or a refresh token to get one. */
   get signedIn(): boolean {
-    return (this.token !== null && Date.now() < this.expiresAt) || this.refreshToken !== undefined;
+    return (this.token !== null && Date.now() < this.expiresAt) || (this.refreshToken !== undefined && !this.workerDown);
+  }
+
+  /** Google's token service (the Worker) is unavailable: one-hour tokens, Google may ask again every hour. */
+  get degraded(): boolean {
+    return this.workerDown;
+  }
+
+  /** Code mode is impossible for this page load: use the token model, keep the refresh token for later. */
+  private fallBackToTokenModel() {
+    this.workerDown = true;
+    this.mode = "token";
   }
 
   private get origin() {
@@ -218,6 +239,11 @@ export class GoogleAuth {
     try {
       const r = await this.api<{ available?: boolean }>("status", {});
       this.mode = r.status === 200 && r.body.available === true ? "code" : "token";
+      // a Worker that answers but cannot exchange codes (no secret): worth a note, unlike a local dev server without a Worker
+      if (this.mode === "token" && (r.status === 200 || notConfigured(r))) {
+        this.workerDown = true;
+        this.onChange(this.signedIn);
+      }
     } catch {
       // no Worker answer (local `vite dev`/`preview`, or a network failure): the token model works without it
       return "token";
@@ -232,6 +258,7 @@ export class GoogleAuth {
   }
 
   private async gis(): Promise<GoogleNs> {
+    if (this.deps.gis) return this.deps.gis();
     if (!this.cfg.clientId) throw new Error("VITE_GOOGLE_CLIENT_ID is not configured.");
     await loadScript("https://accounts.google.com/gsi/client");
     const g = window.google;
@@ -318,6 +345,12 @@ export class GoogleAuth {
       redirect_uri: redirectUri,
     });
     if (r.status !== 200 || !r.body.access_token) {
+      if (notConfigured(r)) {
+        // the code cannot be used any more; the next sign-in (a new user gesture) uses the token model
+        this.fallBackToTokenModel();
+        this.onChange(this.signedIn);
+        throw new Error("Google's token service is unavailable right now. Sign in with Google again: Google may then ask every hour.");
+      }
       if (r.status >= 500) throw new GoogleTokenServiceUnavailable();
       throw new Error(`Google sign-in failed (${r.body.error ?? r.status}).`);
     }
@@ -389,6 +422,14 @@ export class GoogleAuth {
           this.changed();
           throw new GoogleSignInRequired();
         }
+        if (notConfigured(r)) {
+          // the Worker lost its client secret: one-hour tokens from the token model at the next user gesture; the
+          // refresh token stays sealed and is tried again at the next page load
+          this.fallBackToTokenModel();
+          this.token = null;
+          this.changed();
+          throw new GoogleSignInRequired();
+        }
         // a Worker or Google hiccup: keep the refresh token and retry at the next sync
         throw new GoogleTokenServiceUnavailable();
       } finally {
@@ -403,7 +444,7 @@ export class GoogleAuth {
     if (this.token && !opts?.refresh && Date.now() < this.expiresAt) return this.token;
     // offline, nothing is attempted: no request to the Worker, no popup, and the refresh token stays
     if (!this.online) throw new DriveOfflineError();
-    if (this.refreshToken) return this.refresh();
+    if (this.refreshToken && !this.workerDown) return this.refresh();
     this.token = null;
     this.changed();
     if (this.mode !== "token") throw new GoogleSignInRequired();
