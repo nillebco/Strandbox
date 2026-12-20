@@ -29,9 +29,7 @@ def titles(e):
 
 
 def test_three_members_full_scenario(tmp_path):
-    (aa, am), (ba, bm), (ca, cm), (ma, mm) = (
-        actor(tmp_path, n) for n in ("alice", "bob", "carol", "mallory")
-    )
+    (aa, am), (ba, bm), (ca, cm), (ma, mm) = (actor(tmp_path, n) for n in ("alice", "bob", "carol", "mallory"))
     A = ListEngine.create(aa, am, ops.TASKS_APP, "groceries")
     root = tmp_path / "groceries"
     register(root, "alice", "bob", "carol", "mallory")
@@ -44,7 +42,7 @@ def test_three_members_full_scenario(tmp_path):
     A.invite("bob@example.com")
     folder = aa.folder(root)
     B = ListEngine.open(ba, folder, bm, ops.TASKS_APP)
-    assert not B.has_key(1) and titles(B) == []
+    assert not B.has_key() and titles(B) == []
 
     # Mallory: access outside the protocol + a document impersonating Carol's email
     aa.share(folder, "mallory@example.com")
@@ -87,11 +85,13 @@ def test_three_members_full_scenario(tmp_path):
 
     # removing Carol
     topic = A.state()["settings"]["ntfy_topic"]
-    assert A.remove(cm.identity.member_id) == 2
+    epoch = A.remove(cm.identity.member_id, rotate=True)
+    assert epoch.startswith("e_") and A.epoch == epoch
     assert A.state()["settings"]["ntfy_topic"] != topic
     with pytest.raises(StorageAccessError):
         C.sync()
-    assert not (root / "keys" / "2" / f"{cm.identity.member_id}.age").exists()
+    wrapped = sorted(p.name for p in (root / "keys" / epoch).glob("*/*.age"))
+    assert wrapped == sorted(f"{m.identity.member_id}.age" for m in (am, bm))
     B.sync()
     TaskList(B).create("Secret after removal")
     A.sync()
@@ -115,7 +115,7 @@ def test_unknown_format_version_refused(tmp_path):
     A = ListEngine.create(aa, am, ops.TASKS_APP, "l")
     p = tmp_path / "l" / "list.json"
     m = json.loads(p.read_text())
-    m["v"] = 2
+    m["v"] = 3
     p.write_text(json.dumps(m))
     with pytest.raises(ValueError, match="version"):
         ListEngine.open(aa, A.folder, am, ops.TASKS_APP)

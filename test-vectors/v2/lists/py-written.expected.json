@@ -1,0 +1,104 @@
+{
+ "epoch": "e_oetib6vlib3ipwhajdzlevpzc4tmmu4x",
+ "heads": [
+  "e_oetib6vlib3ipwhajdzlevpzc4tmmu4x"
+ ],
+ "owner": "fyzjpzewln7be6rzt2spp4yx",
+ "active": [
+  "fyzjpzewln7be6rzt2spp4yx",
+  "y6jv573c2jwnrzv4jql7fovo"
+ ],
+ "issues": [
+  {
+   "path": "log/d_hqolyv3y6xpeaohz.jsonl",
+   "line": 3,
+   "reason": "beyond rotation cutoff"
+  },
+  {
+   "path": "membership/d_6hj3betuzw2zogd7.jsonl",
+   "line": 1,
+   "reason": "not signed by the owner"
+  }
+ ],
+ "state": {
+  "settings": {
+   "ntfy_topic": "6ku6pl5qaqjozxutpqks5slefa",
+   "epoch": "e_oetib6vlib3ipwhajdzlevpzc4tmmu4x",
+   "name": "py-written",
+   "ntfy_server": "https://ntfy.sh"
+  },
+  "tasks": {
+   "T-AFTER": {
+    "order": "T-AFTER",
+    "parent": "T-LEAK",
+    "title": "After the merge (Python)",
+    "priority": 0,
+    "due": null,
+    "done": false,
+    "deleted": false,
+    "labels": [],
+    "notes": ""
+   },
+   "T-LEAK": {
+    "priority": 3,
+    "order": "T-LEAK",
+    "done": false,
+    "due": null,
+    "deleted": false,
+    "labels": [
+     "roof"
+    ],
+    "notes": "",
+    "title": "Fix the leak",
+    "parent": null
+   },
+   "T-MOW": {
+    "labels": [],
+    "deleted": false,
+    "done": true,
+    "order": "T-MOW",
+    "due": "2027-04-01",
+    "priority": 0,
+    "parent": null,
+    "title": "Mow the lawn",
+    "notes": ""
+   },
+   "01MA998HBXNBN1CH1V70YXZJCZ": {
+    "due": null,
+    "parent": null,
+    "priority": 0,
+    "deleted": false,
+    "order": "01MA998HBXNBN1CH1V70YXZJCZ",
+    "labels": [],
+    "title": "from carol, after her removal (no rotation)",
+    "done": false,
+    "notes": ""
+   },
+   "T-BULB": {
+    "labels": [
+     "groceries",
+     "home"
+    ],
+    "done": false,
+    "deleted": true,
+    "order": "T-BULB",
+    "title": "Buy light bulbs 💡",
+    "parent": null,
+    "notes": "",
+    "due": null,
+    "priority": 0
+   },
+   "T-OWNER": {
+    "labels": [],
+    "order": "T-OWNER",
+    "done": false,
+    "due": null,
+    "deleted": false,
+    "priority": 0,
+    "title": "From the new owner",
+    "parent": null,
+    "notes": ""
+   }
+  }
+ }
+}

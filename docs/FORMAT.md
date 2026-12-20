@@ -1,14 +1,14 @@
-# Strandbox file format — version 1
+# Strandbox file format — version 2
 
-> This document is **authoritative** for the file format. It was derived from the original design spec ([SPEC.md](SPEC.md), historical); every divergence from that spec is listed in § 13.
+> This document is **authoritative** for the file format. Version 1 is frozen and described in [FORMAT-v1.md](FORMAT-v1.md); clients can still read v1 lists but only write v2. The original design spec is [SPEC.md](SPEC.md) (historical). Decisions and divergences are listed in § 13; the motivation for v2 is in [proposals/0001-membership-hardening.md](proposals/0001-membership-hardening.md).
 > The two implementations (TypeScript `packages/*`, Python `python/`) are locked together by the vectors in `test-vectors/` (§ 12).
 
 Strandbox has two layers:
 
 - the **kernel** (§ 1–10) knows nothing about what a list contains: identities, members, epochs, key wrapping, signed hash-chained logs, and applying encrypted Yjs updates to a `Y.Doc`;
-- a **domain** (§ 11) defines what lives in that `Y.Doc`. The reference domain is `tasks`. A list declares its domain in `list.json` (`app`), and a client refuses a list whose domain or schema version it does not know.
+- a **domain** (§ 11) defines what lives in that `Y.Doc`. A list declares its domain in `list.json` (`app`), and a client refuses a list whose domain or schema version it does not know.
 
-The word "list" below means "one shared, encrypted Strandbox document", whatever its domain.
+"List" below means "one shared, encrypted Strandbox document", whatever its domain. A list is **one shared folder**.
 
 ## 1. Conventions
 
@@ -19,8 +19,11 @@ The word "list" below means "one shared, encrypted Strandbox document", whatever
 | Base32 | RFC 4648, **lowercase, no padding** (`b32`). |
 | Hex | lowercase. |
 | Timestamps `ts` / `added` / `created` | ISO 8601 UTC to the second, `YYYY-MM-DDTHH:MM:SSZ`. Informational only. |
-| Canonical JSON | **JCS (RFC 8785)**. The format only uses safe integers (\|n\| ≤ 2⁵³−1): any float is refused, which removes number-serialization differences between implementations. |
+| Canonical JSON | **JCS (RFC 8785)**, safe integers only (\|n\| ≤ 2⁵³−1), no floats. |
 | JSONL | one line = `JCS(object)` + `"\n"`. A non-canonical line, or a trailing remainder without `"\n"`, is invalid. |
+| Line hash | `lh(line) = hex(SHA-256(bytes of the line without "\n"))`. |
+| Tagged hash | `H2(tag, obj) = SHA-256(UTF8("strandbox/v2/" + tag + "\n") \|\| JCS(obj))`. |
+| Head | `[seq, hash]`: the `seq` and line hash of the last line of a JSONL file as seen by someone; `[0, genesis]` for an empty or absent file (§ 9.2). |
 | Randomness | `crypto.getRandomValues` (TS), libsodium `randombytes` (Python). |
 
 ## 2. Identifiers
@@ -29,56 +32,62 @@ The word "list" below means "one shared, encrypted Strandbox document", whatever
 |---|---|---|
 | `member-id` | `b32(SHA-256(member ed25519_pub)[0:15])` — 24 characters | `cms3qugcq4mrn2xcapyo7q6i` |
 | `device-id` | `"d_" + b32(SHA-256(device ed25519_pub)[0:10])` — 18 characters | `d_cms3qugcq4mrn2xc` |
-| `list_id` | `b32(16 random bytes)` — 26 characters | `xe7tmtpevriojvsi52n7ewkydm` |
+| `list_id` | `b32(16 random bytes)` — 26 characters | |
+| `epoch-id` | `"e_" + b32(H2("epoch", desc)[0:20])` — 34 characters, see § 8.4 | |
+| `key-id` | `"k_" + b32(SHA-256(UTF8("strandbox/v2/key-id\n") \|\| key)[0:10])` — 18 characters | |
 | ntfy topic | `b32(16 random bytes)`, regenerated at each epoch | |
 | app id | `^[a-z][a-z0-9._-]{0,63}$` | `tasks` |
 
-`member-id` and `device-id` are **verifiable**: a reader recomputes the hash of the public key and refuses the document if the file name or the field does not match.
+`member-id`, `device-id`, `epoch-id` and `key-id` are **verifiable**: a reader recomputes them and refuses any object whose name or field does not match.
 
 ## 3. Folder layout
 
 ```
 <list>/
-  list.json                       manifest signed by the creator (format, app, list_id, encrypted name)
-  members/<member-id>.json        a member's public document (written by that member only)
-  keys/<epoch>/<member-id>.age    list key of the epoch, wrapped with age for this member
-  membership/<device-id>.jsonl    signed invite/admit/remove log (written by this device)
-  log/<device-id>.jsonl           operations log (encrypted Yjs updates)
-  snapshots/<device-id>.json      (v2, not implemented)
+  list.json                                 manifest signed by the creator               (write-once)
+  members/<member-id>.json                  a member's public document                    (rewritten by that member only)
+  keys/<epoch-id>/<key-id>/<member-id>.age  a key of that epoch, wrapped for this member  (write-once)
+  membership/<device-id>.jsonl              signed membership log (§ 8)                   (appended by this device only)
+  log/<device-id>.jsonl                     operations and checkpoints                    (appended by this device only)
+  snapshots/<device-id>.json                (not implemented)
 ```
 
-No file is written by two clients, except `keys/<epoch>/<member-id>.age` in case of concurrent removals (§ 13).
+**Write discipline.** Write-once files are written with the storage adapter's **create-only** mode (the write fails if the path exists; Dropbox `mode: add` without autorename, Drive create with a precondition) and are never overwritten. If a create-only write of a key file fails because the path exists, the writer treats it as done: the path is derived from the key itself, so the file can only hold the same key. Append-only files are rewritten by their owner with the provider's revision check (`ifRev`), always as a byte extension of the previous content, except for repair (§ 10.3).
+
+No path is ever written by two clients with different meaningful content; that is what removes the v1 conflict on `keys/<epoch>/<member-id>.age`.
 
 ## 4. Signatures
 
-All signatures are Ed25519 (RFC 8032, deterministic) over a message **with domain separation**:
+All signatures are Ed25519 (RFC 8032) over a message with domain separation:
 
 ```
-message = UTF8("strandbox/v1/" + kind + "\n") || JCS(object without its "sig" key)
+message = UTF8("strandbox/v<n>/" + kind + "\n") || JCS(object without its "sig" key)
 sig     = b64(Ed25519(key, message))
 ```
 
-| `kind` | Object | Signing key |
-|---|---|---|
-| `list` | `list.json` | creator's identity |
-| `member` | `members/<id>.json` | member's identity |
-| `membership` | `membership/` entry | identity of the author (`by`) |
-| `listkey` | list-key envelope (§ 7) | identity of the wrapper (`by`) |
-| `log` | `log/` line | device key |
+| `kind` | `n` | Object | Signing key |
+|---|---|---|---|
+| `list` | 2 | `list.json` | creator's identity |
+| `member` | 1 | `members/<id>.json` (unchanged from v1) | member's identity |
+| `membership` | 2 | `membership/` entry | identity of the author (`by`) |
+| `listkey` | 2 | key envelope (§ 7) | identity of the wrapper (`by`) |
+| `log` | 2 | `log/` line | device key |
 
 ## 5. `list.json`
 
 ```json
 {"app":{"id":"tasks","schema":1},"created":"2026-12-19T10:00:00Z","creator":"<member-id>","format":"strandbox",
- "list_id":"<list_id>","name":{"ct":"<b64>","epoch":1,"nonce":"<b64 24 B>"},"sig":"<b64>","v":1}
+ "list_id":"<list_id>","name":{"ct":"<b64>","kid":"<key-id>","nonce":"<b64 24 B>"},"sig":"<b64>","v":2}
 ```
 
-- Opening is refused if `format ≠ "strandbox"` or `v ≠ 1`.
-- `app` names the domain: `id` (see § 2) and `schema` (integer ≥ 1). It is covered by the creator's signature. **Kernel check:** a client opens a list only with the `{id, schema}` it implements; otherwise it refuses with an explicit error ("unknown application" / "unsupported schema") **before writing anything** to the folder.
-- `name`: XChaCha20-Poly1305, list key of epoch 1, AAD = `UTF8("strandbox/v1/list-name\n" + list_id)`.
-- The `list` signature is verified with `ed25519_pub` from `members/<creator>.json`. The creator is the root of trust for admissions.
+- `format` must be `"strandbox"`. `v = 2` is this document; `v = 1` is opened by the read-only v1 reader; anything else is refused.
+- `app`: `id` and `schema` (integer ≥ 1), covered by the signature. A client opens a list only with the `{id, schema}` it implements; otherwise it refuses ("unknown application" / "unsupported schema") **before writing anything**.
+- `name`: XChaCha20-Poly1305 under the genesis-epoch key named by `kid`, AAD = `UTF8("strandbox/v2/list-name\n" + list_id)`.
+- The `list` signature is verified with `ed25519_pub` from `members/<creator>.json`. The creator is the root of trust for membership.
 
 ## 6. `members/<member-id>.json`
+
+Unchanged from v1 (`"v": 1`, signature kind `member` with `n = 1`):
 
 ```json
 {"accounts":[{"account_id":"dbid:AAH...","email":"alice@example.com","provider":"dropbox"}],
@@ -86,85 +95,183 @@ sig     = b64(Ed25519(key, message))
  "ed25519_pub":"<b64>","sig":"<b64>","v":1}
 ```
 
-Validation: `v = 1`; `member-id(ed25519_pub)` = file name; `age_recipient` starts with `age1` (post-quantum age recipients `age1pq…` are refused, see § 13); every `device_id` = `device-id(ed25519_pub)`; valid `member` signature.
-A member adds a device by rewriting their document (concurrency control with `ifRev`).
+Validation: `member-id(ed25519_pub)` = file name; `age_recipient` starts with `age1` and not `age1pq`; every `device_id` = `device-id(ed25519_pub)`; valid signature.
 
-## 7. `keys/<epoch>/<member-id>.age`
+## 7. Keys: `keys/<epoch-id>/<key-id>/<member-id>.age`
 
-An age v1 file (X25519 recipient `age1…`, binary non-armored format) whose plaintext is:
+An age v1 file (X25519 recipient, binary format) whose plaintext is the JCS of:
 
 ```json
-{"by":"<wrapper member-id>","epoch":2,"key":"<b64 32 B>","list_id":"…","member":"<recipient member-id>","sig":"…","v":1}
+{"by":"<wrapper member-id>","epoch":"<epoch-id>","key":"<b64 32 B>","kid":"<key-id>","list_id":"…","member":"<recipient member-id>","sig":"…","v":2}
 ```
 
-serialized with JCS and signed (`listkey`) by the wrapper's identity. On read: `list_id`, `epoch` and `member` must match, and `by` must be an admitted member not removed at that epoch (`epoch < removedAt(by)`). Without this signature, any account with access to the folder could substitute a key it knows (§ 13).
+Acceptance: `list_id`, `epoch`, `kid`, `member` match the list and the path; `kid = key-id(key)`; valid `listkey` signature by `by`; `by` is admitted (§ 8.2) and `by ∉ excluded(epoch)` (§ 8.4).
+
+- **An epoch may have several keys.** Any member may publish a candidate key for an epoch (normally only the owner device that rotated does; a merge epoch gets one from each member that merged). Every accepted candidate is a valid key of the epoch; each log line names the key it uses (`kid`, § 9.1).
+- **Writers use the lowest `key-id`** (byte order of the string) among the accepted candidates they hold for the current epoch. Two members who publish candidates concurrently therefore converge on one key without coordination, and lines written under the other candidate in the meantime stay readable.
+- **Top-up.** A member who holds a candidate key of an epoch wraps it for any current member who has no file for that `key-id` (this also covers an owner device that crashed between writing its `rotate` entry and its key files).
+- **Admission** (decision pending snapshots): the admitting member wraps, for the new member, every key it holds of **every epoch**, so the new member can rebuild the document from the logs. A new member therefore reads the whole history.
 
 ## 8. `membership/<device-id>.jsonl`
 
-Each line:
+### 8.1 Roles and entries
 
-```json
-{"by":"<member-id>","email":"bob@example.com","epoch":<current epoch>,"op":"invite","prev":"<hex>","provider":"dropbox","seq":1,"sig":"…","ts":"…","v":1}
-{"by":"…","epoch":1,"member":"<member-id>","op":"admit","prev":"…","seq":2,"sig":"…","ts":"…","v":1}
-{"by":"…","epoch":1,"member":"<member-id>","new_epoch":2,"op":"remove","prev":"…","seq":3,"sig":"…","ts":"…","v":1}
-```
+A list has exactly **one owner**: its creator at first, then whoever ownership was transferred to. The intent is that the protocol owner is also the owner of the shared folder at the provider (mapping of a protocol transfer to a Dropbox/Drive ownership transfer: **to verify**, not specified here).
 
-- Exact fields per `op` (any extra or missing field invalidates the line).
-- Chain: same rules as `log/` (§ 9.2), genesis `kind = "membership"`.
-- `by` must exist in `members/` and list the `device-id` of the file name; `membership` signature by the identity of `by`.
-- `remove.new_epoch > epoch`.
+| Action | Who |
+|---|---|
+| invite, admit, declare a merge epoch | any member |
+| leave (remove oneself) | any member except the owner |
+| remove another member, rotate the key, transfer ownership | **the owner only** |
 
-### 8.1 Membership state (deterministic)
+Each line has the common fields `v` (= 2), `seq`, `prev`, `ts`, `epoch`, `by`, `op`, `sig`, plus exactly the fields of its `op`:
 
-1. `admitted` = fixed point starting from `{creator}`: an `admit` entry is valid if its author is admitted and not removed at its epoch.
-2. `removedAt[m]` = min of `new_epoch` over the valid `remove` entries targeting `m`.
-3. An entry by member `x` is valid if `x ∈ admitted` and (`x` is not removed or `entry.epoch < removedAt[x]`). Consequence: two concurrent cross-removals both apply.
-4. `current epoch` = max(1, `new_epoch` of valid `remove` entries). `active = admitted \ dom(removedAt)`.
-5. A removed member cannot be re-admitted (v1).
+| `op` | Extra fields | Meaning |
+|---|---|---|
+| `invite` | `provider`, `email` | the folder was shared with this account |
+| `admit` | `member` | `member` joins the list |
+| `leave` | `seen` | `by` leaves the list |
+| `remove` | `gen`, `member`, `seen` | the owner removes `member`; **no new key** |
+| `rotate` | `gen`, `cutoff` | the owner starts a new epoch (new key) whose parent is `epoch` |
+| `transfer` | `gen`, `member`, `seen` | the owner hands ownership to `member` |
+| `merge` | `parents` | declares the merge epoch of `parents` (§ 8.4) |
 
-### 8.2 Admission (checked by the admitting member)
+- `epoch`: the current epoch of the author when writing (for `rotate`: the parent of the new epoch; for `merge`: the merge epoch id itself).
+- `gen`: the ownership generation the author acts under: 0 for the creator, +1 at each transfer.
+- `seen`: map `device-id → head` of `membership/` files. In `remove`: the files of **the removed member's devices**, as accepted by the owner. In `leave` and `transfer`: the files of the author's **other** devices. It fixes which entries of that member still count (below).
+- `cutoff` (rotate): map `member-id → {device-id → head}` giving, for **every member removed or gone at that time** and each of its devices, the head of its `log/` file as accepted by the owner (`{}` for a member with no log).
+- `parents` (merge): at least two distinct epoch ids, sorted.
+- Chain rules: § 9.2 with `kind = "membership"`. `by` must exist in `members/` and list the `device-id` of the file name.
 
-For a `members/<id>.json` with no wrap: valid signature; an account declared for the list's provider; the file's `modifiedBy.accountId` = the declared `account_id` (and `modifiedBy.email`, when provided, = the declared email, case-insensitive); a valid `invite` entry for that provider and email. The admitting member then writes `keys/<e>/<id>.age` **for every epoch whose key it holds** (§ 13), then an `admit` entry.
+An entry `e` is **within** an entry `x` of the same member iff they are in the same file and `e.seq < x.seq`, or they are in different files and `e.seq ≤ x.seen[e's device][0]` (a missing device counts as 0).
+
+### 8.2 Membership state (deterministic)
+
+The state is a pure function of the set of chain-valid entries; it does not depend on the order in which files or lines are read.
+
+**Owners.** `owner₀ = creator`. For `g = 0, 1, …`: among the `transfer` entries with `gen = g`, `by = owner_g`, `member ≠ by`, whose `member` has been admitted by someone (rule "admitted" below, ignoring limits) and is not the target of a `remove` entry of a generation `< g`, or of generation `g` and within the transfer, the one with the **lowest line hash** is `T_g`, and `owner_{g+1} = T_g.member`. If there is none, `owner_g` is the current owner.
+
+**Owner entries.** A `remove`, `rotate` or `transfer` entry `e` is valid iff `e.by = owner_{e.gen}`, and, if `T_{e.gen}` exists and is not `e`, `e` is within `T_{e.gen}`; a `remove` must also have `member ≠ by`. Every other `remove` / `rotate` / `transfer` entry is **ignored by every client and reported** as the sync issue `not signed by the owner`. So an ordinary member cannot remove or rotate, and a former owner's owner-only entries written after its transfer have no effect.
+
+**Leaving.** A `leave` entry is valid unless its author is the current owner (issue `the owner cannot leave`); the owner transfers first.
+
+**Limits.** A member is *gone* once it is the target of a valid `remove` or the author of a valid `leave`. An entry of a gone member still counts iff it is within at least one of those entries. A gone member is never admitted again (it would need a new identity).
+
+**Admitted.** Least fixed point: every owner (the creator and each transfer target) is admitted; `m` is admitted if an `admit` of `m` exists whose author is admitted and whose entry counts under the limits.
+
+**Members** = admitted members that are not gone. The owner is always a member.
+
+### 8.3 Removal without rotation — what it does and does not give
+
+`remove` (and `leave`) is: provider `unshare` + the signed entry. Clients stop listing the member and its devices, stop wrapping keys for it, and ignore its later membership entries (limits above). **Nothing is re-encrypted and no key changes.** The removed member keeps the list key, everything it already read, and its valid device signatures. Consequences, accepted as the default trade-off:
+
+- Confidentiality of later data against a removed member rests **only on the provider's share permissions**. If it regains read access to the folder (re-share, the folder moved under a shared parent), it can decrypt everything written since.
+- There is **no cutoff** on its `log/` files: lines it wrote before the unshare took effect, and any line it manages to write later, are accepted by every client like before. Clients agree because the rule is the same for all (accept every chain-valid line); see proposal 0001, "Open question".
+- `listAccess` (§ storage adapter) is how a client notices that a non-member has access again.
+
+To actually cut a member off, the owner **rotates** (§ 8.4), alone or as "remove and rotate".
+
+### 8.4 Epochs, rotation and the merge rule
+
+**Epochs are content-addressed.** With `desc` the JCS object below, `epoch-id = "e_" + b32(H2("epoch", desc)[0:20])`:
+
+| Epoch | `desc` | Parents |
+|---|---|---|
+| genesis | `{"kind":"genesis","list_id":L}` | none |
+| created by a valid `rotate` entry | `{"entry":lh(entry line),"kind":"rotate","list_id":L,"parent":entry.epoch}` | `entry.epoch` |
+| merge | `{"kind":"merge","list_id":L,"parents":[...sorted]}` | `parents` |
+
+- A valid `rotate` entry whose `epoch` exists creates an epoch. `excluded(E) = excluded(parent) ∪ keys(cutoff)`: the members that were gone when it was created.
+- A `merge` entry is accepted iff all its parents exist, `epoch` is their merge id, and its author is admitted and the entry counts under the limits. `excluded(M) = ⋃ excluded(parent)`.
+- The **heads** are the epochs that are not a parent of another epoch. One head: it is the **current epoch**. Writers always use the current epoch.
+
+**Rotation** (owner): append the `rotate` entry, then publish a fresh key for the new epoch to the current members (§ 7), then regenerate the ntfy topic. From then on (§ 9.3) the lines of the members listed in `cutoff` are cut at the recorded heads, and they hold no key of the new epoch.
+
+**Concurrent rotations** can only come from two devices of the owner. They create sibling epochs, hence several heads and no current epoch. **Any member that observes several heads, before it writes anything else, appends a `merge` entry whose parents are all the heads it sees**, then publishes a candidate key for the merge epoch to the current members (§ 7).
+
+**Convergence.** Let all clients have read the same files and let no new `rotate` be written. (a) They compute the same owners, members, epochs and heads (§ 8.2 is a function of the entry set). (b) With several heads `Hs`, every merging client declares `merge(Hs)`, the same id; after it the only head is `merge(Hs)`. (c) Merges of different head sets are themselves heads and (b) applies again; each merge strictly reduces the number of heads among the epochs known at that time, and new heads only appear with new `rotate` entries. (d) Concurrent candidate keys for one epoch are all valid and writers pick the lowest `key-id`.
+
+*Why a merge epoch and not "lowest epoch id wins":* picking one sibling would silently discard the other rotation, which may be the one that excluded a member (the winning key could have been wrapped for that member by the device that had not seen the removal); the owner would have to notice and rotate again, and that second rotation can collide in the same way. The merge id depends only on its parents, so concurrent merges coincide and the process ends, and the merge key is wrapped for the members as computed by § 8.2, which already reflects every removal.
+
+### 8.5 Admission (checked by the admitting member)
+
+For a `members/<id>.json` whose member is neither a member nor gone: valid signature; an account declared for the list's provider; the file's `modifiedBy.accountId` = the declared `account_id` (and `modifiedBy.email`, when provided, = the declared email, case-insensitive); an `invite` entry for that provider and email whose author is a current member. The admitting member then writes the key files (§ 7), then an `admit` entry.
+
+### 8.6 Ownership transfer
+
+The owner appends a `transfer` entry naming a current member, with `gen` = its generation. Two transfers of the same generation (two devices of the owner) are resolved by the lowest line hash (§ 8.2); the owner is trusted for this choice. A list whose owner is gone without transferring cannot remove members or rotate any more (accepted limit).
 
 ## 9. `log/<device-id>.jsonl`
 
-### 9.1 Line
+### 9.1 Lines
+
+Operation line — exactly these fields:
 
 ```json
-{"ct":"<b64>","epoch":1,"nonce":"<b64 24 B>","prev":"<hex 64>","seq":1,"sig":"<b64>","ts":"2026-12-19T10:00:00Z","v":1}
+{"ct":"<b64>","epoch":"<epoch-id>","kid":"<key-id>","nonce":"<b64 24 B>","prev":"<hex 64>","seq":1,"sig":"<b64>","t":"op","ts":"…","v":2}
 ```
 
-Exactly these 8 fields.
+- `ct = XChaCha20-Poly1305(key[kid], nonce, payload, AAD)`, `AAD = UTF8("strandbox/v2/log-aad\n") || JCS({"device":<device-id>,"epoch":…,"kid":…,"list_id":…,"seq":…})`.
+- `payload` = a Yjs **v1** update for **one** non-empty transaction.
 
-- `ct = XChaCha20-Poly1305(list key[epoch], nonce, payload, AAD)` (libsodium IETF construction, 16-byte tag at the end).
-- `AAD = UTF8("strandbox/v1/log-aad\n") || JCS({"device":<device-id>,"epoch":e,"list_id":<list_id>,"seq":s})`.
-- `payload` = a Yjs **v1** update (Yjs `update` event / `encodeStateAsUpdate`, pycrdt `observe` / `get_update`) for **one** non-empty transaction.
-- `sig` = the device's `log` signature.
+Checkpoint line — exactly these fields, nothing encrypted:
 
-### 9.2 Chain and validation (in order)
+```json
+{"heads":{"log":{"<device-id>":[12,"<hex>"]},"membership":{"<device-id>":[3,"<hex>"]}},"prev":"<hex 64>","seq":2,"sig":"<b64>","t":"cp","ts":"…","v":2}
+```
 
-1. line = exact JCS of the object; expected fields and types; `v = 1`;
-2. device signature (key read from the `members/` document that lists this `device-id`);
+`heads` are the heads of every `log/` and `membership/` file the device has accepted, its own files included (its own `log/` head is the line before the checkpoint). Checkpoints have one purpose: **making truncation and divergence provable** to clients that never saw the missing lines (§ 10.2). They play no part in accepting lines. A device should write one from time to time (the implementations do so every 16 operation lines when any head changed, and on request).
+
+### 9.2 Chain validation (in order)
+
+1. line = exact JCS of the object; expected fields and types; `v = 2`;
+2. signature (device key for `log/`, identity of `by` for `membership/`);
 3. strictly increasing `seq` (first ≥ 1, gaps allowed);
-4. `prev` = `hex(SHA-256(bytes of the previous line without "\n"))`; for the first line, `prev = hex(SHA-256(UTF8("strandbox/v1/log\n" + list_id + "\n" + device-id)))` (genesis bound to the list and the device);
-5. non-decreasing `epoch` within a file.
+4. `prev` = line hash of the previous line; for the first line, `genesis = hex(SHA-256(UTF8("strandbox/v2/<kind>\n" + list_id + "\n" + device-id)))` with `kind` = `log` or `membership`.
 
-At the first failure, **the line and the whole rest of the file are ignored** and the issue is reported (`{path, line, reason}`, `line` starting at 1). Then, for each valid line:
+At the first failure, **the line and the whole rest of the file are ignored** and an issue `{path, line, reason}` is reported (`line` starting at 1).
 
-- author not admitted → the file is left pending (re-read later);
-- author removed and `epoch ≥ removedAt` → line and rest ignored;
-- key of the epoch missing → stop at this line, resume at the next sync;
-- decryption failure or invalid Yjs update → issue, rest ignored.
+### 9.3 Acceptance of chain-valid lines
 
-Incremental read: the reader keeps a cursor `(offset, last_seq, prev, last_epoch)` per file and only validates the bytes after `offset` when the `rev` changes; a file shorter than `offset` is reported as "file truncated".
+Let `d` be the device, `y` its owner (the member whose document lists `d`). `y` must be admitted (§ 8.2); otherwise the file waits. Lines are examined in order:
 
-## 10. The Y.Doc: kernel part
+1. **Rotation cutoff.** If `y` appears in the `cutoff` of at least one valid `rotate` entry, let `c = max` over those entries of `cutoff[y][d][0]` (missing `d` counts as 0). A line with `seq > c` and every line after it are rejected, **whatever epoch they claim** (issue `beyond rotation cutoff`). The maximum is used so that a line an earlier rotation had kept stays accepted.
+2. A checkpoint line that passes 1 is accepted (it is only used by § 10.2).
+3. An operation line that passes 1 is **accepted** iff its `epoch` exists, `y ∉ excluded(epoch)`, the key `kid` of that epoch is held, and decryption succeeds. An unknown epoch or a missing key makes the line and the rest of the file wait; a decryption or Yjs failure is an issue and stops the file.
 
-- The kernel reserves one root, **`settings`** (`Y.Map`): `name`, `ntfy_server`, `ntfy_topic`, `epoch`. It writes it at creation and regenerates `ntfy_topic` at each new epoch. A domain must not declare a root named `settings`.
-- A domain declares its own roots and their kinds (`map`, `array`, `text`) in its `AppSpec` (`id`, `schema`, `roots`).
-- One operation = one transaction = one line. An empty transaction produces no line.
-- `ts` plays no part in merging; merging is entirely delegated to Yjs.
-- **Generic state view** (used to compare implementations): `{"settings": {...}, "<root>": ...}` for each declared root, with `Y.Text → string`, `Y.Array → list`, `Y.Map → object`, integral numbers normalized to integers (pycrdt/yrs reads Yjs numbers as floats), serialized with JCS.
+There is deliberately no other rule:
+
+- lines of a **current member at an old epoch** are accepted (a device that has not seen a rotation yet; rejecting them would not un-leak anything). Writers must use the newest epoch they know;
+- lines of a **member removed without rotation** are accepted without limit (§ 8.3).
+
+Rule 1 can reject a line a client had already applied before it read the rotation; implementations then rebuild the `Y.Doc` from the accepted lines.
+
+## 10. Kernel state
+
+### 10.1 The Y.Doc
+
+- The kernel reserves one root, **`settings`** (`Y.Map`): `name`, `ntfy_server`, `ntfy_topic`, `epoch` (the epoch id at which the topic was generated). A domain must not declare a root named `settings`.
+- A domain declares its roots and their kinds (`map`, `array`, `text`) in its `AppSpec` (`id`, `schema`, `roots`).
+- One operation = one transaction = one line. An empty transaction produces no line. Merging is delegated to Yjs.
+- **Generic state view**: `{"settings": {...}, "<root>": ...}` with `Y.Text → string`, `Y.Array → list`, `Y.Map → object`, integral numbers as integers, serialized with JCS.
+
+### 10.2 Local state: detecting truncation and divergence
+
+Every client keeps, outside the shared folder, for each `log/` and `membership/` file: the raw bytes of the longest chain-valid content it has seen (which gives the last `seq` and line hash). At each sync, with `R` the remote content and `L` the local copy:
+
+| Situation | Action | Issue `reason` |
+|---|---|---|
+| `R` extends `L` | validate the new lines, extend `L` | — |
+| `R` is a strict prefix of `L` | keep using `L` | `file truncated` |
+| neither is a prefix of the other | keep using `L`, ignore `R` | `chain diverged` |
+| the file is gone | keep using `L` | `file missing` |
+
+A client without a local copy (new device) relies on **checkpoints**: for every head `[seq, hash]` attested by an accepted checkpoint, if the file it has ends before `seq` it reports `file truncated`; if it has a line `seq` with another hash, or no line `seq` while later lines exist, it reports `chain diverged`. A checkpoint thus makes a truncation provable to third parties. Detection never blocks: the client keeps serving every line it holds.
+
+### 10.3 Repair
+
+- **By the owner (automatic).** A device that finds its own file truncated, diverged or missing rewrites it from its local copy (with the provider's revision check), and reports the issue. If the remote file extends the local copy, the device adopts the remote lines instead.
+- **By another member (explicit only).** Another member holding the verbatim signed lines **may** republish them, but only as an explicit action, only when the remote file is a strict prefix of its copy (truncated or missing — never diverged), and with the revision check. It is never done automatically: automatic republication would turn every file into a multi-writer file, where two helpers and the returning owner race and a whole-file rewrite can drop the owner's newer lines. Explicit restoration is safe for integrity because the lines are signed and chained, so whoever uploads them cannot alter them.
 
 ## 11. Domains
 
@@ -180,61 +287,44 @@ Y.Doc
            labels: Y.Array<string> · deleted: boolean
 ```
 
-- `taskId`: ULID — 48 bits of time (ms) + 80 random bits, Crockford base32, 26 characters (e.g. `01KCV0YK5R04HMASW9NF6YY093`).
-- Operations: `create`, `set`, `done`, `delete`. Setting a field to its current value is ignored (no line).
-- `delete` = `deleted: true`; the Y.Map is never removed.
-- `order` defaults to the task's ULID (chronological order); a real fractional index is deferred.
-- Canonical state = the generic view of § 10: `{"settings": {...}, "tasks": {id: {fields}}}`.
+- `taskId`: ULID (48 bits of ms time + 80 random bits, Crockford base32, 26 characters).
+- Operations: `create`, `set`, `done`, `delete`. Setting a field to its current value is ignored (no line). `delete` = `deleted: true`; the Y.Map is never removed. `order` defaults to the task's ULID.
 
 ### 11.2 `kvnotes` (schema 1) — test-only
 
-A minimal second domain that exists only in the test suites (`packages/simulation/src/kv.ts`, `python/tests/kvnotes.py`) to prove the kernel is generic: roots `entries: map<string, string>` and `journal: array<string>`, operations put / remove / append.
+A minimal second domain that exists only in the test suites to prove the kernel is generic: roots `entries: map<string, string>` and `journal: array<string>`.
 
 ## 12. Test vectors (`test-vectors/`)
 
-| File | Content | Produced by | Checked by |
+| Path | Content |
+|---|---|
+| `v1/` | the frozen version-1 vectors, byte-identical to their original publication; read by the v1 readers of both implementations |
+| `v2/primitives.json` | epoch ids, key id, tagged hashes, an operation line, a checkpoint line, one membership entry of each kind, a manifest, a key envelope — produced by TS, rebuilt **byte for byte** by Python (signature and decryption only where a random nonce or age is involved) |
+| `v2/lists/ts-written/`, `v2/lists/py-written/` | complete `tasks` lists including a removal without rotation, an ownership transfer, a leave, two concurrent rotations by two devices of the owner and their merge epoch, a line beyond a rotation cutoff and a `remove` signed by a non-owner; each is read by both implementations with the same state, epoch, owner, members and issues |
+| `v2/lists/tampered/` | `ts-written` with one log line altered |
+| `v2/lists/kv-ts-written/`, `v2/lists/kv-py-written/` | `kvnotes` lists (second domain) |
+| `*/lists/*.expected.json` (v2), `*.expected-state.json` (v1) | expected state, current epoch, owner, members and issues |
+| `*/lists/*.secrets.json` | **test** identities of the readers — never reuse |
+
+The `.meta/` directory inside each frozen list is not part of the format (simulated ACL and `modifiedBy` of the local-directory test adapter).
+
+Regenerating v2 vectors (only when the format changes, bumping `v`): `pnpm --filter @strandbox/simulation gen:vectors`, then `cd python && uv run python scripts/gen_vectors.py`. v1 vectors are never regenerated.
+
+## 13. Decisions
+
+Decisions 1–16 of version 1 are in [FORMAT-v1.md § 13](FORMAT-v1.md); those that still apply unchanged: domain separation of signatures (1), AAD of line encryption (2), genesis bound to list and device (3), signed key envelope (4), signed `list.json` with `app` (5), X25519-only recipients (9), no re-admission of a gone member (10), BIP39 recovery phrase (12), KEK and `identity.enc` (13, 14, identity strings stay `strandbox/v1/...`), kernel/domain split (15).
+
+| # | Topic | v2 decision | Reason |
 |---|---|---|---|
-| `primitives.json` | JCS (non-ASCII keys, emoji, escapes), PRF salt, KEK (PRF and recovery), BIP39 phrases, identifiers, ULID, AEAD, signature, fingerprint, genesis hashes, 2 `log/` lines, 3 `membership/` entries, a `list.json` manifest, a `members/` document, an `identity.enc`, an age file | TS | TS + Python, **byte for byte** (signature and decryption only for the manifest, `identity.enc` and age, which use random nonces) |
-| `age_py_to_ts.json` | age file produced by pyrage | Python | TS |
-| `lists/ts-written/` | complete `tasks` list (3 members, cross admission, removal → epoch 2, soft delete, Unicode) | TS | TS + Python |
-| `lists/py-written/` | same, written by the Python implementation | Python | TS + Python |
-| `lists/tampered/` | `ts-written` with the 2nd line of one log altered | TS | TS + Python (same issues, same state) |
-| `lists/kv-ts-written/`, `lists/kv-py-written/` | `kvnotes` lists (second domain) | TS / Python | TS + Python; also used to test the refusal of an unknown app |
-| `lists/*.expected-state.json` | expected generic state (JCS) | | |
-| `lists/*.secrets.json` | **test** identities of the readers — never reuse | | |
-
-The `.meta/` directory inside each frozen list is not part of the format: it is how the local-directory test adapter stores the simulated ACL and `modifiedBy` attestation.
-
-Excerpts (see `primitives.json`):
-
-```
-prf-salt = SHA-256("strandbox/v1/identity") = f37fd244f86cec05be1f253e4acd729c71e730c170fcbd830b37cbf19068d9d3
-KEK(PRF = 0x01 × 32) = e46fca80e41614478ac8211ad05e4b6f5a30c9bc9dfd2d293cc42c852ab40ad7
-device seed 0x22 × 32 → ed25519_pub = oJql9HpnWYAv+VX43C0qFKXJnSO+l/hkEn/5ODRVpPA=, device-id = d_cms3qugcq4mrn2xc
-log genesis (list_id = "a"×26, d_cms3qugcq4mrn2xc) = 49eb622746412bc7771cd4d2f9ebc5b76cd9de57f8d9fcd655f75e8916d27975
-line 1 (key 0x33 × 32, nonce 0x40 × 24, payload "payload-1") =
-{"ct":"zJqxp/beyobE10j4vAcrFimyM0jD6KTqLA==","epoch":1,"nonce":"QEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA","prev":"49eb622746412bc7771cd4d2f9ebc5b76cd9de57f8d9fcd655f75e8916d27975","seq":1,"sig":"rumsnOG4ZqhQ6yhXTgpH9qJst5sLVHuQy4vY/XitGrdcxIRAcaVjXiIgYQ0T/9Ww30i7cJxJAhlf9fisUzagCw==","ts":"2026-12-19T10:00:00Z","v":1}
-```
-
-Regenerating (only when the format changes, bumping `v`): `pnpm --filter @strandbox/simulation gen:vectors`, then `cd python && uv run python scripts/gen_vectors.py`. Old vectors must stay readable.
-
-## 13. Divergences from and additions to the original spec
-
-| # | Topic | v1 choice | Reason |
-|---|---|---|---|
-| 1 | Signature domain separation | prefix `strandbox/v1/<kind>\n` | one identity key signs several kinds of documents |
-| 2 | AAD of line encryption | list + device + epoch + seq | prevents replaying a ciphertext in another list or position |
-| 3 | `prev` of the first line | genesis hash bound to list and device | prevents copying a whole log elsewhere |
-| 4 | Wrapped list key | signed JSON envelope (`listkey`) inside age | age does not authenticate the sender: key substitution would otherwise be possible |
-| 5 | `list.json` | `creator`, `created`, `app` fields and a signature | root of trust for admissions; one kernel can host several domains |
-| 6 | `membership` entries | `epoch`, `by`, `new_epoch` fields | deterministic computation of the state and the epoch |
-| 7 | Admission | the admitting member wraps **every** epoch it holds | without snapshots (v2), an invitee cannot rebuild the Yjs state without the history |
-| 8 | Non-decreasing epoch within a file | added rule | consistency of removals |
-| 9 | `age_recipient` | X25519 only | pyrage 1.4 cannot read the hybrid post-quantum identities of age-encryption 0.3 |
-| 10 | Re-admitting a removed member | forbidden | keeps the v1 state computation simple |
-| 11 | Concurrent removals | both apply, but two clients can write `keys/<e>/<m>.age` for the same epoch with different keys | not resolved in v1 (the spec says "documented, not resolved") |
-| 12 | Recovery phrase | English BIP39, 24 words, plain encoding of the 32 bytes (no BIP39 PBKDF2) | `@scure/bip39` / `mnemonic` |
-| 13 | KEK | `HKDF-SHA256(ikm = PRF output, salt = empty, info = "strandbox/v1/kek", 32)`; recovery: `info = "strandbox/v1/recovery-kek"`; PRF input: `SHA-256("strandbox/v1/identity")` | details missing from the spec |
-| 14 | `identity.enc` | `{v, nonce, ct, wraps[{kind: "prf"\|"recovery", credential_id?, nonce, ct}]}`: bundle encrypted with a random DEK (AAD `strandbox/v1/identity`), DEK wrapped by each KEK (AAD `strandbox/v1/identity-wrap\n<kind>\n<credential_id>`) | adding a passkey does not require re-encrypting the bundle |
-| 15 | Kernel / domain split | the kernel reserves the `settings` root; the task schema is a domain (§ 11) | the same kernel can carry other shared documents |
-| 16 | Naming | every `tasks-e2e/v1/...` string of the spec is `strandbox/v1/...`; `format` is `"strandbox"` | project name |
+| 17 | Shape of a list | still **one shared folder**. Per-member folders, and MLS over a relay for large groups, are possible later format versions | see proposal 0001 |
+| 18 | Owner role | exactly one owner (the creator, then by `transfer`); only the owner removes others, rotates and transfers; anyone may leave; a non-owner's `remove`/`rotate`/`transfer` is ignored and reported (§ 8.1–8.2) | matches what users expect from a shared folder, and removes every conflict between removers (no mutual removals, no seniority) |
+| 19 | Default removal | `remove` = unshare + signed entry, **no key rotation, no cutoff on log lines** (§ 8.3) | cheap and predictable; later confidentiality against the removed member rests on the provider's share permissions, which is stated as an accepted trade-off |
+| 20 | Key rotation | explicit owner action (`rotate`, or "remove and rotate"); creates a content-addressed epoch and carries the cutoff for every gone member (§ 8.4, § 9.3) | the only operation that cryptographically cuts a member off |
+| 21 | Epoch identity and key files | epoch id = hash of its cause; `keys/<epoch-id>/<key-id>/<member-id>.age`, create-only, several keys per epoch, lowest `key-id` for writing (§ 7) | no path is written with two different contents; concurrent key publication converges without coordination |
+| 22 | Concurrent rotations (two devices of the owner) | sibling epochs, then a merge epoch whose id depends only on its parents, declared by any member (§ 8.4) | provably converges; "lowest id wins" was rejected because it can discard the rotation that excluded someone |
+| 23 | Membership entries of a gone member | `remove` / `leave` / `transfer` carry `seen`; later entries of that member do not count (§ 8.2) | without it a removed member's late `admit` would either count (a puppet would receive the next rotated key) or all its past admits would be undone. This is the one limit kept on default removal; it concerns membership entries only, not log lines |
+| 24 | Old-epoch lines | accepted (§ 9.3) | rejecting them does not un-leak anything; the earlier checkpoint-based "stale epoch" rule was removed |
+| 25 | Truncation and deletion | detected (local copy, checkpoints), not prevented; owner of the file repairs automatically; others restore only explicitly and only prefix-extending (§ 10) | a shared folder cannot enforce per-file write rights; see § 10.3 for why non-owner repair is not automatic |
+| 26 | History for new members | a new member receives every key of every epoch (§ 7) | kept from v1 (decision 7) **pending snapshots**: without them a new member cannot rebuild the document; consequence: it reads the whole history, deleted content included |
+| 27 | Member documents | unchanged from v1 | rolling a member document back to an older signed version is not detected yet (open) |
+| 28 | v1 lists | read-only: opened by the v1 reader, never written, no in-place upgrade | keeps old vectors readable at the cost of a frozen copy of the v1 reader |

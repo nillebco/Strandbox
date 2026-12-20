@@ -54,17 +54,17 @@ def ed25519_public_key(seed: bytes) -> bytes:
     return bytes(SigningKey(seed).verify_key)
 
 
-def signing_message(kind: SigKind, obj: dict[str, Any]) -> bytes:
+def signing_message(kind: SigKind, obj: dict[str, Any], ver: int = 1) -> bytes:
     rest = {k: v for k, v in obj.items() if k != "sig"}
-    return utf8(f"strandbox/v1/{kind}\n") + canonical_bytes(rest)
+    return utf8(f"strandbox/v{ver}/{kind}\n") + canonical_bytes(rest)
 
 
-def sign_object(kind: SigKind, obj: dict[str, Any], seed: bytes) -> dict[str, Any]:
-    sig = SigningKey(seed).sign(signing_message(kind, obj)).signature
+def sign_object(kind: SigKind, obj: dict[str, Any], seed: bytes, ver: int = 1) -> dict[str, Any]:
+    sig = SigningKey(seed).sign(signing_message(kind, obj, ver)).signature
     return {**obj, "sig": b64(sig)}
 
 
-def verify_object(kind: SigKind, obj: dict[str, Any], pub: bytes) -> bool:
+def verify_object(kind: SigKind, obj: dict[str, Any], pub: bytes, ver: int = 1) -> bool:
     sig = obj.get("sig")
     if not isinstance(sig, str):
         return False
@@ -72,7 +72,7 @@ def verify_object(kind: SigKind, obj: dict[str, Any], pub: bytes) -> bool:
         s = from_b64(sig)
         if len(s) != 64:
             return False
-        VerifyKey(pub).verify(signing_message(kind, obj), s)
+        VerifyKey(pub).verify(signing_message(kind, obj, ver), s)
         return True
     except (BadSignatureError, ValueError, TypeError):
         return False

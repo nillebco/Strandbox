@@ -4,7 +4,7 @@ from typing import Any
 
 from .encoding import b64, from_b64, utf8
 from .ids import device_id_from_pub, member_id_from_pub
-from .keys import DeviceKey, MemberIdentity
+from .keys import DeviceKey, MemberIdentity, key_id
 from .log import is_b64, is_int
 from .primitives import XNONCE_LEN, aead_open, aead_seal, random_bytes, sign_object, verify_object
 
@@ -64,40 +64,58 @@ def validate_member_doc(d: Any, expected_id: str) -> dict[str, Any]:
 
 
 def _name_aad(list_id: str) -> bytes:
-    return utf8(f"strandbox/v1/list-name\n{list_id}")
+    return utf8(f"strandbox/v2/list-name\n{list_id}")
 
 
 def build_manifest(
-    creator: MemberIdentity, list_id: str, created: str, name: str, key1: bytes, app_id: str, app_schema: int
+    creator: MemberIdentity,
+    list_id: str,
+    created: str,
+    name: str,
+    key: bytes,
+    app_id: str,
+    app_schema: int,
+    nonce: bytes | None = None,
 ) -> dict[str, Any]:
-    nonce = random_bytes(XNONCE_LEN)
-    ct = aead_seal(key1, nonce, utf8(name), _name_aad(list_id))
+    """`key` is a key of the genesis epoch."""
+    n = nonce if nonce is not None else random_bytes(XNONCE_LEN)
+    ct = aead_seal(key, n, utf8(name), _name_aad(list_id))
     return sign_object(
         "list",
         {
-            "v": 1,
+            "v": 2,
             "format": "strandbox",
             "app": {"id": app_id, "schema": app_schema},
             "list_id": list_id,
             "creator": creator.member_id,
             "created": created,
-            "name": {"epoch": 1, "nonce": b64(nonce), "ct": b64(ct)},
+            "name": {"kid": key_id(key), "nonce": b64(n), "ct": b64(ct)},
         },
         creator.ed_seed,
+        2,
     )
 
 
-def parse_manifest(m: Any) -> dict[str, Any]:
+def manifest_version(m: Any) -> int:
+    """Format version of a list.json, or an error if it is not a Strandbox manifest."""
     if not isinstance(m, dict) or m.get("format") != "strandbox":
         raise ValueError("list.json: unknown format")
-    if m.get("v") != 1:
+    if m.get("v") not in (1, 2) or isinstance(m.get("v"), bool):
         raise ValueError(f"list.json: unsupported format version ({m.get('v')})")
+    return m["v"]
+
+
+def parse_manifest(m: Any) -> dict[str, Any]:
+    """Checks shape and version (v2 only; v1 lists go through the read-only v1 reader)."""
+    v = manifest_version(m)
+    if v != 2:
+        raise ValueError(f"list.json: format version {v} is read-only, open it with the v1 reader")
     n = m.get("name")
     if (
         not isinstance(m.get("list_id"), str)
         or not isinstance(m.get("creator"), str)
         or not isinstance(n, dict)
-        or not is_int(n.get("epoch"), 1)
+        or not isinstance(n.get("kid"), str)
     ):
         raise ValueError("invalid list.json")
     a = m.get("app")
@@ -113,7 +131,7 @@ class UnsupportedAppError(ValueError):
             msg = f'unknown application: the list is of type "{found["id"]}", this client handles "{app_id}"'
         else:
             msg = (
-                f'unsupported schema for "{app_id}" : the list uses schema {found["schema"]}, '
+                f'unsupported schema for "{app_id}": the list uses schema {found["schema"]}, '
                 f"this client handles schema {app_schema}"
             )
         super().__init__(msg)
@@ -126,7 +144,7 @@ def assert_app_supported(m: dict[str, Any], app_id: str, app_schema: int) -> Non
 
 
 def verify_manifest(m: dict[str, Any], creator_pub: bytes) -> bool:
-    return verify_object("list", m, creator_pub)
+    return verify_object("list", m, creator_pub, 2)
 
 
 def decrypt_list_name(m: dict[str, Any], key: bytes) -> str:

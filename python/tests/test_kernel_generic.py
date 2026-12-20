@@ -21,9 +21,7 @@ def actor(tmp_path, name):
 def test_kv_domain_on_the_same_kernel(tmp_path):
     (aa, am), (ba, bm) = actor(tmp_path, "alice"), actor(tmp_path, "bob")
     A = ListEngine.create(aa, am, KV_APP, "notebook")
-    (tmp_path / "notebook" / ".meta" / "accounts.json").write_text(
-        json.dumps({"bob@example.com": "acct-bob"})
-    )
+    (tmp_path / "notebook" / ".meta" / "accounts.json").write_text(json.dumps({"bob@example.com": "acct-bob"}))
     assert json.loads((tmp_path / "notebook" / "list.json").read_text())["app"] == {
         "id": "kvnotes",
         "schema": 1,

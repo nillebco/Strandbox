@@ -27,6 +27,28 @@ export interface AppDataStore {
   write(name: string, data: Uint8Array): Promise<void>;
 }
 
+export type WriteCondition = { createOnly: true } | { ifRev: string };
+export const CREATE_ONLY: WriteCondition = { createOnly: true };
+
+/** Local, per-client persistence outside the shared folder (raw signed lines, see FORMAT.md § 10.2). */
+export interface LocalStore {
+  get(key: string): Promise<Uint8Array | null>;
+  put(key: string, data: Uint8Array): Promise<void>;
+  keys(prefix: string): Promise<string[]>;
+}
+export class MemoryStore implements LocalStore {
+  private m = new Map<string, Uint8Array>();
+  async get(key: string) {
+    return this.m.get(key)?.slice() ?? null;
+  }
+  async put(key: string, data: Uint8Array) {
+    this.m.set(key, data.slice());
+  }
+  async keys(prefix: string) {
+    return [...this.m.keys()].filter((k) => k.startsWith(prefix)).sort();
+  }
+}
+
 export interface StorageAdapter {
   readonly provider: Provider;
   account(): Promise<{ accountId: string; email: string }>;
@@ -35,8 +57,12 @@ export interface StorageAdapter {
   /** Recursively lists files under `path` ("" = root). */
   list(folder: FolderRef, path: string): Promise<FileMeta[]>;
   read(file: FileRef): Promise<Uint8Array>;
-  /** `ifRev`: concurrency control; undefined = create, fails if the file already exists with another rev. */
-  write(folder: FolderRef, path: string, data: Uint8Array, ifRev?: string): Promise<FileMeta>;
+  /**
+   * Conditional write. `{ createOnly: true }` fails with StorageExistsError if the path exists (write-once files;
+   * Dropbox `mode: add` without autorename, Drive create with a precondition). `{ ifRev }` (or a bare rev string)
+   * fails with StorageConflictError unless the file currently has that revision. Omitting the condition means create-only.
+   */
+  write(folder: FolderRef, path: string, data: Uint8Array, cond?: string | WriteCondition): Promise<FileMeta>;
   share(folder: FolderRef, email: string): Promise<void>;
   unshare(folder: FolderRef, email: string): Promise<void>;
   watch(folder: FolderRef, onChange: () => void): Unsubscribe | null;
@@ -49,6 +75,14 @@ export class StorageConflictError extends Error {
   constructor(path: string) {
     super(`write conflict (rev) on ${path}`);
     this.name = "StorageConflictError";
+  }
+}
+/** Create-only write on a path that already exists. */
+export class StorageExistsError extends StorageConflictError {
+  constructor(path: string) {
+    super(path);
+    this.message = `already exists: ${path}`;
+    this.name = "StorageExistsError";
   }
 }
 export class StorageNotFoundError extends Error {

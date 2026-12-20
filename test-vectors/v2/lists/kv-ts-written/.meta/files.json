@@ -1,0 +1,50 @@
+{
+ "keys/e_qbzeddez2jnibyks2x26jntsp7munrtd/k_gmg2dkktncwtnukw/dna2qupbx6zrqqou2mp6a2js.age": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "keys/e_qbzeddez2jnibyks2x26jntsp7munrtd/k_gmg2dkktncwtnukw/gd2ef6ddtzsojvi4zvca5ve7.age": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "list.json": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "log/d_2vioaigwzrnahrc6.jsonl": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "log/d_jbldwfh6dbwvcidr.jsonl": {
+  "modifiedBy": {
+   "accountId": "acct-bob",
+   "email": "bob@example.com"
+  }
+ },
+ "members/dna2qupbx6zrqqou2mp6a2js.json": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "members/gd2ef6ddtzsojvi4zvca5ve7.json": {
+  "modifiedBy": {
+   "accountId": "acct-bob",
+   "email": "bob@example.com"
+  }
+ },
+ "membership/d_2vioaigwzrnahrc6.jsonl": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ }
+}

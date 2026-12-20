@@ -36,6 +36,10 @@ class StorageConflictError(Exception):
     pass
 
 
+class StorageExistsError(StorageConflictError):
+    """Create-only write on a path that already exists."""
+
+
 class StorageNotFoundError(Exception):
     pass
 
@@ -143,11 +147,16 @@ class LocalDirAdapter:
             raise StorageNotFoundError(path)
         return p.read_bytes()
 
-    def write(self, folder: FolderRef, path: str, data: bytes, if_rev: str | None = None) -> FileMeta:
+    def write(
+        self, folder: FolderRef, path: str, data: bytes, if_rev: str | None = None, create_only: bool = False
+    ) -> FileMeta:
         root = self._root(folder)
         p = self._safe(root, path)
         cur = _rev(p.read_bytes()) if p.is_file() else None
-        if cur != if_rev:
+        if create_only or if_rev is None:
+            if cur is not None:
+                raise StorageExistsError(path)
+        elif cur != if_rev:
             raise StorageConflictError(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_name(p.name + ".tmp")
@@ -188,3 +197,62 @@ class LocalDirAdapter:
         root = self._root(folder)
         acl = self._load(root, "acl.json", {"access": []})
         return list(acl["access"])  # type: ignore[index]
+
+
+class LocalStore(Protocol):
+    """Local, per-client persistence outside the shared folder (raw signed lines, FORMAT.md § 10.2)."""
+
+    def get(self, key: str) -> bytes | None: ...
+    def put(self, key: str, data: bytes) -> None: ...
+    def keys(self, prefix: str) -> list[str]: ...
+
+
+class MemoryStore:
+    def __init__(self) -> None:
+        self._m: dict[str, bytes] = {}
+
+    def get(self, key: str) -> bytes | None:
+        return self._m.get(key)
+
+    def put(self, key: str, data: bytes) -> None:
+        self._m[key] = bytes(data)
+
+    def keys(self, prefix: str) -> list[str]:
+        return sorted(k for k in self._m if k.startswith(prefix))
+
+
+class FileStore:
+    """LocalStore backed by a directory (used by the CLI so the local copy survives between runs)."""
+
+    def __init__(self, root: Path):
+        self._root = root
+
+    def move(self, root: Path) -> None:
+        """Renames the directory (the list id is only known once the list is created)."""
+        root.parent.mkdir(parents=True, exist_ok=True)
+        if self._root.exists():
+            self._root.rename(root)
+        self._root = root
+
+    def _path(self, key: str) -> Path:
+        p = (self._root / key).resolve()
+        if self._root.resolve() not in p.parents:
+            raise StorageAccessError(f"path outside the folder: {key}")
+        return p
+
+    def get(self, key: str) -> bytes | None:
+        p = self._path(key)
+        return p.read_bytes() if p.is_file() else None
+
+    def put(self, key: str, data: bytes) -> None:
+        p = self._path(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, p)
+
+    def keys(self, prefix: str) -> list[str]:
+        if not self._root.is_dir():
+            return []
+        out = [p.relative_to(self._root).as_posix() for p in self._root.rglob("*") if p.is_file()]
+        return sorted(k for k in out if k.startswith(prefix) and not k.endswith(".tmp"))

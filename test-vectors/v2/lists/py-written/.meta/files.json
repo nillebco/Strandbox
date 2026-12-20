@@ -1,0 +1,152 @@
+{
+ "keys/e_4luizgnv2g5kqetdyby5rrvfghhvrifp/k_prmekvqexqvywga3/fyzjpzewln7be6rzt2spp4yx.age": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "keys/e_4luizgnv2g5kqetdyby5rrvfghhvrifp/k_prmekvqexqvywga3/y6jv573c2jwnrzv4jql7fovo.age": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "keys/e_cw4m3lzkkqtmls26c7o2yskmh3tjbvlc/k_xpakpd5j2warvbza/etnxijwzqblr6ga2vyjllic4.age": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "keys/e_cw4m3lzkkqtmls26c7o2yskmh3tjbvlc/k_xpakpd5j2warvbza/fyzjpzewln7be6rzt2spp4yx.age": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "keys/e_cw4m3lzkkqtmls26c7o2yskmh3tjbvlc/k_xpakpd5j2warvbza/rtrv5t6jzetjk2j5a3bnjuqx.age": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "keys/e_cw4m3lzkkqtmls26c7o2yskmh3tjbvlc/k_xpakpd5j2warvbza/y6jv573c2jwnrzv4jql7fovo.age": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "keys/e_newlgt46rbezi2fyrqatvrw36eh4w4fg/k_bdbinskatorgzf5c/fyzjpzewln7be6rzt2spp4yx.age": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "keys/e_newlgt46rbezi2fyrqatvrw36eh4w4fg/k_bdbinskatorgzf5c/y6jv573c2jwnrzv4jql7fovo.age": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "keys/e_oetib6vlib3ipwhajdzlevpzc4tmmu4x/k_72lu7fzihaucwcpw/fyzjpzewln7be6rzt2spp4yx.age": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "keys/e_oetib6vlib3ipwhajdzlevpzc4tmmu4x/k_72lu7fzihaucwcpw/y6jv573c2jwnrzv4jql7fovo.age": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "keys/e_oetib6vlib3ipwhajdzlevpzc4tmmu4x/k_vltmqv6x4m3za73e/fyzjpzewln7be6rzt2spp4yx.age": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "keys/e_oetib6vlib3ipwhajdzlevpzc4tmmu4x/k_vltmqv6x4m3za73e/y6jv573c2jwnrzv4jql7fovo.age": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "list.json": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "log/d_6hj3betuzw2zogd7.jsonl": {
+  "modifiedBy": {
+   "accountId": "acct-bob",
+   "email": "bob@example.com"
+  }
+ },
+ "log/d_ad2migxi35tnm6oi.jsonl": {
+  "modifiedBy": {
+   "accountId": "acct-dave",
+   "email": "dave@example.com"
+  }
+ },
+ "log/d_hqolyv3y6xpeaohz.jsonl": {
+  "modifiedBy": {
+   "accountId": "acct-carol",
+   "email": "carol@example.com"
+  }
+ },
+ "log/d_kdavcair2xmvziso.jsonl": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "log/d_zhrauvquim25kwea.jsonl": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "members/etnxijwzqblr6ga2vyjllic4.json": {
+  "modifiedBy": {
+   "accountId": "acct-carol",
+   "email": "carol@example.com"
+  }
+ },
+ "members/fyzjpzewln7be6rzt2spp4yx.json": {
+  "modifiedBy": {
+   "accountId": "acct-bob",
+   "email": "bob@example.com"
+  }
+ },
+ "members/rtrv5t6jzetjk2j5a3bnjuqx.json": {
+  "modifiedBy": {
+   "accountId": "acct-dave",
+   "email": "dave@example.com"
+  }
+ },
+ "members/y6jv573c2jwnrzv4jql7fovo.json": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "membership/d_ad2migxi35tnm6oi.jsonl": {
+  "modifiedBy": {
+   "accountId": "acct-dave",
+   "email": "dave@example.com"
+  }
+ },
+ "membership/d_kdavcair2xmvziso.jsonl": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ },
+ "membership/d_zhrauvquim25kwea.jsonl": {
+  "modifiedBy": {
+   "accountId": "acct-alice",
+   "email": "alice@example.com"
+  }
+ }
+}

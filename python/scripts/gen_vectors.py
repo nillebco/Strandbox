@@ -1,6 +1,7 @@
-"""Generates the vectors written by Python: lists/py-written/, lists/kv-py-written/ and age_py_to_ts.json.
+"""Generates the format v2 vectors written by Python: v2/lists/py-written/ and v2/lists/kv-py-written/.
 
 Usage: cd python && uv run python scripts/gen_vectors.py   (re-run only when the format changes)
+The v1 vectors (test-vectors/v1/) are frozen and never regenerated.
 """
 
 import json
@@ -9,21 +10,22 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import pyrage
-
 from strandbox.encoding import b64
 from strandbox.engine import ListEngine, Me
+from strandbox.jcs import canonicalize
 from strandbox.keys import generate_device, generate_identity
+from strandbox.log import genesis_prev
+from strandbox.membership import build_membership_entry
 from strandbox.storage import LocalDirAdapter
-from strandbox.ydoc import set_settings
 from strandbox_tasks import doc as ops
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from forge import Forge  # noqa: E402
 from kvnotes import KV_APP, kv_append, kv_put, kv_remove  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[2] / "test-vectors"
+ROOT = Path(__file__).resolve().parents[2] / "test-vectors" / "v2"
 PROVIDER = "memory"  # same provider as the TS simulation, for interoperability
-_t = [datetime(2026, 12, 19, 9, 0, 0, tzinfo=UTC)]
+_t = [datetime(2026, 12, 20, 9, 0, 0, tzinfo=UTC)]
 
 
 def now() -> str:
@@ -31,12 +33,33 @@ def now() -> str:
     return _t[0].strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def secrets_of(list_id: str, people: dict, app) -> dict:
-    return {
+def people(lists: Path, names: list[str]) -> dict:
+    out = {}
+    for n in names:
+        acct = {"accountId": f"acct-{n}", "email": f"{n}@example.com"}
+        adapter = LocalDirAdapter(PROVIDER, acct["accountId"], acct["email"], base=lists)
+        out[n] = (adapter, Me(generate_identity(), generate_device()), acct)
+    return out
+
+
+def write_expected(lists: Path, name: str, engine: ListEngine, report, actors: dict, app) -> None:
+    expected = {
+        "epoch": report.epoch,
+        "heads": report.heads,
+        "owner": report.owner,
+        "active": report.active,
+        "issues": [
+            {"path": i.path, **({"line": i.line} if i.line is not None else {}), "reason": i.reason}
+            for i in report.issues
+        ],
+        "state": engine.state(),
+    }
+    (lists / f"{name}.expected.json").write_text(json.dumps(expected, indent=1, ensure_ascii=False) + "\n")
+    secrets = {
         "warning": "TEST KEYS ONLY — never reuse",
         "provider": PROVIDER,
         "app": {"id": app.id, "schema": app.schema},
-        "list_id": list_id,
+        "list_id": engine.list_id,
         "readers": ["alice", "bob"],
         "members": {
             n: {
@@ -46,31 +69,94 @@ def secrets_of(list_id: str, people: dict, app) -> dict:
                 "device_seed": b64(me.device.seed),
                 **acct,
             }
-            for n, (_, me, acct) in people.items()
+            for n, (_, me, acct) in actors.items()
         },
     }
+    (lists / f"{name}.secrets.json").write_text(json.dumps(secrets, indent=1, ensure_ascii=False) + "\n")
+
+
+def start(lists: Path, name: str, actors: dict, app) -> list[ListEngine]:
+    """The first actor creates the list and admits the others."""
+    target = lists / name
+    shutil.rmtree(target, ignore_errors=True)
+    (first, *others) = actors.values()
+    A = ListEngine.create(first[0], first[1], app, name, now=now)
+    accounts = {a["email"]: a["accountId"] for _, _, a in actors.values()}
+    (target / ".meta" / "accounts.json").write_text(json.dumps(accounts, indent=1, sort_keys=True))
+    engines = [A]
+    for adapter, me, acct in others:
+        A.invite(acct["email"])
+        engines.append(ListEngine.open(adapter, A.folder, me, app, now=now))
+        A.sync()
+        A.admit_pending()
+    for e in engines:
+        e.sync()
+    return engines
+
+
+def tasks_list(lists: Path) -> None:
+    """A `tasks` list exercising what v2 adds: owner role, removal with/without rotation, leave, transfer, merge."""
+    actors = people(lists, ["alice", "bob", "carol", "dave"])
+    A, B, C, D = start(lists, "py-written", actors, ops.TASKS_APP)
+    root = lists / "py-written"
+    genesis = A.epoch
+    alice, bob, carol = (actors[n][1] for n in ("alice", "bob", "carol"))
+    A.transact(lambda d: ops.create_task(d, "Fix the leak", priority=3, labels=["roof"], task_id="T-LEAK"))
+    C.transact(lambda d: ops.create_task(d, "Mow the lawn", due="2027-04-01", task_id="T-MOW"))
+    D.transact(lambda d: ops.create_task(d, "Buy light bulbs 💡", labels=["groceries", "home"], task_id="T-BULB"))
+    for e in (A, B, C, D):
+        e.sync()
+    B.transact(lambda d: ops.done(d, "T-MOW"))
+    A.sync()
+    # the owner removes Carol without rotation: a line she writes afterwards is still accepted
+    A.remove(carol.identity.member_id)
+    Forge(root, carol, A.list_id, now()).op(genesis, "from carol, after her removal (no rotation)")
+    # Dave leaves; Bob (not the owner) forges a removal of the owner
+    D.sync()
+    D.leave()
+    forged = build_membership_entry(
+        bob.identity,
+        seq=1,
+        prev=genesis_prev("membership", A.list_id, bob.device.device_id),
+        ts=now(),
+        epoch=genesis,
+        op={"op": "remove", "gen": 0, "member": alice.identity.member_id, "seen": {}},
+    )
+    (root / "membership" / f"{bob.device.device_id}.jsonl").write_text(canonicalize(forged) + "\n")
+    # two devices of the owner rotate concurrently, then both merge
+    A2 = ListEngine.open(actors["alice"][0], A.folder, Me(alice.identity, generate_device()), ops.TASKS_APP, now=now)
+    A.sync()
+    A.rotate()
+    A2.rotate()
+    A.sync()
+    A2.sync()
+    A.maintain()
+    A2.maintain()
+    A.sync()
+    B.sync()
+    A.transact(lambda d: ops.delete(d, "T-BULB"))
+    B.transact(lambda d: ops.create_task(d, "After the merge (Python)", parent="T-LEAK", task_id="T-AFTER"))
+    A.checkpoint()
+    # after the rotation Carol's lines are cut at what the owner had read
+    Forge(root, carol, A.list_id, now()).op(genesis, "from carol, after the rotation")
+    # ownership goes to Bob
+    A.sync()
+    A.transfer(bob.identity.member_id)
+    B.sync()
+    B.transact(lambda d: ops.create_task(d, "From the new owner", task_id="T-OWNER"))
+    report = A.sync()
+    B.sync()
+    assert A.state_json() == B.state_json()
+    assert len(report.issues) == 2 and report.epoch is not None and report.owner == bob.identity.member_id
+    write_expected(lists, "py-written", A, report, actors, ops.TASKS_APP)
 
 
 def kv_list(lists: Path) -> None:
     """List of the second domain (kvnotes), written by Python."""
-    target = lists / "kv-py-written"
-    shutil.rmtree(target, ignore_errors=True)
-    people = {}
-    for n in ("alice", "bob"):
-        acct = {"accountId": f"acct-{n}", "email": f"{n}@example.com"}
-        adapter = LocalDirAdapter(PROVIDER, acct["accountId"], acct["email"], base=lists)
-        people[n] = (adapter, Me(generate_identity(), generate_device()), acct)
-    (aa, am, _), (ba, bm, _) = people.values()
-    A = ListEngine.create(aa, am, KV_APP, "kv-py-written", now=now)
-    (target / ".meta" / "accounts.json").write_text(
-        json.dumps({a["email"]: a["accountId"] for _, _, a in people.values()}, indent=1, sort_keys=True)
-    )
+    actors = people(lists, ["alice", "bob"])
+    A, B = start(lists, "kv-py-written", actors, KV_APP)
     A.transact(lambda d: kv_put(d, "wifi", "guests ☕"))
     A.transact(lambda d: kv_append(d, "created by alice (Python)"))
-    A.invite("bob@example.com")
-    B = ListEngine.open(ba, aa.folder(target), bm, KV_APP, now=now)
-    A.sync()
-    A.admit_pending()
     B.sync()
     B.transact(lambda d: kv_put(d, "gate-code", "ask ☎"))
     B.transact(lambda d: kv_append(d, "bob was here"))
@@ -78,79 +164,16 @@ def kv_list(lists: Path) -> None:
     A.sync()
     A.transact(lambda d: kv_remove(d, "temp"))
     B.sync()
+    report = A.sync()
     assert A.state_json() == B.state_json()
-    (lists / "kv-py-written.expected-state.json").write_text(A.state_json() + "\n")
-    (lists / "kv-py-written.secrets.json").write_text(
-        json.dumps(secrets_of(A.list_id, people, KV_APP), indent=1, ensure_ascii=False) + "\n"
-    )
+    write_expected(lists, "kv-py-written", A, report, actors, KV_APP)
 
 
 def main() -> None:
     lists = ROOT / "lists"
-    target = lists / "py-written"
-    shutil.rmtree(target, ignore_errors=True)
-    people = {}
-    for n in ("alice", "bob", "carol"):
-        acct = {"accountId": f"acct-{n}", "email": f"{n}@example.com"}
-        people[n] = (
-            LocalDirAdapter(PROVIDER, acct["accountId"], acct["email"], base=lists),
-            Me(generate_identity(), generate_device()),
-            acct,
-        )
-    (aa, am, _), (ba, bm, _), (ca, cm, _) = people.values()
-    A = ListEngine.create(aa, am, ops.TASKS_APP, "py-written", now=now)
-    (target / ".meta" / "accounts.json").write_text(
-        json.dumps({a["email"]: a["accountId"] for _, _, a in people.values()}, indent=1, sort_keys=True)
-    )
-    A.transact(lambda d: set_settings(d, {"name": "Home 🏠"}))
-    A.transact(lambda d: ops.create_task(d, "Fix the leak", priority=3, labels=["roof"], task_id="T-LEAK"))
-    A.transact(lambda d: ops.create_task(d, "Mow the lawn", due="2027-04-01", task_id="T-MOW"))
-    A.invite("bob@example.com")
-    A.invite("carol@example.com")
-    folder = aa.folder(target)
-    B = ListEngine.open(ba, folder, bm, ops.TASKS_APP, now=now)
-    A.sync()
-    A.admit_pending()
-    C = ListEngine.open(ca, folder, cm, ops.TASKS_APP, now=now)
-    B.sync()
-    B.admit_pending()
-    C.sync()
-    C.transact(lambda d: ops.set_field(d, "T-LEAK", "notes", "check with the insurer — file no. 42"))
-    B.sync()
-    B.transact(lambda d: ops.done(d, "T-MOW"))
-    B.transact(
-        lambda d: ops.create_task(d, "Buy light bulbs", labels=["groceries", "home"], task_id="T-BULB")
-    )
-    A.sync()
-    A.transact(lambda d: ops.delete(d, "T-BULB"))
-    A.remove(cm.identity.member_id)
-    B.sync()
-    B.transact(lambda d: ops.create_task(d, "After removal (Python)", parent="T-LEAK", task_id="T-AFTER"))
-    A.sync()
-    assert A.state_json() == B.state_json()
-    (lists / "py-written.expected-state.json").write_text(A.state_json() + "\n")
-    secrets = secrets_of(A.list_id, people, ops.TASKS_APP)
-    (lists / "py-written.secrets.json").write_text(json.dumps(secrets, indent=1, ensure_ascii=False) + "\n")
-
+    lists.mkdir(parents=True, exist_ok=True)
+    tasks_list(lists)
     kv_list(lists)
-
-    ident = pyrage.x25519.Identity.generate()
-    plain = "dummy list key — Python → TS vector".encode()
-    ct = pyrage.encrypt(plain, [ident.to_public()])
-    (ROOT / "age_py_to_ts.json").write_text(
-        json.dumps(
-            {
-                "warning": "TEST KEYS ONLY — never reuse",
-                "identity": str(ident),
-                "recipient": str(ident.to_public()),
-                "ciphertext_b64": b64(ct),
-                "plaintext_b64": b64(plain),
-            },
-            indent=1,
-            ensure_ascii=False,
-        )
-        + "\n"
-    )
     print("vectors written to", ROOT)
 
 

@@ -1,139 +1,112 @@
-"""Test vectors shared by TS and Python (test-vectors/)."""
+"""Format v2 test vectors shared by TS and Python (test-vectors/v2/)."""
 
 import json
 import shutil
 from pathlib import Path
 
-import pyrage
 import pytest
 from kvnotes import KV_APP
 
-from strandbox.encoding import b64, from_b64, utf8
+from strandbox.encoding import b64, from_b64
 from strandbox.engine import ListEngine, Me
-from strandbox.ids import member_id_from_pub, ulid
 from strandbox.jcs import canonicalize
 from strandbox.keys import (
-    PRF_SALT,
     device_from_seed,
-    fingerprint,
-    identity_from_bundle,
+    genesis_epoch_id,
+    h2,
     identity_from_secrets,
-    kek_from_prf,
-    kek_from_recovery,
-    open_identity_with_prf,
-    open_identity_with_recovery,
-    recovery_key_from_phrase,
-    recovery_key_to_phrase,
+    key_id,
+    merge_epoch_id,
+    rotate_epoch_id,
+    unwrap_epoch_key,
 )
-from strandbox.log import build_log_line, genesis_prev, initial_cursor, validate_log_file
-from strandbox.members import (
-    UnsupportedAppError,
-    build_member_doc,
-    decrypt_list_name,
-    parse_manifest,
-    verify_manifest,
+from strandbox.log import (
+    build_checkpoint_line,
+    build_op_line,
+    genesis_prev,
+    hash_line,
+    initial_cursor,
+    validate_log_file,
 )
+from strandbox.members import UnsupportedAppError, build_manifest, decrypt_list_name, parse_manifest, verify_manifest
 from strandbox.membership import build_membership_entry
-from strandbox.primitives import aead_open, aead_seal, sign_object
 from strandbox.storage import LocalDirAdapter
 from strandbox.ydoc import AppSpec
 from strandbox_tasks import doc as ops
 
-VEC = Path(__file__).resolve().parents[2] / "test-vectors"
+VEC = Path(__file__).resolve().parents[2] / "test-vectors" / "v2"
 P = json.loads((VEC / "primitives.json").read_text())
 H = bytes.fromhex
+APPS = {"tasks": ops.TASKS_APP, "kvnotes": KV_APP}
+L = P["list_id"]
+IDENT = identity_from_secrets(P["identity"]["age_identity"], H(P["identity"]["ed_seed_hex"]))
+DEV = device_from_seed(H(P["identity"]["device_seed_hex"]))
 
 
-def test_jcs_identical_bytes():
-    for c in P["jcs"]:
-        assert canonicalize(c["input"]) == c["output"]
-
-
-def test_kdf_and_recovery():
-    assert PRF_SALT.hex() == P["prf_salt_hex"]
-    for c in P["kek_from_prf"]:
-        assert kek_from_prf(H(c["prf_hex"])).hex() == c["kek_hex"]
-    for c in P["kek_from_recovery"]:
-        assert kek_from_recovery(H(c["recovery_hex"])).hex() == c["kek_hex"]
-    for c in P["recovery_phrase"]:
-        assert recovery_key_to_phrase(H(c["entropy_hex"])) == c["phrase"]
-        assert recovery_key_from_phrase(c["phrase"]).hex() == c["entropy_hex"]
-
-
-def test_ids_ulid_aead_signature_fingerprint():
-    for c in P["ids"]:
-        d = device_from_seed(H(c["seed_hex"]))
-        assert b64(d.pub) == c["ed25519_pub_b64"]
-        assert member_id_from_pub(d.pub) == c["member_id"] and d.device_id == c["device_id"]
-    for c in P["ulid"]:
-        assert ulid(c["now_ms"], H(c["rnd_hex"])) == c["ulid"]
-    for c in P["aead"]:
-        ct = aead_seal(H(c["key_hex"]), H(c["nonce_hex"]), utf8(c["pt_utf8"]), utf8(c["aad_utf8"]))
-        assert b64(ct) == c["ct_b64"]
-        assert aead_open(H(c["key_hex"]), H(c["nonce_hex"]), ct, utf8(c["aad_utf8"])).decode() == c["pt_utf8"]
-    for c in P["signature"]:
-        assert sign_object(c["kind"], c["object"], H(c["seed_hex"]))["sig"] == c["sig"]
-    for c in P["fingerprint"]:
-        assert fingerprint(from_b64(c["ed25519_pub_b64"]), c["age_recipient"]) == c["words"]
+def test_hashes_and_ids():
+    for c in P["h2"]:
+        assert h2(c["tag"], c["obj"]).hex() == c["hex"]
+    for c in P["key_id"]:
+        assert key_id(H(c["key_hex"])) == c["key_id"]
+    e = P["epoch_ids"]
+    assert genesis_epoch_id(L) == e["genesis"]
+    assert rotate_epoch_id(L, e["rotate"]["parent"], e["rotate"]["entry"]) == e["rotate"]["id"]
+    assert merge_epoch_id(L, list(reversed(e["merge"]["parents"]))) == e["merge"]["id"]
     g = P["genesis_prev"]
-    assert genesis_prev("log", g["list_id"], g["device_id"]) == g["log"]
-    assert genesis_prev("membership", g["list_id"], g["device_id"]) == g["membership"]
+    assert (
+        genesis_prev("log", L, g["device_id"]) == g["log"]
+        and genesis_prev("membership", L, g["device_id"]) == g["membership"]
+    )
+    assert IDENT.member_id == P["identity"]["member_id"] and DEV.device_id == P["identity"]["device_id"]
 
 
 def test_log_lines_byte_identical():
-    raws = []
-    for c in P["log_line"]:
-        dev = device_from_seed(H(c["device_seed_hex"]))
-        raw = build_log_line(
-            list_id=c["list_id"],
-            device=dev,
-            epoch=c["epoch"],
-            seq=c["seq"],
-            prev=c["prev"],
-            ts=c["ts"],
-            key=H(c["key_hex"]),
-            payload=from_b64(c["payload_b64"]),
-            nonce=H(c["nonce_hex"]),
-        )
-        assert raw == c["raw"]
-        raws.append(raw)
-    dev = device_from_seed(H(P["log_line"][0]["device_seed_hex"]))
-    r = validate_log_file(
-        utf8("\n".join(raws) + "\n"),
-        initial_cursor("log", P["log_line"][0]["list_id"], dev.device_id),
-        dev.pub,
-    )
-    assert r.issue is None and len(r.valid) == 2
+    c = P["op_line"]
+    op = build_op_line(
+        list_id=L, device=DEV, epoch=c["epoch"], seq=c["seq"], prev=c["prev"], ts=c["ts"], key=H(c["key_hex"]),
+        payload=from_b64(c["payload_b64"]), nonce=H(c["nonce_hex"]),
+    )  # fmt: skip
+    assert op == c["raw"]
+    k = P["checkpoint_line"]
+    cp = build_checkpoint_line(device=DEV, seq=k["seq"], prev=k["prev"], ts=k["ts"], heads=k["heads"])
+    assert cp == k["raw"] and k["prev"] == hash_line(op)
+    r = validate_log_file((op + "\n" + cp + "\n").encode(), initial_cursor("log", L, DEV.device_id), DEV.pub)
+    assert r.issue is None and [v.line["t"] for v in r.valid] == ["op", "cp"]
 
 
-def test_membership_and_member_doc_byte_identical():
+def test_membership_entries_byte_identical():
+    last = None
     for c in P["membership_entry"]:
-        ident = identity_from_secrets(c["age_identity"], H(c["ed_seed_hex"]))
-        e = build_membership_entry(
-            ident, seq=c["seq"], prev=c["prev"], ts=c["ts"], epoch=c["epoch"], op=c["op"]
-        )
+        e = build_membership_entry(IDENT, seq=c["seq"], prev=c["prev"], ts=c["ts"], epoch=c["epoch"], op=c["op"])
         assert canonicalize(e) == c["raw"]
-    m = P["member_doc"]
-    ident = identity_from_secrets(m["age_identity"], H(m["ed_seed_hex"]))
-    assert ident.member_id == m["member_id"]
-    assert canonicalize(build_member_doc(ident, m["accounts"], m["devices"])) == m["raw"]
+        if c["op"]["op"] == "rotate":
+            last = rotate_epoch_id(L, c["epoch"], hash_line(c["raw"]))
+    assert last == P["rotate_epoch"]
+    assert sorted({c["op"]["op"] for c in P["membership_entry"]}) == [
+        "admit",
+        "invite",
+        "leave",
+        "merge",
+        "remove",
+        "rotate",
+        "transfer",
+    ]
 
 
-def test_identity_enc_written_by_ts():
-    v = P["identity_enc"]
-    b1 = open_identity_with_recovery(v["file"], H(v["recovery_hex"]))
-    b2 = open_identity_with_prf(v["file"], v["prf"]["credential_id"], H(v["prf"]["prf_hex"]))
-    assert identity_from_bundle(b1).member_id == identity_from_bundle(b2).member_id == v["member_id"]
-
-
-def test_age_written_by_ts():
-    a = P["age_ts_to_py"]
-    ident = pyrage.x25519.Identity.from_str(a["identity"])
-    assert str(ident.to_public()) == a["recipient"]
-    assert pyrage.decrypt(from_b64(a["ciphertext_b64"]), [ident]) == from_b64(a["plaintext_b64"])
-
-
-APPS = {"tasks": ops.TASKS_APP, "kvnotes": KV_APP}
+def test_manifest_and_key_envelope():
+    m = P["manifest"]
+    built = build_manifest(
+        IDENT, L, m["created"], m["name"], H(m["key_hex"]), m["app"]["id"], m["app"]["schema"], H(m["nonce_hex"])
+    )
+    assert canonicalize(built) == m["raw"]
+    parsed = parse_manifest(json.loads(m["raw"]))
+    assert verify_manifest(parsed, IDENT.ed_pub) and decrypt_list_name(parsed, H(m["key_hex"])) == m["name"]
+    assert not verify_manifest({**parsed, "app": {"id": "kvnotes", "schema": 1}}, IDENT.ed_pub)
+    k = P["key_envelope"]
+    key, by = unwrap_epoch_key(IDENT, from_b64(k["age_b64"]), L, k["epoch"], k["kid"], lambda _m: IDENT.ed_pub)
+    assert key.hex() == k["key_hex"] and by == IDENT.member_id
+    with pytest.raises(ValueError):
+        unwrap_epoch_key(IDENT, from_b64(k["age_b64"]), L, k["epoch"], "k_aaaaaaaaaaaaaaaa", lambda _m: IDENT.ed_pub)
 
 
 def read_list(name: str, reader: str, tmp_path: Path, app=None) -> ListEngine:
@@ -151,44 +124,48 @@ def read_list(name: str, reader: str, tmp_path: Path, app=None) -> ListEngine:
     return e
 
 
-@pytest.mark.parametrize("name", ["ts-written", "py-written", "kv-ts-written", "kv-py-written"])
+def snapshot(d: Path) -> dict[str, bytes]:
+    return {p.relative_to(d).as_posix(): p.read_bytes() for p in d.rglob("*") if p.is_file() and ".meta" not in p.parts}
+
+
+@pytest.mark.parametrize("name", ["ts-written", "py-written", "tampered", "kv-ts-written", "kv-py-written"])
 @pytest.mark.parametrize("reader", ["alice", "bob"])
 def test_read_frozen_lists(name, reader, tmp_path):
     e = read_list(name, reader, tmp_path)
     r = e.sync()
-    assert r.issues == []
-    assert r.epoch == (1 if name.startswith("kv-") else 2) and len(r.active) == 2
-    assert e.state_json() == (VEC / "lists" / f"{name}.expected-state.json").read_text().strip()
+    expected = json.loads((VEC / "lists" / f"{name}.expected.json").read_text())
+    assert [i.as_dict() for i in r.issues] == [dict(sorted(i.items())) for i in expected["issues"]]
+    assert (r.epoch, r.heads, r.owner, r.active) == (
+        expected["epoch"],
+        expected["heads"],
+        expected["owner"],
+        expected["active"],
+    )
+    assert e.state_json() == canonicalize(expected["state"])
+    assert snapshot(tmp_path / name) == snapshot(VEC / "lists" / name)  # reading writes nothing
 
 
-def test_read_tampered_list(tmp_path):
-    e = read_list("tampered", "alice", tmp_path)
-    expected = json.loads((VEC / "lists" / "tampered.expected-issues.json").read_text())
-    assert [{"path": i.path, "line": i.line, "reason": i.reason} for i in e.sync().issues] == expected
-    assert e.state_json() == (VEC / "lists" / "tampered.expected-state.json").read_text().strip()
+def test_frozen_lists_show_the_v2_cases():
+    for name in ("ts-written", "py-written"):
+        expected = json.loads((VEC / "lists" / f"{name}.expected.json").read_text())
+        secrets = json.loads((VEC / "lists" / f"{name}.secrets.json").read_text())["members"]
+        assert sorted(i["reason"] for i in expected["issues"]) == ["beyond rotation cutoff", "not signed by the owner"]
+        # Alice created the list and transferred it to Bob; Carol was removed, Dave left
+        assert expected["owner"] == secrets["bob"]["member_id"]
+        assert expected["active"] == sorted(secrets[n]["member_id"] for n in ("alice", "bob"))
+        assert expected["heads"] == [expected["epoch"]]
+        keys = VEC / "lists" / name / "keys" / expected["epoch"]
+        assert len(list(keys.iterdir())) == 2  # two devices merged concurrently: two candidate keys
+        titles = [t["title"] for t in expected["state"]["tasks"].values()]
+        assert (
+            "from carol, after her removal (no rotation)" in titles and "from carol, after the rotation" not in titles
+        )
 
 
-def test_unknown_app_refused_before_any_write(tmp_path):
+def test_unknown_app_or_schema_refused_before_any_write(tmp_path):
     with pytest.raises(UnsupportedAppError, match="unknown application"):
         read_list("kv-ts-written", "alice", tmp_path, ops.TASKS_APP)
-    assert sorted(p.name for p in (tmp_path / "kv-ts-written" / "members").iterdir()) == sorted(
-        p.name for p in (VEC / "lists" / "kv-ts-written" / "members").iterdir()
-    )
-    with pytest.raises(UnsupportedAppError, match="unknown application"):
-        read_list("py-written", "alice", tmp_path, KV_APP)
-
-
-def test_unknown_schema_refused(tmp_path):
+    assert snapshot(tmp_path / "kv-ts-written") == snapshot(VEC / "lists" / "kv-ts-written")
     with pytest.raises(UnsupportedAppError, match="unsupported schema"):
         read_list("ts-written", "bob", tmp_path, AppSpec("tasks", 2, {"tasks": "map"}))
-
-
-def test_manifest_vector_app_is_signed():
-    v = P["manifest"]
-    m = parse_manifest(json.loads(v["raw"]))
-    pub = from_b64(v["ed25519_pub_b64"])
-    assert m["app"] == {"id": "tasks", "schema": 1}
-    assert verify_manifest(m, pub)
-    assert decrypt_list_name(m, H(v["key_hex"])) == v["name"]
-    assert not verify_manifest({**m, "app": {"id": "kvnotes", "schema": 1}}, pub)
-    assert not verify_manifest({**m, "app": {"id": "tasks", "schema": 2}}, pub)
+    assert b64(b"") == ""

@@ -58,6 +58,11 @@ export function readDirSnapshot(dir: string): {
   return { access: acl.access, files };
 }
 
-export function importFromDir(cloud: MemoryCloud, folderId: string, dir: string): void {
-  cloud.importFolder(folderId, readDirSnapshot(dir));
+export function importFromDir(
+  cloud: MemoryCloud,
+  folderId: string,
+  dir: string,
+  opts: { only?: (path: string, exists: boolean) => boolean; intersectAccess?: boolean } = {},
+): void {
+  cloud.importFolder(folderId, readDirSnapshot(dir), opts);
 }
