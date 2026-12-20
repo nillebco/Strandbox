@@ -86,6 +86,12 @@ def _manual(adapter: LocalDirAdapter | SyncedDirAdapter) -> bool:
     return not adapter.capabilities.access_list
 
 
+def _check_home(home: Path, lst: Path) -> None:
+    """The home holds secrets; a list directory is shared with others."""
+    if home.resolve().is_relative_to(lst.resolve()):
+        raise typer.BadParameter("the home directory must not be inside the list directory: it holds your keys")
+
+
 def _store(home: Path, lst: Path) -> FileStore:
     """Local copy of the raw signed lines, kept in the agent home (FORMAT.md § 10.2)."""
     list_id = json.loads((lst / "list.json").read_text())["list_id"]
@@ -93,6 +99,7 @@ def _store(home: Path, lst: Path) -> FileStore:
 
 
 def _open(home: Path, recovery_file: Path | None, lst: Path) -> ListEngine:
+    _check_home(home, lst)
     adapter, me = _load(home, recovery_file)
     return ListEngine.open(adapter, adapter.folder(lst), me, TASKS_APP, store=_store(home, lst))
 
@@ -157,6 +164,7 @@ def create(home: HomeOpt, lst: ListArg, name: Annotated[str, typer.Option()], re
 
     Synced storage: the directory may already exist (the folder you shared), but must not hold a list.
     """
+    _check_home(home, lst)
     adapter, me = _load(home, recovery_file)
     adapter._base = lst.resolve().parent
     list_store = FileStore(home / "store" / "pending")

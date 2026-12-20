@@ -112,3 +112,15 @@ def test_cli_owner_commands(tmp_path, monkeypatch):
     assert (report["owner"], report["active"], report["epoch"]) == (agents["bob"][1], [agents["bob"][1]], e2)
     assert report["issues"] == []
     assert "from carol" in run("list", *bob, lst)
+
+
+def test_cli_refuses_a_home_inside_the_list_directory(tmp_path):
+    lst = tmp_path / "shared"
+    lst.mkdir()
+    home = lst / "home"
+    rec = tmp_path / "recovery.txt"
+    run("init", "--home", home, "--email", "a@example.org", "--recovery-out", rec)
+    r = runner.invoke(app, ["create", "--home", str(home), "--recovery-file", str(rec), str(lst), "--name", "x"])
+    assert r.exit_code != 0
+    assert "must not be inside the list directory" in r.output
+    assert not (lst / "list.json").exists()
