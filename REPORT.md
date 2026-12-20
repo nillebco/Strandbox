@@ -1,14 +1,14 @@
 # Strandbox POC report — milestones J0, J1 and J4 (Google Drive, first web app)
 
-Last updated: 2026-12-20 (format v3, no email address in clear, proposal 0006; persistent session, proposal 0005). Scope: J0 and J1 offline; J4 (Google Drive) and a first web app, tested against a fake Drive only. **Milestone order changed: J4 (Google Drive) now comes before J2 (Dropbox)**, because the first real two-person test uses two Google accounts on <https://strandbox.app>. Dropbox, ntfy and the MCP server are still out of scope.
+Last updated: 2026-12-20 (Python agent on Google Drive with an MCP server, proposal 0007; format v3, no email address in clear, proposal 0006; persistent session, proposal 0005). Scope: J0 and J1 offline; J4 (Google Drive) and a first web app, tested against a fake Drive only. **Milestone order changed: J4 (Google Drive) now comes before J2 (Dropbox)**, because the first real two-person test uses two Google accounts on <https://strandbox.app>. Dropbox and ntfy are still out of scope; the MCP server exists for the Python agent on Drive (§ 3h).
 
 ## Summary
 
 | | Result |
 |---|---|
-| `pnpm test` | **197 Vitest tests green** (worker 11, crypto 15, core 31, tasks 5, storage-memory 1, simulation 82, storage-gdrive 22, web 30) |
-| `cd apps/web && npx playwright test` | **11 Playwright tests green** (Chromium, virtual WebAuthn authenticator with and without PRF, Google mocked: GIS stub + fake Drive; one test reloads the app with no network; the two-account test checks that no file on Drive holds an email) |
-| `cd python && uv run pytest` | **121 tests green** (including Hypothesis and the shared-vector tests, v1, v2 and v3) |
+| `pnpm test` | **200 Vitest tests green** (worker 13, crypto 15, core 31, tasks 5, storage-memory 1, simulation 82, storage-gdrive 23, web 30) |
+| `cd apps/web && npx playwright test` | **13 Playwright tests green** (Chromium, virtual WebAuthn authenticator with and without PRF, Google mocked: GIS stub + fake Drive; one test reloads the app with no network; the two-account test checks that no file on Drive holds an email) |
+| `cd python && uv run pytest` | **161 tests green** (including Hypothesis, the shared-vector tests v1, v2 and v3, the Drive adapter on a fake Drive, the agent and the MCP tools) |
 | `pnpm typecheck`, `pnpm lint` (Biome), `ruff check`, `ruff format --check` | green (Biome: 5 style warnings in web files, no error) |
 | Real Google | **not run**: no test against the real Drive API, GIS or the Picker yet — see § 3c and [docs/TESTING-google-drive.md](docs/TESTING-google-drive.md) |
 | TS ↔ Python interoperability | primitives and signed documents are **identical byte for byte**; lists written by one side are read by the other with an identical state, for two different domains; both sides reject tampered lines the same way |
@@ -231,6 +231,23 @@ Problem: `members/<id>.json` (`accounts[].email`) and `invite` entries (`email`)
 - Local stores on members' devices keep the v2 lines (outside the folder). The archive is never compacted.
 - No Playwright test of the upgrade itself: the web app's identity comes from a passkey created in the browser, so a v2 list owned by it cannot be prepared from Node without test-only hooks; the engine paths it uses are covered by the simulations.
 
+## 3h. The Python agent on Google Drive, over MCP (2026-12-20)
+
+Design and threat model: [proposal 0007](docs/proposals/0007-python-agent.md). **No format change** (the agent is an ordinary member with one device).
+
+- **Identity.** `strandbox agent init` creates a member of its own (identity + device key) and serializes it as one string, `STRANDBOX_AGENT_KEY = sbagent1_<base64url(JCS{v, age_identity, ed25519_seed, device_seed})>` (`strandbox/agent_secret.py`; a local client format, not the file format). Printed once, or handed to `pass-cli item create note --from-template -` on stdin (never argv). The recovery phrase was rejected: it only unwraps `identity.enc`, it does not derive the identity, so it would need a second, on-disk piece.
+- **Google tokens through the Worker.** `/agent-login.html` (static page, external script, strict CSP unchanged, excluded from the service worker like `prf-test.html`, stores nothing) runs the GIS code model with the `drive` scope, exchanges the code through `/api/google/token` exactly like the web app and shows the refresh token once plus the connected account. `strandbox login` opens it, takes the token at a hidden prompt, checks it, and stores it with `pass-cli` or prints the fnox entry. Each run the agent refreshes through `/api/google/refresh`. **Worker change**: `status`, `refresh` and `revoke` accept a request with **no `Origin`** when it carries `X-Strandbox-Client: agent` (every other check unchanged; `token` stays browser-only); `status` returns the public `client_id` for the page. Rationale in the proposal: browsers always send `Origin` on POST (Fetch standard), so CSRF is unaffected, and for non-browser clients the Origin check never was a barrier; the refresh token is the credential.
+- **Python Drive adapter** `strandbox.storage_gdrive.GDriveAdapter`: a port of `@strandbox/storage-gdrive` (same capabilities and defaults, duplicate-name rule, emulated create-only, md5 revision check, directory cache and two-call scan, `remove`, sharing, backoff with jitter from `secrets`, one token refresh on 401, stdlib `urllib` behind an injectable transport). Not ported: `pollChanges`/`watch`, app data, Drive ownership transfer (the agent does not need them).
+- **CLI**: `strandbox agent init|join|whoami|lists`, `strandbox login`; `strandbox-tasks --drive <folder|alias> list|add|done|edit|delete|…` (new `edit` command, also for local lists). Agent home (`~/.local/state/strandbox-agent`): local copy of signed lines, `lists.json` (folder id, list id, alias), `agent.lock`; no secret, no decrypted content. A `flock` serializes the CLI and the MCP server on one machine (one key = one device = one writer).
+- **MCP** `strandbox-mcp` (official `mcp` 2.4.0, `MCPServer`, stdio): `list_lists`, `list_tasks`, `add_task`, `complete_task`, `edit_task`, `delete_task`; sync before every call, writes are synchronous; failures are one-line tool errors; the server instructions tell the assistant to treat task text as data.
+- **Tests.** Worker (+2): agent requests without `Origin` on refresh/status/revoke, `token` refused, every other check still enforced, `client_id` in status. Playwright (+2): the sign-in page shows the token and the account, stores nothing, clears; disabled when the server cannot sign in. pytest (+40): the adapter against a Python port of the fake Drive (the TS cases: capabilities, create-only race lost/won, duplicate directories and files, attestation, backoff 429/403/5xx/network, 401 refresh, token never in errors or URLs, sharing, removal, kernel end to end with fingerprint admission, repair, request budget, dump round trip); agent secret; refresh through a mocked Worker (headers, caching, expiry, `invalid_grant`, 403, network, HTTPS-only); the agent joins a list and is admitted with attestation and by fingerprint, nothing secret in its home; `strandbox` and `strandbox-tasks --drive` commands (pass-cli receives the secret on stdin only); MCP tools through the SDK's in-process client. Cross-language (+1 Vitest): a TypeScript owner and the Python agent take turns on one fake Drive state (shared JSON dump of the two fakes): join, admission with attestation, the agent reads the owner's task and writes tasks the owner reads.
+
+**Not done / to verify.**
+
+- Nothing ran against real Google or Cloudflare: the page needs the Worker deployed with this change; the popup `redirect_uri` question is the same as the web app's (`postmessage`; `?redirect_uri=origin` switches the page to the origin); the agent's Google account must be a test user while the app is in Testing mode, and its refresh token expires after 7 days there.
+- The single-writer rule across machines is documented, not enforced: the same agent key on two machines at once can lose writes.
+- `agent join` takes an explicit folder link; finding folders shared with the agent's account (`sharedWithMe`) is an open question in the proposal.
+
 ## 4. Results of the "to verify" items
 
 | Spec item | Result | How |
@@ -307,7 +324,7 @@ Still open:
 
 ## 8. Suggested next steps
 
-**Now (J4 — Google Drive, with real accounts):** run [docs/TESTING-google-drive.md](docs/TESTING-google-drive.md) locally and on strandbox.app; record V1–V5 and the `drive.file` result here; enable attestation if V1 allows it; decide the scope before leaving OAuth Testing mode; then J3 (ntfy) and the items below.
+**Now (J4 — Google Drive, with real accounts):** run [docs/TESTING-google-drive.md](docs/TESTING-google-drive.md) locally and on strandbox.app, then the agent setup of the README with a dedicated Google account (§ 3h); record V1–V5 and the `drive.file` result here; enable attestation if V1 allows it; decide the scope before leaving OAuth Testing mode; then J3 (ntfy) and the items below.
 
 **Then (J2 — Dropbox MVP), unchanged from the previous plan:**
 
