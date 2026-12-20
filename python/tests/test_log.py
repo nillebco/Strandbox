@@ -72,6 +72,7 @@ def test_reorder_replay_incomplete_wrong_key_v1_line():
     lines = make(3)
     assert validate(data([lines[1]])).issue[1] == "prev mismatch"
     assert validate(data([lines[0], lines[0]])).issue[1] == "seq not strictly increasing"
-    assert validate(data(lines, trailing=False)).issue[1] == "incomplete last line"
+    partial = validate(data(lines, trailing=False))  # a trailing partial line waits: not an issue
+    assert partial.issue is None and len(partial.valid) == 2
     assert validate(data(lines), device_from_seed(bytes([2]) * 32).pub).issue[1] == "invalid signature"
     assert validate(b'{"v":1}\n').issue[1] == "unknown line version"
