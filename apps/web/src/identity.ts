@@ -4,6 +4,7 @@
  * Only primitives of @strandbox/crypto are used; nothing secret is logged.
  */
 import {
+  addPrfWrap,
   aeadOpen,
   aeadSeal,
   b64,
@@ -18,13 +19,15 @@ import {
   type IdentityFile,
   identityFromBundle,
   type MemberIdentity,
-  openIdentityWithPrf,
-  openIdentityWithRecovery,
   PRF_SALT,
+  type PrfCredential,
   randomBytes,
   recoveryKeyFromPhrase,
   recoveryKeyToPhrase,
+  removeWrap,
   sealIdentity,
+  unsealIdentityWithPrf,
+  unsealIdentityWithRecovery,
   utf8,
   XNONCE_LEN,
 } from "@strandbox/crypto";
@@ -46,6 +49,22 @@ interface StoredDevice {
 export interface Unlocked {
   identity: MemberIdentity;
   device: DeviceKey;
+  /** The key of identity.enc, in memory only while unlocked: adds or replaces passkey wraps. Never persisted. */
+  dek: Uint8Array;
+}
+
+/**
+ * A passkey answered but its PRF output does not open its wrap (some providers give another output per client).
+ * Carries that attempt, in memory only, so the passkey can be re-registered for this device after a recovery unlock.
+ */
+export class PasskeyMismatchError extends Error {
+  declare readonly attempt: PrfCredential;
+  constructor(message: string, attempt: PrfCredential) {
+    super(message);
+    this.name = "PasskeyMismatchError";
+    // not enumerable: never serialized with the error
+    Object.defineProperty(this, "attempt", { value: attempt, enumerable: false });
+  }
 }
 
 const ab = (u: Uint8Array): ArrayBuffer => u.slice().buffer as ArrayBuffer;
@@ -58,7 +77,7 @@ export const passkeyCredentialIds = (file: IdentityFile): string[] =>
   file.wraps.filter((w) => w.kind === "prf" && w.credential_id).map((w) => w.credential_id as string);
 
 /** Creates a passkey with the PRF extension and returns its id and PRF output. Throws PrfUnavailableError without PRF. */
-async function createPasskey(rpId: string, label: string): Promise<{ credentialId: string; prfOutput: Uint8Array }> {
+export async function createPasskey(rpId: string, label: string): Promise<{ credentialId: string; prfOutput: Uint8Array }> {
   if (!globalThis.PublicKeyCredential) throw new PrfUnavailableError();
   const cred = (await navigator.credentials.create({
     publicKey: {
@@ -117,24 +136,27 @@ export async function createIdentity(rpId: string, withPasskey: boolean): Promis
   const prfs = withPasskey ? [await createPasskey(rpId, `Strandbox ${identity.memberId.slice(0, 6)}`)] : [];
   const recovery = generateRecoveryKey();
   const file = sealIdentity(bundleOf(identity), prfs, recovery);
+  const { dek } = unsealIdentityWithRecovery(file, recovery);
   await saveIdentityFile(file, identity.memberId);
   const device = generateDevice();
   await saveDevice(identity, device);
-  return { identity, device, recoveryPhrase: recoveryKeyToPhrase(recovery), file, withPasskey };
+  return { identity, device, dek, recoveryPhrase: recoveryKeyToPhrase(recovery), file, withPasskey };
 }
 
 export async function unlockWithPasskey(rpId: string, file: IdentityFile): Promise<Unlocked> {
   const ids = passkeyCredentialIds(file);
   if (!ids.length) throw new Error("This identity has no passkey: use the recovery phrase.");
   const r = await getPrfOutput(rpId, ids.map(fromB64));
-  let bundle: ReturnType<typeof openIdentityWithPrf>;
+  const attempt = { credentialId: b64(r.credentialId), prfOutput: r.prfOutput };
+  let opened: ReturnType<typeof unsealIdentityWithPrf>;
   try {
-    bundle = openIdentityWithPrf(file, b64(r.credentialId), r.prfOutput);
+    opened = unsealIdentityWithPrf(file, attempt.credentialId, attempt.prfOutput);
   } catch (e) {
-    throw passkeyUnlockError(e);
+    const err = passkeyUnlockError(e);
+    throw err === e ? err : new PasskeyMismatchError(err.message, attempt);
   }
-  const identity = await identityFromBundle(bundle);
-  return { identity, device: await deviceFor(identity) };
+  const identity = await identityFromBundle(opened.bundle);
+  return { identity, device: await deviceFor(identity), dek: opened.dek };
 }
 
 export async function unlockWithRecovery(file: IdentityFile, phrase: string): Promise<Unlocked> {
@@ -145,12 +167,37 @@ export async function unlockWithRecovery(file: IdentityFile, phrase: string): Pr
     throw new Error("This is not a valid 24-word recovery phrase.");
   }
   let identity: MemberIdentity;
+  let dek: Uint8Array;
   try {
-    identity = await identityFromBundle(openIdentityWithRecovery(file, key));
+    const opened = unsealIdentityWithRecovery(file, key);
+    dek = opened.dek;
+    identity = await identityFromBundle(opened.bundle);
   } catch {
     throw new Error("This recovery phrase does not unlock this identity.");
   }
-  return { identity, device: await deviceFor(identity) };
+  return { identity, device: await deviceFor(identity), dek };
+}
+
+/** Creates a passkey on this device and adds its wrap to the identity file (saved locally). */
+export async function addPasskey(rpId: string, file: IdentityFile, u: Unlocked): Promise<{ file: IdentityFile; credentialId: string }> {
+  const p = await createPasskey(rpId, `Strandbox ${u.identity.memberId.slice(0, 6)}`);
+  const next = addPrfWrap(file, u.dek, p);
+  await saveIdentityFile(next, u.identity.memberId);
+  return { file: next, credentialId: p.credentialId };
+}
+
+/** Replaces the wrap of a passkey with the PRF output it gave on this device (saved locally). */
+export async function reRegisterPasskey(file: IdentityFile, u: Unlocked, attempt: PrfCredential): Promise<IdentityFile> {
+  const next = addPrfWrap(file, u.dek, attempt);
+  await saveIdentityFile(next, u.identity.memberId);
+  return next;
+}
+
+/** Removes the wrap of a passkey; the recovery wrap always stays (saved locally). */
+export async function removePasskey(file: IdentityFile, u: Unlocked, credentialId: string): Promise<IdentityFile> {
+  const next = removeWrap(file, credentialId);
+  await saveIdentityFile(next, u.identity.memberId);
+  return next;
 }
 
 /** Forgets the identity on this device (the encrypted file can be restored from Google Drive or an exported copy). */

@@ -142,7 +142,8 @@ export function sealIdentity(bundle: IdentityBundle, prfs: PrfCredential[], reco
   return { v: 1, nonce: b64(nonce), ct: b64(aeadSeal(dek, nonce, canonicalBytes(bundle), BODY_AAD)), wraps };
 }
 
-function openWithDek(file: IdentityFile, dek: Uint8Array): IdentityBundle {
+/** Opens the bundle with its DEK (from unsealIdentityWith*). Throws if `dek` does not open this file. */
+export function openIdentityWithDek(file: IdentityFile, dek: Uint8Array): IdentityBundle {
   const pt = aeadOpen(dek, fromB64(file.nonce), fromB64(file.ct), BODY_AAD);
   const b = JSON.parse(fromUtf8(pt)) as IdentityBundle;
   if (b.v !== 1) throw new Error("identity bundle: unknown version");
@@ -163,7 +164,7 @@ export function unsealIdentityWithPrf(file: IdentityFile, credentialId: string, 
   const w = file.wraps.find((x) => x.kind === "prf" && x.credential_id === credentialId);
   if (!w) throw new Error("no wrap for this passkey");
   const dek = aeadOpen(kekFromPrf(prfOutput), fromB64(w.nonce), fromB64(w.ct), wrapAad("prf", credentialId));
-  return { bundle: openWithDek(file, dek), dek };
+  return { bundle: openIdentityWithDek(file, dek), dek };
 }
 
 export function unsealIdentityWithRecovery(file: IdentityFile, recoveryKey: Uint8Array): UnsealedIdentity {
@@ -171,7 +172,7 @@ export function unsealIdentityWithRecovery(file: IdentityFile, recoveryKey: Uint
   const w = file.wraps.find((x) => x.kind === "recovery");
   if (!w) throw new Error("no recovery wrap");
   const dek = aeadOpen(kekFromRecovery(recoveryKey), fromB64(w.nonce), fromB64(w.ct), wrapAad("recovery"));
-  return { bundle: openWithDek(file, dek), dek };
+  return { bundle: openIdentityWithDek(file, dek), dek };
 }
 
 export const openIdentityWithPrf = (file: IdentityFile, credentialId: string, prfOutput: Uint8Array): IdentityBundle =>
@@ -189,7 +190,7 @@ export function addPrfWrap(file: IdentityFile, dek: Uint8Array, prf: PrfCredenti
   if (file.v !== 1) throw new Error("identity.enc: unknown version");
   if (!prf.credentialId) throw new Error("a passkey wrap needs a credential id");
   try {
-    openWithDek(file, dek);
+    openIdentityWithDek(file, dek);
   } catch {
     throw new Error("this key does not open this identity file");
   }

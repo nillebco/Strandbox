@@ -3,52 +3,9 @@
  * GIS is replaced by a stub that returns a token, and every Drive REST call is answered by the in-memory FakeDrive.
  */
 
-import { type BrowserContext, expect, type Page, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { FakeDrive } from "@strandbox/storage-gdrive/fake";
-
-const gisStub = (token: string) => `window.google = { accounts: { oauth2: {
-  initTokenClient(c) { return { callback: c.callback, requestAccessToken() { setTimeout(() => this.callback({ access_token: "${token}", expires_in: 3600 }), 0); } }; },
-  revoke(_t, done) { done(); } } } };`;
-
-async function withAuthenticator(page: Page, hasPrf: boolean) {
-  const cdp = await page.context().newCDPSession(page);
-  await cdp.send("WebAuthn.enable");
-  await cdp.send("WebAuthn.addVirtualAuthenticator", {
-    options: {
-      protocol: "ctap2",
-      transport: "internal",
-      hasResidentKey: true,
-      hasUserVerification: true,
-      isUserVerified: true,
-      automaticPresenceSimulation: true,
-      hasPrf,
-    },
-  });
-}
-
-async function mockGoogle(context: BrowserContext, drive: FakeDrive, token = "token-1") {
-  await context.route("https://accounts.google.com/gsi/client", (r) => r.fulfill({ contentType: "text/javascript", body: gisStub(token) }));
-  await context.route(/^https:\/\/www\.googleapis\.com\//, async (route) => {
-    const req = route.request();
-    const cors = {
-      "access-control-allow-origin": "*",
-      "access-control-allow-headers": "authorization, content-type",
-      "access-control-allow-methods": "GET, POST, PATCH, DELETE",
-    };
-    if (req.method() === "OPTIONS") return route.fulfill({ status: 204, headers: cors });
-    const h = req.headers();
-    const res = await drive.fetch(req.url(), {
-      method: req.method(),
-      headers: { Authorization: h.authorization ?? "", "Content-Type": h["content-type"] ?? "" },
-      ...(req.postDataBuffer() ? { body: new Uint8Array(req.postDataBuffer() as Buffer) } : {}),
-    });
-    await route.fulfill({
-      status: res.status,
-      headers: { ...cors, "content-type": "application/json" },
-      body: Buffer.from(await res.arrayBuffer()),
-    });
-  });
-}
+import { mockGoogle, withAuthenticator } from "./helpers.js";
 
 test("create an identity with a passkey, create a list on (fake) Drive, add a task, lock and unlock", async ({ page, context }) => {
   const drive = new FakeDrive();

@@ -1,10 +1,11 @@
-import type { IdentityFile } from "@strandbox/crypto";
+import type { IdentityFile, PrfCredential } from "@strandbox/crypto";
 import { useEffect, useState } from "react";
 import {
   type Created,
   createIdentity,
   forgetIdentity,
   loadIdentityFile,
+  PasskeyMismatchError,
   PrfUnavailableError,
   passkeyCredentialIds,
   saveIdentityFile,
@@ -16,7 +17,8 @@ import {
 interface Props {
   rpId: string | null;
   rpError: string | null;
-  onUnlocked: (u: Unlocked, file: IdentityFile) => void;
+  /** `mismatch`: the passkey attempt that failed before a recovery unlock, offered for re-registration (memory only). */
+  onUnlocked: (u: Unlocked, file: IdentityFile, mismatch?: PrfCredential) => void;
   /** Reads identity.enc from the Google account's app data (signs in first). */
   restoreFromDrive: () => Promise<IdentityFile | null>;
 }
@@ -43,6 +45,7 @@ export function Unlock({ rpId, rpError, onUnlocked, restoreFromDrive }: Props) {
   const [busy, setBusy] = useState(false);
   const [created, setCreated] = useState<Created | null>(null);
   const [confirmed, setConfirmed] = useState(false);
+  const [mismatch, setMismatch] = useState<PrfCredential | null>(null);
 
   useEffect(() => {
     loadIdentityFile().then(
@@ -58,8 +61,10 @@ export function Unlock({ rpId, rpError, onUnlocked, restoreFromDrive }: Props) {
       await fn();
     } catch (e) {
       if (e instanceof PrfUnavailableError) setPrfMissing(true);
-      else
+      else {
+        if (e instanceof PasskeyMismatchError) setMismatch(e.attempt);
         setError(e instanceof DOMException && e.name === "NotAllowedError" ? "The passkey request was cancelled." : (e as Error).message);
+      }
     } finally {
       setBusy(false);
     }
@@ -134,7 +139,7 @@ export function Unlock({ rpId, rpError, onUnlocked, restoreFromDrive }: Props) {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              void guard(async () => onUnlocked(await unlockWithRecovery(stored.file, phrase), stored.file));
+              void guard(async () => onUnlocked(await unlockWithRecovery(stored.file, phrase), stored.file, mismatch ?? undefined));
             }}
           >
             <label>
