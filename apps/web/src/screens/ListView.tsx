@@ -171,6 +171,7 @@ function Members({ session }: { session: ListSession }) {
   const [email, setEmail] = useState("");
   const [words, setWords] = useState<Record<string, string>>({});
   const [msg, setMsg] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
   const [pendingOwner, setPendingOwner] = useState(false);
   const e = session.engine;
   const r = session.report;
@@ -183,14 +184,24 @@ function Members({ session }: { session: ListSession }) {
     session.adapter.isPendingOwner(e.folder).then(setPendingOwner, () => setPendingOwner(false));
   }, [session, e.folder]);
 
-  const run = async (label: string, fn: () => Promise<unknown>) => {
+  useEffect(() => {
+    if (!msg) return;
+    const t = setTimeout(() => setMsg(null), 8000);
+    return () => clearTimeout(t);
+  }, [msg]);
+
+  // the confirmation shows as soon as the action is done; the refresh that follows runs in the background
+  const run = async (label: string, fn: () => Promise<unknown>, key = label) => {
     setMsg(null);
+    setBusy(key);
     try {
       await fn();
       setMsg(label);
-      await session.sync({ access: true });
+      void session.sync({ access: true }).catch(() => undefined);
     } catch {
       // session.error shows the reason
+    } finally {
+      setBusy(null);
     }
   };
 
@@ -202,7 +213,6 @@ function Members({ session }: { session: ListSession }) {
         <p className="fingerprint" data-testid="my-fingerprint">
           {myFingerprint(session)}
         </p>
-        {msg && <p className="ok">{msg}</p>}
         {pendingOwner && (
           <p>
             You were offered the ownership of this Drive folder.{" "}
@@ -217,7 +227,7 @@ function Members({ session }: { session: ListSession }) {
             className="danger"
             onClick={() =>
               confirm("Leave this list? You will need a new identity to come back.") &&
-              run("You left the list.", () => session.act((x) => x.leave()))
+              run("You left the list.", () => session.run((x) => x.leave()))
             }
           >
             Leave list
@@ -242,7 +252,7 @@ function Members({ session }: { session: ListSession }) {
                     className="secondary"
                     onClick={() =>
                       confirm(`Remove ${emailOf(id)}? Their Drive access is removed; the key does not change.`) &&
-                      run("Removed.", () => session.act((x) => x.remove(id)))
+                      run("Removed.", () => session.run((x) => x.remove(id)))
                     }
                   >
                     Remove
@@ -252,7 +262,7 @@ function Members({ session }: { session: ListSession }) {
                     className="danger"
                     onClick={() =>
                       confirm(`Remove ${emailOf(id)} and rotate the key? They cannot decrypt anything written from now on.`) &&
-                      run("Removed; key rotated.", () => session.act((x) => x.remove(id, { rotate: true })))
+                      run("Removed; key rotated.", () => session.run((x) => x.remove(id, { rotate: true })))
                     }
                   >
                     Remove + rotate
@@ -265,7 +275,7 @@ function Members({ session }: { session: ListSession }) {
                         `Make ${emailOf(id)} the owner of this list? You will no longer be able to remove members or rotate the key.`,
                       ) &&
                       run("Ownership transferred. Drive ownership of the folder was offered too.", async () => {
-                        await session.act((x) => x.transfer(id));
+                        await session.run((x) => x.transfer(id));
                         if (emailOf(id)) await session.adapter.offerOwnership(e.folder, emailOf(id)).catch(() => undefined);
                       })
                     }
@@ -283,7 +293,7 @@ function Members({ session }: { session: ListSession }) {
             className="secondary"
             onClick={() =>
               confirm("Rotate the list key? (after losing a device, for example)") &&
-              run("Key rotated.", () => session.act((x) => x.rotate()))
+              run("Key rotated.", () => session.run((x) => x.rotate()))
             }
           >
             Rotate key
@@ -302,9 +312,10 @@ function Members({ session }: { session: ListSession }) {
             void run(
               `Shared with ${m}. They will get an email from Google Drive; then they open Strandbox and choose the folder.`,
               async () => {
-                await session.act((x) => x.invite(m));
+                await session.run((x) => x.invite(m));
                 setEmail("");
               },
+              "invite",
             );
           }}
         >
@@ -315,8 +326,8 @@ function Members({ session }: { session: ListSession }) {
             placeholder="friend@gmail.com"
             aria-label="Email to invite"
           />
-          <button type="submit" disabled={!email.trim()}>
-            Invite
+          <button type="submit" disabled={!email.trim() || busy === "invite"}>
+            {busy === "invite" ? "Inviting…" : "Invite"}
           </button>
         </form>
       </section>
@@ -342,7 +353,7 @@ function Members({ session }: { session: ListSession }) {
                   className="row"
                   onSubmit={(ev) => {
                     ev.preventDefault();
-                    void run("Admitted.", () => session.act((x) => x.admit(p.memberId, attested ? undefined : (words[p.memberId] ?? ""))));
+                    void run("Admitted.", () => session.run((x) => x.admit(p.memberId, attested ? undefined : (words[p.memberId] ?? ""))));
                   }}
                 >
                   {!attested && (
@@ -362,6 +373,11 @@ function Members({ session }: { session: ListSession }) {
             ))}
           </ul>
         </section>
+      )}
+      {msg && (
+        <p className="toast ok" role="status">
+          {msg}
+        </p>
       )}
     </>
   );

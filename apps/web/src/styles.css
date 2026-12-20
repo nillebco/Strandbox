@@ -81,6 +81,19 @@ h4 {
 .ok {
   color: var(--ok);
 }
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 1rem;
+  transform: translateX(-50%);
+  max-width: min(36rem, calc(100vw - 2rem));
+  margin: 0;
+  padding: 0.6rem 1rem;
+  border-radius: 8px;
+  background: var(--card, Canvas);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.2);
+  z-index: 10;
+}
 .warn {
   background: var(--warn-bg);
   padding: 0.5rem 0.75rem;

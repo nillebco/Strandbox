@@ -371,3 +371,27 @@ describe("default fetch", () => {
     }
   });
 });
+
+describe("request budget (each Drive call costs a round trip in the browser)", () => {
+  it("creating a list, syncing it and reopening it stay within a small number of calls", async () => {
+    const d = new FakeDrive();
+    const alice = d.addAccount("alice@example.com");
+    const A = adapterFor(d, alice);
+    const me = { identity: await generateIdentity(), device: generateDevice() };
+    const L = await ListEngine.create(A, me, TASKS_APP, "L");
+    await L.sync();
+    const created = d.calls.length;
+    await L.transact((doc) => {
+      createTask(doc, { title: "Milk" });
+    });
+    const written = d.calls.length - created;
+    const L2 = await ListEngine.open(adapterFor(d, alice), L.folder, me, TASKS_APP);
+    await L2.sync();
+    const reopened = d.calls.length - created - written;
+    expect({ created: created <= 26, written: written <= 3, reopened: reopened <= 14 }).toEqual({
+      created: true,
+      written: true,
+      reopened: true,
+    });
+  });
+});

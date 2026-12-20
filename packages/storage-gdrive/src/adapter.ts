@@ -104,6 +104,8 @@ export class GDriveAdapter implements StorageAdapter {
   private trees = new Map<string, Tree>();
   private idPool: string[] = [];
   private changeTokens = new Map<string, string>();
+  /** Directory ids per list and path, canonical first. Directories are never moved or renamed, so ids stay valid. */
+  private dirIds = new Map<string, Map<string, string[]>>();
 
   constructor(private readonly o: GDriveOptions) {
     this.http = new DriveHttp(o);
@@ -131,18 +133,29 @@ export class GDriveAdapter implements StorageAdapter {
 
   async createFolder(name: string): Promise<FolderRef> {
     const id = await this.createDir(this.o.folderName?.(name) ?? "Strandbox list", this.o.parentId);
-    for (const sub of LIST_SUBFOLDERS) await this.createDir(sub, id);
+    const subs = await Promise.all(LIST_SUBFOLDERS.map((sub) => this.createDir(sub, id)));
+    const dirs = new Map<string, string[]>([["", [id]]]);
+    for (const [i, sub] of LIST_SUBFOLDERS.entries()) dirs.set(sub, [subs[i] as string]);
+    this.dirIds.set(id, dirs);
     return { provider: "gdrive", id };
   }
 
+  private idRefill: Promise<void> | null = null;
   private async newId(): Promise<string> {
-    if (!this.idPool.length) {
-      const r = await this.http.json<{ ids: string[] }>({
-        method: "GET",
-        url: `${DRIVE_API}/files/generateIds`,
-        query: { count: 10, space: "drive", type: "files" },
-      });
-      this.idPool.push(...r.ids);
+    while (!this.idPool.length) {
+      this.idRefill ??= this.http
+        .json<{ ids: string[] }>({
+          method: "GET",
+          url: `${DRIVE_API}/files/generateIds`,
+          query: { count: 20, space: "drive", type: "files" },
+        })
+        .then((r) => {
+          this.idPool.push(...r.ids);
+        })
+        .finally(() => {
+          this.idRefill = null;
+        });
+      await this.idRefill;
     }
     return this.idPool.shift() as string;
   }
@@ -200,40 +213,52 @@ export class GDriveAdapter implements StorageAdapter {
   /** Breadth-first listing of the whole list folder, with the duplicate-name rule applied. */
   private async scan(folder: FolderRef): Promise<Tree> {
     // an inaccessible folder lists as empty: check it first so that a removed member gets "not found", not "empty"
-    const root = await this.meta(folder.id);
+    // every directory known from an earlier scan is listed in the first round, so a scan usually takes two calls
+    const dirPath = new Map<string, string>(); // dir id → its path
+    for (const [path, ids] of this.knownDirs(folder)) for (const id of ids) dirPath.set(id, path);
+    const [root, first] = await Promise.all([this.meta(folder.id), this.children([...dirPath.keys()])]);
     if (root.trashed || root.mimeType !== FOLDER_MIME) throw new StorageNotFoundError(folder.id);
     const tree: Tree = { dirs: new Map([["", [folder.id]]]), files: new Map(), duplicates: [], ids: new Set([folder.id]) };
-    let level = new Map<string, string>([[folder.id, ""]]); // dir id → its path
+    const dirGroups = new Map<string, DriveFile[]>();
+    const fileGroups = new Map<string, DriveFile[]>();
+    let level = dirPath;
+    let kids: DriveFile[] | null = first;
+    const seen = new Set<string>();
     while (level.size) {
-      const kids = await this.children([...level.keys()]);
-      const dirGroups = new Map<string, DriveFile[]>();
-      const fileGroups = new Map<string, DriveFile[]>();
+      kids ??= await this.children([...level.keys()]);
+      for (const id of level.keys()) seen.add(id);
+      const next = new Map<string, string>();
       for (const k of kids) {
-        const parentPath = (k.parents ?? []).map((p) => level.get(p)).find((x) => x !== undefined);
-        if (parentPath === undefined || isWorkspaceDoc(k)) continue;
+        const parentPath = (k.parents ?? []).map((p) => dirPath.get(p)).find((x) => x !== undefined);
+        if (parentPath === undefined || isWorkspaceDoc(k) || tree.ids.has(k.id)) continue;
         tree.ids.add(k.id);
         const path = parentPath ? `${parentPath}/${k.name}` : k.name;
         const g = k.mimeType === FOLDER_MIME ? dirGroups : fileGroups;
         g.set(path, [...(g.get(path) ?? []), k]);
-      }
-      const next = new Map<string, string>();
-      for (const [path, ds] of dirGroups) {
-        ds.sort(canonicalOrder);
-        tree.dirs.set(
-          path,
-          ds.map((d) => d.id),
-        );
-        for (const d of ds) next.set(d.id, path);
-      }
-      for (const [path, fs] of fileGroups) {
-        fs.sort(canonicalOrder);
-        tree.files.set(path, fs[0] as DriveFile);
-        for (const dup of fs.slice(1)) tree.duplicates.push(`${path} (duplicate ${dup.id})`);
+        if (k.mimeType === FOLDER_MIME) {
+          dirPath.set(k.id, path);
+          if (!seen.has(k.id)) next.set(k.id, path);
+        }
       }
       level = next;
+      kids = null;
+    }
+    // directories known from an earlier scan but gone now (trashed) are not in dirGroups and are dropped
+    for (const [path, ds] of dirGroups) {
+      ds.sort(canonicalOrder);
+      tree.dirs.set(
+        path,
+        ds.map((d) => d.id),
+      );
+    }
+    for (const [path, fs] of fileGroups) {
+      fs.sort(canonicalOrder);
+      tree.files.set(path, fs[0] as DriveFile);
+      for (const dup of fs.slice(1)) tree.duplicates.push(`${path} (duplicate ${dup.id})`);
     }
     tree.duplicates.sort();
     this.trees.set(folder.id, tree);
+    this.dirIds.set(folder.id, new Map(tree.dirs));
     return tree;
   }
 
@@ -264,30 +289,51 @@ export class GDriveAdapter implements StorageAdapter {
   }
 
   /** Ids of the directory `dir` (canonical first), looked up level by level; null if it does not exist. */
-  private async findDir(folder: FolderRef, dir: string): Promise<string[] | null> {
-    let ids = [folder.id];
-    if (dir === "") return ids;
-    for (const part of dir.split("/")) {
-      const ds = (await this.children(ids, `name = ${qstr(part)} and mimeType = ${qstr(FOLDER_MIME)}`)).sort(canonicalOrder);
-      if (!ds.length) return null;
+  private knownDirs(folder: FolderRef): Map<string, string[]> {
+    let m = this.dirIds.get(folder.id);
+    if (!m) {
+      m = new Map([["", [folder.id]]]);
+      this.dirIds.set(folder.id, m);
+    }
+    return m;
+  }
+
+  /**
+   * Ids of the directory `dir` (canonical first), looked up level by level from the deepest known prefix;
+   * null if it does not exist. With `create`, missing levels are created.
+   */
+  private async walkDir(folder: FolderRef, dir: string, create: boolean): Promise<string[] | null> {
+    const known = this.knownDirs(folder);
+    const parts = dir === "" ? [] : dir.split("/");
+    let depth = parts.length;
+    while (depth > 0 && !known.has(parts.slice(0, depth).join("/"))) depth--;
+    let ids = known.get(parts.slice(0, depth).join("/")) as string[];
+    // a directory created a moment ago by this walk has no children yet: skip the lookup in it
+    let createdParent = false;
+    for (let i = depth; i < parts.length; i++) {
+      const part = parts[i] as string;
+      const q = `name = ${qstr(part)} and mimeType = ${qstr(FOLDER_MIME)}`;
+      let ds = createdParent ? [] : (await this.children(ids, q)).sort(canonicalOrder);
+      createdParent = false;
+      if (!ds.length) {
+        if (!create) return null;
+        await this.createDir(part, ids[0]);
+        createdParent = true;
+        // a concurrent creator may have made the same directory: both are merged by every reader anyway
+        ds = (await this.children(ids, q)).sort(canonicalOrder);
+      }
       ids = ds.map((d) => d.id);
+      known.set(parts.slice(0, i + 1).join("/"), ids);
     }
     return ids;
   }
 
+  private findDir(folder: FolderRef, dir: string): Promise<string[] | null> {
+    return this.walkDir(folder, dir, false);
+  }
+
   private async ensureDir(folder: FolderRef, dir: string): Promise<string[]> {
-    let ids = [folder.id];
-    if (dir === "") return ids;
-    for (const part of dir.split("/")) {
-      let ds = (await this.children(ids, `name = ${qstr(part)} and mimeType = ${qstr(FOLDER_MIME)}`)).sort(canonicalOrder);
-      if (!ds.length) {
-        await this.createDir(part, ids[0]);
-        // a concurrent creator may have made the same directory: both are merged by every reader anyway
-        ds = (await this.children(ids, `name = ${qstr(part)} and mimeType = ${qstr(FOLDER_MIME)}`)).sort(canonicalOrder);
-      }
-      ids = ds.map((d) => d.id);
-    }
-    return ids;
+    return (await this.walkDir(folder, dir, true)) as string[];
   }
 
   private async filesNamed(dirIds: string[], name: string): Promise<DriveFile[]> {
@@ -315,8 +361,13 @@ export class GDriveAdapter implements StorageAdapter {
     const { dir, name } = splitPath(path);
     const tree = this.trees.get(folder.id);
     if (ifRev !== undefined) {
-      const dirIds = await this.findDir(folder, dir);
-      const cur = dirIds ? (await this.filesNamed(dirIds, name))[0] : undefined;
+      // fresh metadata of the known file (one call); fall back to a lookup by name if it is unknown or gone
+      const known = tree?.files.get(path);
+      let cur: DriveFile | undefined = known ? await this.meta(known.id).catch(() => undefined) : undefined;
+      if (!cur || cur.trashed) {
+        const dirIds = await this.findDir(folder, dir);
+        cur = dirIds ? (await this.filesNamed(dirIds, name))[0] : undefined;
+      }
       // Drive has no If-Match on files.update: compare the content checksum just before the upload
       if (!cur || this.fileMeta(path, cur).rev !== ifRev) throw new StorageConflictError(path);
       const f = await this.http.json<DriveFile>(
@@ -333,8 +384,8 @@ export class GDriveAdapter implements StorageAdapter {
       return this.fileMeta(path, f);
     }
     // create-only, emulated: check, create with a pre-generated id, then verify we are the canonical file
+    // no check before: the check after creation catches an existing file too (it is older, so canonical)
     const dirIds = await this.ensureDir(folder, dir);
-    if ((await this.filesNamed(dirIds, name)).length) throw new StorageExistsError(path);
     const mine = await this.createWithId((id) => {
       const { body, contentType } = multipart({ id, name, parents: [dirIds[0]], mimeType: "application/octet-stream" }, data);
       return this.http.json<DriveFile>(
