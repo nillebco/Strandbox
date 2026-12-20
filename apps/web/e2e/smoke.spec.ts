@@ -45,6 +45,12 @@ test("create an identity with a passkey, create a list on (fake) Drive, add a ta
   await page.getByRole("button", { name: /Groceries/ }).click();
   await expect(page.getByRole("button", { name: "Milk", exact: true })).toBeVisible();
 
+  // reload within the Google token's hour: unlocking with the passkey needs no new Google sign-in
+  await page.reload();
+  await page.getByRole("button", { name: "Unlock with passkey" }).click();
+  await expect(page.getByRole("heading", { name: "Your lists" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign in with Google" })).toHaveCount(0);
+
   // lock, then unlock with the recovery phrase
   await page.getByRole("button", { name: "Lock" }).click();
   await page.getByLabel("Or the 24-word recovery phrase").fill(words.join(" "));
@@ -200,10 +206,8 @@ test("offline: the app loads with no network, shows the list from the local stor
   await alice.getByRole("button", { name: "Tasks" }).click();
   const logBefore = [...drive.files.values()].filter((f) => f.name.endsWith(".jsonl")).map((f) => f.data.length);
 
-  // back online: the Google token did not survive the reload, so the app asks to reconnect, then flushes
+  // back online: the Google token was kept (sealed) across the reload, so the app flushes without asking to reconnect
   await ctxA.setOffline(false);
-  await expect(alice.getByTestId("sync-state")).toHaveText("Reconnect Google");
-  await alice.getByRole("button", { name: "Reconnect Google" }).click();
   await expect(alice.getByTestId("sync-state")).toHaveText("Synced", { timeout: 15_000 });
   const logAfter = [...drive.files.values()].filter((f) => f.name.endsWith(".jsonl")).map((f) => f.data.length);
   expect(logAfter.reduce((a, b) => a + b, 0)).toBeGreaterThan(logBefore.reduce((a, b) => a + b, 0));

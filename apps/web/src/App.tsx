@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DifferentIdentityError, IDENTITY_BACKUP, syncIdentityBackup } from "./backup.js";
 import { readConfig, rpIdFor } from "./config.js";
 import { isNetworkError } from "./errors.js";
-import { GoogleAuth, pickFolder } from "./google.js";
+import { GoogleAuth, pickFolder, type SavedToken } from "./google.js";
 import { kv } from "./idb.js";
 import { addPasskey, removePasskey, reRegisterPasskey, saveIdentityFile, type Unlocked } from "./identity.js";
 import { Lists } from "./screens/Lists.js";
@@ -15,6 +15,7 @@ import { Vault } from "./sealed.js";
 import { ListSession, type SessionEnv } from "./session.js";
 
 // visible to Google and to collaborators, so people can tell their lists apart in Drive (proposal 0003 § amendment)
+const GOOGLE_TOKEN = "google/token";
 const driveFolderName = (listName: string) => `Strandbox – ${listName.trim().slice(0, 100) || "list"}`;
 const cfg = readConfig(import.meta.env as Record<string, string | undefined>);
 
@@ -115,6 +116,29 @@ export function App() {
   useEffect(() => {
     auth.onChange = setSignedIn;
   }, [auth]);
+
+  // the Google token lives about an hour; keep it sealed in the vault so a reload or a passkey unlock within that
+  // hour needs no new Google sign-in, and keep the account so the next sign-in popup preselects it
+  useEffect(() => {
+    if (!vault) {
+      auth.onToken = () => {};
+      return;
+    }
+    let live = true;
+    void vault.get<SavedToken>(GOOGLE_TOKEN).then((t) => {
+      if (live && t && !auth.signedIn) auth.restore(t);
+    });
+    auth.onToken = (t) => {
+      if (t) void vault.put(GOOGLE_TOKEN, t);
+      else
+        void vault
+          .get<SavedToken>(GOOGLE_TOKEN)
+          .then((old) => vault.put(GOOGLE_TOKEN, { token: "", expiresAt: 0, ...(old?.hint ? { hint: old.hint } : {}) }));
+    };
+    return () => {
+      live = false;
+    };
+  }, [vault, auth]);
 
   useEffect(() => {
     if (!signedIn) return;
