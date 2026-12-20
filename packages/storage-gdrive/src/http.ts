@@ -28,6 +28,19 @@ export interface HttpOptions {
   /** Cap of the backoff in ms (default 32 000). */
   maxBackoffMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * True while the device is known to be offline (e.g. `!navigator.onLine`): requests fail at once with
+   * DriveOfflineError instead of being sent, and a network failure is not retried.
+   */
+  isOffline?: () => boolean;
+}
+
+/** The device is offline: nothing was sent (or a network failure happened while offline). */
+export class DriveOfflineError extends Error {
+  constructor() {
+    super("offline: Google Drive cannot be reached");
+    this.name = "DriveOfflineError";
+  }
 }
 
 export class DriveApiError extends Error {
@@ -80,6 +93,7 @@ export class DriveHttp {
     let refreshed = false;
     let refreshNow = false;
     for (let attempt = 0; ; attempt++) {
+      if (this.o.isOffline?.()) throw new DriveOfflineError();
       const token = await this.o.getAccessToken(refreshNow ? { refresh: true } : undefined);
       refreshNow = false;
       const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
@@ -96,6 +110,7 @@ export class DriveHttp {
         res = await this.f(url, { method: r.method, headers, ...(body !== undefined ? { body } : {}) });
       } catch (e) {
         // network failure: retried like a 5xx (creates carry a pre-generated id, so a retry cannot duplicate)
+        if (this.o.isOffline?.()) throw new DriveOfflineError();
         if (attempt >= max) throw e;
       }
       if (res?.ok) return new Uint8Array(await res.arrayBuffer());
