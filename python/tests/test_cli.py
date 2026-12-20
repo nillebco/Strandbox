@@ -52,3 +52,57 @@ def test_cli_end_to_end(tmp_path, monkeypatch):
     ]
     who = json.loads(run("whoami", *common))
     assert len(who["fingerprint"]) == 6
+
+
+def test_cli_owner_commands(tmp_path, monkeypatch):
+    """remove, remove --rotate, rotate, transfer, leave — with two agents sharing a local directory."""
+    monkeypatch.chdir(tmp_path)
+    lst = tmp_path / "team"
+    agents = {}
+    for name in ("owner", "bob", "carol"):
+        home, rec = tmp_path / f"home-{name}", tmp_path / f"rec-{name}.txt"
+        run(
+            "init",
+            "--home",
+            home,
+            "--account-id",
+            f"acct-{name}",
+            "--email",
+            f"{name}@example.com",
+            "--recovery-out",
+            rec,
+        )
+        common = ["--home", home, "--recovery-file", rec]
+        agents[name] = (common, json.loads(run("whoami", *common))["member_id"])
+    owner, bob, carol = (agents[n][0] for n in ("owner", "bob", "carol"))
+    run("create", *owner, lst, "--name", "Team")
+    (lst / ".meta" / "accounts.json").write_text(json.dumps({f"{n}@example.com": f"acct-{n}" for n in agents}))
+    for name in ("bob", "carol"):
+        run("invite", *owner, lst, f"{name}@example.com")
+        assert run("join", *agents[name][0], lst).strip() == "pending admission"
+        assert run("admit", *owner, lst).strip() == agents[name][1]
+    genesis = json.loads(run("sync", *owner, lst))["epoch"]
+
+    # only the owner removes or rotates
+    for cmd in (["remove", *bob, lst, agents["carol"][1]], ["rotate", *bob, lst]):
+        r = runner.invoke(app, [str(a) for a in cmd])
+        assert r.exit_code != 0 and isinstance(r.exception, PermissionError)
+    # rotate alone, then remove without rotation (no output, same epoch), then remove --rotate
+    e1 = run("rotate", *owner, lst).strip()
+    assert e1.startswith("e_") and e1 != genesis
+    run("add", *carol, lst, "from carol")
+    assert run("remove", *owner, lst, agents["carol"][1]).strip() == ""
+    report = json.loads(run("sync", *owner, lst))
+    assert report["epoch"] == e1 and report["active"] == sorted(agents[n][1] for n in ("owner", "bob"))
+    r = runner.invoke(app, ["list", *[str(a) for a in carol], str(lst)])
+    assert r.exit_code != 0  # unshared: Carol's client is refused by the storage
+    # transfer to Bob; the former owner leaves; Bob is now the owner and can rotate
+    r = runner.invoke(app, ["leave", *[str(a) for a in owner], str(lst)])
+    assert r.exit_code != 0 and "owner cannot leave" in str(r.exception)
+    run("transfer", *owner, lst, agents["bob"][1])
+    run("leave", *owner, lst)
+    e2 = run("rotate", *bob, lst).strip()
+    report = json.loads(run("sync", *bob, lst))
+    assert (report["owner"], report["active"], report["epoch"]) == (agents["bob"][1], [agents["bob"][1]], e2)
+    assert report["issues"] == []
+    assert "from carol" in run("list", *bob, lst)

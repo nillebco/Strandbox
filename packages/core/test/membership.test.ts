@@ -1,4 +1,4 @@
-import { genesisEpochId, mergeEpochId, removeEpochId, sha256Hex, utf8 } from "@strandbox/crypto";
+import { genesisEpochId, mergeEpochId, rotateEpochId, sha256Hex, utf8 } from "@strandbox/crypto";
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
@@ -8,6 +8,8 @@ import {
   type MembershipEntry,
   type MembershipOp,
   type MembershipState,
+  NOT_OWNER,
+  OWNER_CANNOT_LEAVE,
 } from "../src/index.js";
 
 const L = "list";
@@ -18,8 +20,9 @@ const H = "0".repeat(64);
 class World {
   metas: EntryMeta[] = [];
   private seq = new Map<string, number>();
-  add(by: string, epoch: string, op: MembershipOp): EntryMeta {
-    const device = `d_${by.toLowerCase()}`;
+  /** `device` defaults to the member's first device; pass "2" for a second device of the same member. */
+  add(by: string, op: MembershipOp, epoch = G, dev = ""): EntryMeta {
+    const device = `d_${by.toLowerCase()}${dev}`;
     const seq = (this.seq.get(device) ?? 0) + 1;
     this.seq.set(device, seq);
     const m: EntryMeta = {
@@ -30,232 +33,239 @@ class World {
     this.metas.push(m);
     return m;
   }
-  /** Heads of every membership log as seen by someone who has read `upTo` (default: everything so far). */
-  seen(upTo: EntryMeta[] = this.metas): Heads {
+  /** Heads of a member's membership files as seen now. */
+  seen(member: string, except = ""): Heads {
     const h: Heads = {};
-    for (const m of upTo) h[m.device] = [Math.max(h[m.device]?.[0] ?? 0, m.entry.seq), H];
+    for (const m of this.metas)
+      if (m.entry.by === member && m.device !== except) h[m.device] = [Math.max(h[m.device]?.[0] ?? 0, m.entry.seq), H];
     return h;
   }
-  remove(by: string, epoch: string, member: string, seen: Heads = this.seen()): { meta: EntryMeta; id: string } {
-    const { [`d_${by.toLowerCase()}`]: _own, ...others } = seen;
-    const meta = this.add(by, epoch, { op: "remove", member, seen: others, cutoff: {} });
-    return { meta, id: removeEpochId(L, epoch, meta.hash) };
+  remove(by: string, member: string, gen = 0, seen = this.seen(member)) {
+    return this.add(by, { op: "remove", gen, member, seen });
+  }
+  rotate(by: string, parent = G, gen = 0, cutoff: Record<string, Heads> = {}, dev = "") {
+    const meta = this.add(by, { op: "rotate", gen, cutoff }, parent, dev);
+    return { meta, id: rotateEpochId(L, parent, meta.hash) };
   }
   state(metas = this.metas): MembershipState {
     return computeMembership(L, "A", metas);
   }
 }
-const members = (s: MembershipState, id = s.current as string) => [...(s.nodes.get(id)?.members ?? [])].sort();
+const members = (s: MembershipState) => [...s.members].sort();
+const reasons = (s: MembershipState) => s.rejected.map((r) => `${r.meta.entry.by}:${r.meta.entry.op}:${r.reason}`);
 const summary = (s: MembershipState) =>
   JSON.stringify({
     heads: s.heads,
     current: s.current,
-    ignored: [...s.ignored].sort(),
-    nodes: [...s.nodes.values()].map((n) => [n.id, [...n.members].sort(), [...n.removed].sort()]).sort(),
+    owners: s.owners,
+    members: members(s),
+    gone: [...s.gone].sort(),
+    nodes: [...s.nodes.values()].map((n) => [n.id, [...n.excluded].sort()]).sort(),
+    rejected: reasons(s),
   });
 function family(): World {
   const w = new World();
-  for (const m of ["B", "C", "D"]) w.add("A", G, { op: "admit", member: m });
+  for (const m of ["B", "C", "D"]) w.add("A", { op: "admit", member: m });
   return w;
 }
 
-describe("v2 membership state", () => {
-  it("transitive admissions from the creator; entries by non-members are not accepted", () => {
+describe("v2 membership state — owner role", () => {
+  it("any member admits; the creator is the owner", () => {
     const w = new World();
-    w.add("B", G, { op: "admit", member: "C" });
-    w.add("A", G, { op: "admit", member: "B" });
-    w.add("X", G, { op: "admit", member: "Y" });
-    expect(members(w.state())).toEqual(["A", "B", "C"]);
+    w.add("B", { op: "admit", member: "C" });
+    w.add("A", { op: "admit", member: "B" });
+    w.add("X", { op: "admit", member: "Y" });
+    const s = w.state();
+    expect(members(s)).toEqual(["A", "B", "C"]);
+    expect(s.owner).toBe("A");
   });
 
-  it("concurrent removals create sibling epochs; the merge epoch applies the union of removals", () => {
+  it("the owner removes without rotation: member gone, same epoch, nothing excluded", () => {
     const w = family();
-    const view = w.seen();
-    const r1 = w.remove("A", G, "C", view);
-    const r2 = w.remove("B", G, "D", view);
+    w.remove("A", "B");
+    const s = w.state();
+    expect(members(s)).toEqual(["A", "C", "D"]);
+    expect([...s.gone]).toEqual(["B"]);
+    expect(s.current).toBe(G);
+    expect(s.rejected).toEqual([]);
+    // no re-admission
+    w.add("C", { op: "admit", member: "B" });
+    expect(members(w.state())).toEqual(["A", "C", "D"]);
+  });
+
+  it("remove, rotate and transfer signed by a non-owner are ignored and reported", () => {
+    const w = family();
+    w.remove("B", "C");
+    w.rotate("B");
+    w.add("C", { op: "transfer", gen: 0, member: "D", seen: {} });
+    w.remove("B", "A", 1); // claims a generation that does not exist
+    w.remove("A", "A"); // the owner cannot remove itself
+    const s = w.state();
+    expect(members(s)).toEqual(["A", "B", "C", "D"]);
+    expect(s.owner).toBe("A");
+    expect(s.heads).toEqual([G]);
+    expect(reasons(s)).toEqual([
+      `A:remove:${NOT_OWNER}`,
+      `B:remove:${NOT_OWNER}`,
+      `B:rotate:${NOT_OWNER}`,
+      `B:remove:${NOT_OWNER}`,
+      `C:transfer:${NOT_OWNER}`,
+    ]);
+  });
+
+  it("entries of a gone member count only if the owner had seen them", () => {
+    const w = family();
+    w.add("B", { op: "admit", member: "E" }); // seen by the owner before the removal
+    w.remove("A", "B");
+    w.add("B", { op: "admit", member: "P" }); // written afterwards: does not count
+    w.add("B", { op: "merge", parents: [G, `e_${"a".repeat(32)}`].sort() });
+    const s = w.state();
+    expect(members(s)).toEqual(["A", "C", "D", "E"]);
+    expect(s.admitted.has("P")).toBe(false);
+  });
+
+  it("leave: any member but the owner; later entries of the leaver do not count", () => {
+    const w = family();
+    w.add("B", { op: "leave", seen: {} });
+    w.add("B", { op: "admit", member: "P" });
+    w.add("A", { op: "leave", seen: {} });
+    const s = w.state();
+    expect(members(s)).toEqual(["A", "C", "D"]);
+    expect(reasons(s)).toEqual([`A:leave:${OWNER_CANNOT_LEAVE}`]);
+  });
+
+  it("ownership transfer: the new owner removes; the old owner's later owner-only entries are ignored", () => {
+    const w = family();
+    w.remove("A", "D"); // before the transfer: valid
+    w.add("A", { op: "transfer", gen: 0, member: "B", seen: {} });
+    w.remove("A", "C"); // after the transfer, same device: ignored
+    w.rotate("A", G, 0, {}, "2"); // another device of the old owner, not in `seen`: ignored
+    w.remove("A", "C", 1); // pretending to be generation 1
+    w.remove("B", "A", 1); // the new owner can remove the old one
+    const s = w.state();
+    expect(s.owners).toEqual(["A", "B"]);
+    expect(members(s)).toEqual(["B", "C"]);
+    expect(reasons(s)).toEqual([`A:remove:${NOT_OWNER}`, `A:remove:${NOT_OWNER}`, `A:rotate:${NOT_OWNER}`]);
+    // the old owner may now leave... it is already gone; a former owner that was not removed can
+    const w2 = family();
+    w2.add("A", { op: "transfer", gen: 0, member: "B", seen: {} });
+    w2.add("A", { op: "leave", seen: {} });
+    expect(members(w2.state())).toEqual(["B", "C", "D"]);
+    expect(w2.state().rejected).toEqual([]);
+  });
+
+  it("a transfer to a non-member or a removed member has no effect; two concurrent transfers: lowest hash", () => {
+    const w = family();
+    w.remove("A", "D");
+    w.add("A", { op: "transfer", gen: 0, member: "D", seen: {} });
+    w.add("A", { op: "transfer", gen: 0, member: "Z", seen: {} });
+    expect(w.state().owner).toBe("A");
+    const w2 = family();
+    const t1 = w2.add("A", { op: "transfer", gen: 0, member: "B", seen: {} });
+    const t2 = w2.add("A", { op: "transfer", gen: 0, member: "C", seen: {} }, G, "2");
+    const s = w2.state();
+    expect(s.owner).toBe(t1.hash < t2.hash ? "B" : "C");
+    expect(s.rejected).toHaveLength(1);
+  });
+
+  it("rotation creates a content-addressed epoch and excludes the members gone at that time", () => {
+    const w = family();
+    w.remove("A", "B");
+    const r = w.rotate("A", G, 0, { B: { d_b: [4, H] } });
+    const s = w.state();
+    expect(s.current).toBe(r.id);
+    expect([...(s.nodes.get(r.id)?.excluded ?? [])]).toEqual(["B"]);
+    expect(s.rotations).toHaveLength(1);
+  });
+
+  it("two devices of the owner rotate concurrently: sibling epochs, then one merge epoch whoever declares it", () => {
+    const w = family();
+    w.remove("A", "D");
+    const r1 = w.rotate("A", G, 0, { D: {} });
+    const r2 = w.rotate("A", G, 0, {}, "2"); // the second device had not seen the removal
     let s = w.state();
     expect(s.heads).toEqual([r1.id, r2.id].sort());
     expect(s.current).toBeNull();
-    expect(members(s, r1.id)).toEqual(["A", "B", "D"]);
-    expect(members(s, r2.id)).toEqual(["A", "B", "C"]);
     const m = mergeEpochId(L, [r1.id, r2.id]);
-    w.add("A", m, { op: "merge", parents: [r1.id, r2.id].sort() });
+    w.add("A", { op: "merge", parents: [r1.id, r2.id].sort() }, m);
+    w.add("A", { op: "merge", parents: [r1.id, r2.id].sort() }, m, "2");
+    w.add("C", { op: "merge", parents: [r1.id, r2.id].sort() }, m);
+    w.add("D", { op: "merge", parents: [r1.id, r2.id].sort() }, m); // gone: its entry does not count (and changes nothing)
     s = w.state();
-    expect(s.current).toBe(m);
-    expect(members(s)).toEqual(["A", "B"]);
-    // a second, concurrent merge by B declares the same epoch: nothing changes
-    w.add("B", m, { op: "merge", parents: [r1.id, r2.id].sort() });
-    expect(w.state().current).toBe(m);
-    expect(w.state().heads).toEqual([m]);
-    // C and D are in the removed set of the merge and cannot declare or join it
-    w.add("C", m, { op: "merge", parents: [r1.id, r2.id].sort() });
-    w.add("A", m, { op: "admit", member: "C" });
-    expect(members(w.state())).toEqual(["A", "B"]);
-  });
-
-  it("merges of different head sets converge with one more merge", () => {
-    const w = family();
-    w.add("A", G, { op: "admit", member: "E" });
-    const view = w.seen();
-    const r1 = w.remove("A", G, "C", view);
-    const r2 = w.remove("B", G, "D", view);
-    const m12 = mergeEpochId(L, [r1.id, r2.id]);
-    w.add("A", m12, { op: "merge", parents: [r1.id, r2.id].sort() }); // A has not seen r3
-    const r3 = w.remove("E", G, "C", view);
-    let s = w.state();
-    expect(s.heads).toEqual([m12, r3.id].sort());
-    const top = mergeEpochId(L, s.heads);
-    w.add("B", top, { op: "merge", parents: s.heads });
-    s = w.state();
-    expect(s.heads).toEqual([top]);
-    expect(members(s)).toEqual(["A", "B", "E"]);
-  });
-
-  it("a concurrent third-party removal by a member who is being removed is void", () => {
-    const w = family();
-    const view = w.seen();
-    const r2 = w.remove("B", G, "D", view);
-    const r3 = w.remove("D", G, "C", view); // honest and concurrent, but indistinguishable from a late one
-    const s = w.state();
-    expect(s.ignored.has(r3.id)).toBe(true);
-    expect(s.current).toBe(r2.id);
+    expect(s.heads).toEqual([m]);
+    expect([...(s.nodes.get(m)?.excluded ?? [])]).toEqual(["D"]);
     expect(members(s)).toEqual(["A", "B", "C"]);
-  });
-
-  it("mutual removal: the senior member's removal wins, whatever the junior declares", () => {
-    for (const lie of [false, true]) {
-      const w = family(); // A is the creator; B, C, D were admitted by A
-      const view = w.seen();
-      const rA = w.remove("A", G, "B", view);
-      const rB = w.remove("B", G, "A", lie ? {} : view);
-      const s = w.state();
-      expect(s.ignored.has(rB.id)).toBe(true);
-      expect(s.current).toBe(rA.id);
-      expect(members(s)).toEqual(["A", "C", "D"]);
-    }
-    // between members of the same depth, the lower member id is senior
-    const w = family();
-    const view = w.seen();
-    const rC = w.remove("C", G, "B", view);
-    const rB = w.remove("B", G, "C", view);
-    const s = w.state();
-    expect(s.current).toBe(rB.id);
-    expect(s.ignored.has(rC.id)).toBe(true);
-    expect(members(s)).toEqual(["A", "B", "D"]);
-  });
-
-  it("a removed member's late admit does not enter the new epoch", () => {
-    const w = family();
-    const r = w.remove("A", G, "B");
-    w.add("B", G, { op: "admit", member: "P" }); // back-dated at the old epoch, beyond r.seen
-    const s = w.state();
-    expect(s.current).toBe(r.id);
-    expect(members(s)).toEqual(["A", "C", "D"]);
-    expect(members(s, G)).toContain("P"); // only a member of the old epoch, whose keys B already has
-  });
-
-  it("an admit the remover had seen stays; one it had not seen must be redone in the new epoch", () => {
-    const w = family();
-    const view = w.seen();
-    w.add("C", G, { op: "admit", member: "E" }); // concurrent with the removal below
-    const r = w.remove("A", G, "B", view);
-    expect(members(w.state())).toEqual(["A", "C", "D"]);
-    w.add("C", r.id, { op: "admit", member: "E" });
-    expect(members(w.state())).toEqual(["A", "C", "D", "E"]);
-  });
-
-  it("a removed member's late removal of a third party is void; a void entry cuts nothing", () => {
-    const w = family();
-    const r = w.remove("A", G, "B");
-    const late = w.remove("B", G, "C", {}); // B lies about what it saw
-    let s = w.state();
-    expect(s.ignored.has(late.id)).toBe(true);
-    expect(s.current).toBe(r.id);
-    expect(members(s)).toEqual(["A", "C", "D"]);
-    // C later removes D: it is beyond the (void) late removal's view, yet valid
-    const r2 = w.remove("C", r.id, "D");
+    // merges of different head sets converge with one more merge
+    const r3 = w.rotate("A", G, 0, {}, "3");
     s = w.state();
-    expect(s.current).toBe(r2.id);
-    expect(members(s)).toEqual(["A", "C"]);
+    expect(s.heads).toEqual([m, r3.id].sort());
+    w.add("B", { op: "merge", parents: s.heads }, mergeEpochId(L, s.heads));
+    expect(w.state().heads).toHaveLength(1);
   });
 
-  it("a ring of concurrent removals is resolved from its most senior author", () => {
-    const w = family();
-    const view = w.seen();
-    const rA = w.remove("A", G, "B", view);
-    const rB = w.remove("B", G, "C", view);
-    const rC = w.remove("C", G, "A", view);
-    const s = w.state();
-    // A (creator) applies first: B's removal of C is void, so C's removal of A stands
-    expect([...s.ignored]).toEqual([rB.id]);
-    expect(s.heads).toEqual([rA.id, rC.id].sort());
-  });
-
-  it("a removed member cannot be re-admitted", () => {
-    const w = family();
-    const r = w.remove("A", G, "B");
-    w.add("A", r.id, { op: "admit", member: "B" });
-    expect(members(w.state())).toEqual(["A", "C", "D"]);
-  });
-
-  it("property: the state does not depend on the order entries are read in", () => {
+  it("property: the state does not depend on the order entries are read in", async () => {
     const names = ["A", "B", "C", "D", "E"];
     const step = fc.record({
       by: fc.nat(4),
       target: fc.nat(4),
-      kind: fc.constantFrom("admit", "remove", "merge", "stale"),
+      kind: fc.constantFrom("admit", "remove", "rotate", "transfer", "leave", "merge", "forged"),
       at: fc.nat(9),
-      lag: fc.nat(3),
+      dev: fc.constantFrom("", "2"),
+      lag: fc.boolean(),
     });
-    fc.assert(
-      fc.property(fc.array(step, { maxLength: 14 }), fc.array(fc.nat(1000), { minLength: 14, maxLength: 14 }), (steps, keys) => {
+    await fc.assert(
+      fc.property(fc.array(step, { maxLength: 16 }), fc.array(fc.nat(1000), { minLength: 16, maxLength: 16 }), (steps, keys) => {
         const w = new World();
-        for (const m of ["B", "C"]) w.add("A", G, { op: "admit", member: m });
+        for (const m of ["B", "C"]) w.add("A", { op: "admit", member: m });
         for (const st of steps) {
           const s = w.state();
-          const ids = [...s.nodes.keys()];
-          const epoch = st.kind === "stale" ? (ids[st.at % ids.length] as string) : (s.heads[st.at % s.heads.length] as string);
-          const by = names[st.by] as string;
+          const by =
+            st.kind === "forged"
+              ? (names[st.by] as string)
+              : st.kind === "admit" || st.kind === "leave" || st.kind === "merge"
+                ? (names[st.by] as string)
+                : s.owner;
           const target = names[st.target] as string;
-          if (st.kind === "merge") {
-            if (s.heads.length > 1) w.add(by, mergeEpochId(L, s.heads), { op: "merge", parents: s.heads });
-          } else if (st.kind === "admit") w.add(by, epoch, { op: "admit", member: target });
-          else w.remove(by, epoch, target, w.seen(w.metas.slice(0, Math.max(0, w.metas.length - st.lag))));
+          const gen = st.kind === "forged" ? st.at % 3 : s.owners.length - 1;
+          const ids = [...s.nodes.keys()];
+          const parent = ids[st.at % ids.length] as string;
+          if (st.kind === "admit") w.add(by, { op: "admit", member: target }, G, st.dev);
+          else if (st.kind === "leave")
+            w.add(by, { op: "leave", seen: st.lag ? {} : w.seen(by, `d_${by.toLowerCase()}${st.dev}`) }, G, st.dev);
+          else if (st.kind === "merge") {
+            if (s.heads.length > 1) w.add(by, { op: "merge", parents: s.heads }, mergeEpochId(L, s.heads), st.dev);
+          } else if (st.kind === "rotate") w.rotate(by, parent, gen, st.lag ? {} : { [target]: {} }, st.dev);
+          else if (st.kind === "transfer")
+            w.add(by, { op: "transfer", gen, member: target, seen: st.lag ? {} : w.seen(by, `d_${by.toLowerCase()}${st.dev}`) }, G, st.dev);
+          else w.add(by, { op: "remove", gen, member: target, seen: st.lag ? {} : w.seen(target) }, G, st.dev);
         }
         const ref = summary(w.state());
         const shuffled = w.metas.map((m, i) => [keys[i % keys.length] as number, i, m] as const).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
         expect(summary(w.state(shuffled.map((x) => x[2])))).toBe(ref);
         expect(summary(w.state([...w.metas].reverse()))).toBe(ref);
+        // invariants: the owner is a member, a gone member is not
+        const s = w.state();
+        expect(s.members.has(s.owner)).toBe(true);
+        for (const g of s.gone) expect(s.members.has(g)).toBe(false);
       }),
-      { numRuns: 300 },
+      { numRuns: 400 },
     );
   });
 
-  it("property: once every client merges the heads it sees, one head remains and a second round changes nothing", () => {
-    fc.assert(
-      fc.property(
-        fc.array(fc.tuple(fc.nat(3), fc.nat(3)), { minLength: 1, maxLength: 4 }),
-        fc.array(fc.nat(3), { minLength: 1, maxLength: 3 }),
-        (removals, mergers) => {
-          const names = ["A", "B", "C", "D"];
-          const w = family();
-          const view = w.seen();
-          for (const [by, target] of removals) if (by !== target) w.remove(names[by] as string, G, names[target] as string, view);
-          // every client sees the same files; each merging client declares the merge of the heads
-          const before = w.state();
-          if (before.heads.length > 1)
-            for (const i of mergers) w.add(names[i] as string, mergeEpochId(L, before.heads), { op: "merge", parents: before.heads });
-          const s = w.state();
-          const eligible = names.filter((n) => before.heads.every((h) => before.nodes.get(h)?.members.has(n)));
-          if (before.heads.length > 1 && !mergers.some((i) => eligible.includes(names[i] as string))) expect(s.heads).toEqual(before.heads);
-          else {
-            // one head, and a second round has nothing to merge
-            expect(s.heads).toHaveLength(1);
-            expect(s.current).not.toBeNull();
-          }
-        },
-      ),
-      { numRuns: 300 },
+  it("property: once the heads are merged one head remains, whoever merges and however many times", async () => {
+    await fc.assert(
+      fc.property(fc.integer({ min: 1, max: 4 }), fc.array(fc.nat(3), { minLength: 1, maxLength: 3 }), (n, mergers) => {
+        const names = ["A", "B", "C", "D"];
+        const w = family();
+        for (let i = 0; i < n; i++) w.rotate("A", G, 0, {}, String(i));
+        const before = w.state();
+        if (before.heads.length > 1)
+          for (const i of mergers) w.add(names[i] as string, { op: "merge", parents: before.heads }, mergeEpochId(L, before.heads));
+        const s = w.state();
+        expect(s.heads).toHaveLength(1);
+        expect(s.current).not.toBeNull();
+      }),
+      { numRuns: 100 },
     );
   });
 });

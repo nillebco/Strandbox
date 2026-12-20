@@ -1,4 +1,4 @@
-"""Format v2 membership state (FORMAT.md § 8). Mirrors packages/core/test/membership.test.ts."""
+"""Format v2 membership state with an owner role (FORMAT.md § 8). Mirrors packages/core/test/membership.test.ts."""
 
 import json
 import random
@@ -6,8 +6,8 @@ import random
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from strandbox.keys import genesis_epoch_id, merge_epoch_id, remove_epoch_id
-from strandbox.membership import EntryMeta, compute_membership
+from strandbox.keys import genesis_epoch_id, merge_epoch_id, rotate_epoch_id
+from strandbox.membership import NOT_OWNER, OWNER_CANNOT_LEAVE, EntryMeta, compute_membership
 from strandbox.primitives import sha256_hex
 
 L = "list"
@@ -22,8 +22,8 @@ class World:
         self.metas: list[EntryMeta] = []
         self._seq: dict[str, int] = {}
 
-    def add(self, by, epoch, op):
-        device = f"d_{by.lower()}"
+    def add(self, by, op, epoch=G, dev=""):
+        device = f"d_{by.lower()}{dev}"
         seq = self._seq.get(device, 0) + 1
         self._seq[device] = seq
         entry = {"v": 2, "seq": seq, "prev": H, "ts": "", "epoch": epoch, "by": by, "sig": "", **op}
@@ -31,140 +31,180 @@ class World:
         self.metas.append(m)
         return m
 
-    def seen(self, up_to=None):
+    def seen(self, member, skip=""):
         h = {}
-        for m in self.metas if up_to is None else up_to:
-            h[m.device] = [max(h.get(m.device, [0])[0], m.entry["seq"]), H]
+        for m in self.metas:
+            if m.entry["by"] == member and m.device != skip:
+                h[m.device] = [max(h.get(m.device, [0])[0], m.entry["seq"]), H]
         return h
 
-    def remove(self, by, epoch, member, seen=None):
-        view = dict(self.seen() if seen is None else seen)
-        view.pop(f"d_{by.lower()}", None)
-        meta = self.add(by, epoch, {"op": "remove", "member": member, "seen": view, "cutoff": {}})
-        return meta, remove_epoch_id(L, epoch, meta.hash)
+    def remove(self, by, member, gen=0, seen=None):
+        return self.add(
+            by, {"op": "remove", "gen": gen, "member": member, "seen": self.seen(member) if seen is None else seen}
+        )
 
-    def merge(self, by, heads):
-        return self.add(by, merge_epoch_id(L, heads), {"op": "merge", "parents": sorted(heads)})
+    def rotate(self, by, parent=G, gen=0, cutoff=None, dev=""):
+        meta = self.add(by, {"op": "rotate", "gen": gen, "cutoff": cutoff or {}}, parent, dev)
+        return rotate_epoch_id(L, parent, meta.hash)
+
+    def merge(self, by, heads, dev=""):
+        return self.add(by, {"op": "merge", "parents": sorted(heads)}, merge_epoch_id(L, heads), dev)
 
     def state(self, metas=None):
         return compute_membership(L, "A", self.metas if metas is None else metas)
 
 
-def members(s, epoch=None):
-    return sorted(s.nodes[epoch or s.current].members)
+def reasons(s):
+    return [f"{m.entry['by']}:{m.entry['op']}:{r}" for m, r in s.rejected]
 
 
 def summary(s):
-    nodes = sorted([n.id, sorted(n.members), sorted(n.removed)] for n in s.nodes.values())
-    return json.dumps({"heads": s.heads, "current": s.current, "ignored": sorted(s.ignored), "nodes": nodes})
+    return json.dumps(
+        {
+            "heads": s.heads,
+            "current": s.current,
+            "owners": s.owners,
+            "members": sorted(s.members),
+            "gone": sorted(s.gone),
+            "nodes": sorted([n.id, sorted(n.excluded)] for n in s.nodes.values()),
+            "rejected": reasons(s),
+        }
+    )
 
 
 def family():
     w = World()
     for m in ("B", "C", "D"):
-        w.add("A", G, {"op": "admit", "member": m})
+        w.add("A", {"op": "admit", "member": m})
     return w
 
 
-def test_concurrent_removals_merge_applies_union_of_removals():
+def test_owner_removes_without_rotation():
     w = family()
-    view = w.seen()
-    _, e1 = w.remove("A", G, "C", view)
-    _, e2 = w.remove("B", G, "D", view)
+    w.remove("A", "B")
+    s = w.state()
+    assert sorted(s.members) == ["A", "C", "D"] and s.gone == {"B"} and s.current == G and s.rejected == []
+    w.add("C", {"op": "admit", "member": "B"})  # no re-admission
+    assert sorted(w.state().members) == ["A", "C", "D"]
+
+
+def test_non_owner_entries_are_ignored_and_reported():
+    w = family()
+    w.remove("B", "C")
+    w.rotate("B")
+    w.add("C", {"op": "transfer", "gen": 0, "member": "D", "seen": {}})
+    w.remove("B", "A", 1)
+    w.remove("A", "A")
+    s = w.state()
+    assert sorted(s.members) == ["A", "B", "C", "D"] and s.owner == "A" and s.heads == [G]
+    assert reasons(s) == [
+        f"A:remove:{NOT_OWNER}",
+        f"B:remove:{NOT_OWNER}",
+        f"B:rotate:{NOT_OWNER}",
+        f"B:remove:{NOT_OWNER}",
+        f"C:transfer:{NOT_OWNER}",
+    ]
+
+
+def test_entries_of_a_gone_member_and_leave():
+    w = family()
+    w.add("B", {"op": "admit", "member": "E"})
+    w.remove("A", "B")
+    w.add("B", {"op": "admit", "member": "P"})  # written afterwards: does not count
+    s = w.state()
+    assert sorted(s.members) == ["A", "C", "D", "E"] and "P" not in s.admitted
+    w = family()
+    w.add("B", {"op": "leave", "seen": {}})
+    w.add("B", {"op": "admit", "member": "P"})
+    w.add("A", {"op": "leave", "seen": {}})
+    s = w.state()
+    assert sorted(s.members) == ["A", "C", "D"] and reasons(s) == [f"A:leave:{OWNER_CANNOT_LEAVE}"]
+
+
+def test_ownership_transfer():
+    w = family()
+    w.remove("A", "D")
+    w.add("A", {"op": "transfer", "gen": 0, "member": "B", "seen": {}})
+    w.remove("A", "C")  # after the transfer, same device
+    w.rotate("A", dev="2")  # another device of the old owner, not in `seen`
+    w.remove("A", "C", 1)  # pretending to be generation 1
+    w.remove("B", "A", 1)  # the new owner removes the old one
+    s = w.state()
+    assert s.owners == ["A", "B"] and sorted(s.members) == ["B", "C"]
+    assert reasons(s) == [f"A:remove:{NOT_OWNER}", f"A:remove:{NOT_OWNER}", f"A:rotate:{NOT_OWNER}"]
+    w = family()
+    w.remove("A", "D")
+    w.add("A", {"op": "transfer", "gen": 0, "member": "D", "seen": {}})
+    w.add("A", {"op": "transfer", "gen": 0, "member": "Z", "seen": {}})
+    assert w.state().owner == "A"
+    w = family()
+    t1 = w.add("A", {"op": "transfer", "gen": 0, "member": "B", "seen": {}})
+    t2 = w.add("A", {"op": "transfer", "gen": 0, "member": "C", "seen": {}}, dev="2")
+    assert w.state().owner == ("B" if t1.hash < t2.hash else "C") and len(w.state().rejected) == 1
+
+
+def test_rotation_and_concurrent_rotations_merge():
+    w = family()
+    w.remove("A", "D")
+    e1 = w.rotate("A", cutoff={"D": {}})
+    e2 = w.rotate("A", dev="2")  # the second device had not seen the removal
     s = w.state()
     assert s.heads == sorted([e1, e2]) and s.current is None
-    assert members(s, e1) == ["A", "B", "D"] and members(s, e2) == ["A", "B", "C"]
-    w.merge("A", [e1, e2])
-    w.merge("B", [e1, e2])  # concurrent merge: the same epoch
+    assert s.nodes[e1].excluded == {"D"} and s.nodes[e2].excluded == set()
+    for by, dev in (("A", ""), ("A", "2"), ("C", ""), ("D", "")):
+        w.merge(by, [e1, e2], dev)
     s = w.state()
-    assert s.current == merge_epoch_id(L, [e1, e2]) and s.heads == [s.current]
-    assert members(s) == ["A", "B"]
-    w.merge("C", [e1, e2])
-    w.add("A", s.current, {"op": "admit", "member": "C"})
-    assert members(w.state()) == ["A", "B"]
-
-
-def test_merges_of_different_head_sets_converge():
-    w = family()
-    w.add("A", G, {"op": "admit", "member": "E"})
-    view = w.seen()
-    _, e1 = w.remove("A", G, "C", view)
-    _, e2 = w.remove("B", G, "D", view)
-    w.merge("A", [e1, e2])
-    _, e3 = w.remove("E", G, "C", view)
+    m = merge_epoch_id(L, [e1, e2])
+    assert s.heads == [m] and s.nodes[m].excluded == {"D"} and sorted(s.members) == ["A", "B", "C"]
+    e3 = w.rotate("A", dev="3")
     s = w.state()
-    assert s.heads == sorted([merge_epoch_id(L, [e1, e2]), e3])
+    assert s.heads == sorted([m, e3])
     w.merge("B", s.heads)
-    s = w.state()
-    assert len(s.heads) == 1 and members(s) == ["A", "B", "E"]
-
-
-def test_late_entries_of_a_removed_member():
-    w = family()
-    _, e = w.remove("A", G, "B")
-    w.add("B", G, {"op": "admit", "member": "P"})  # back-dated, beyond the removal's view
-    _, late = w.remove("B", G, "C", {})  # B lies about what it saw
-    s = w.state()
-    assert s.current == e and late in s.ignored
-    assert members(s) == ["A", "C", "D"] and "P" in members(s, G)
-    _, e2 = w.remove("C", e, "D")  # the void entry cuts nothing
-    assert w.state().current == e2 and members(w.state()) == ["A", "C"]
-    w.add("A", e2, {"op": "admit", "member": "B"})  # no re-admission
-    assert members(w.state()) == ["A", "C"]
-
-
-def test_mutual_removal_senior_wins_and_ring():
-    for lie in (False, True):
-        w = family()
-        view = w.seen()
-        _, ea = w.remove("A", G, "B", view)
-        _, eb = w.remove("B", G, "A", {} if lie else view)
-        s = w.state()
-        assert eb in s.ignored and s.current == ea and members(s) == ["A", "C", "D"]
-    w = family()
-    view = w.seen()
-    _, ec = w.remove("C", G, "B", view)
-    _, eb = w.remove("B", G, "C", view)
-    s = w.state()
-    assert s.current == eb and ec in s.ignored
-    w = family()
-    view = w.seen()
-    _, ea = w.remove("A", G, "B", view)
-    _, eb = w.remove("B", G, "C", view)
-    _, ec = w.remove("C", G, "A", view)
-    s = w.state()
-    assert s.ignored == {eb} and s.heads == sorted([ea, ec])
+    assert len(w.state().heads) == 1
 
 
 step = st.tuples(
     st.integers(0, 4),
     st.integers(0, 4),
-    st.sampled_from(["admit", "remove", "merge", "stale"]),
+    st.sampled_from(["admit", "remove", "rotate", "transfer", "leave", "merge", "forged"]),
     st.integers(0, 9),
-    st.integers(0, 3),
+    st.sampled_from(["", "2"]),
+    st.booleans(),
 )
 
 
-@settings(max_examples=200, deadline=None)
-@given(st.lists(step, max_size=14), st.randoms(use_true_random=False))
+@settings(max_examples=300, deadline=None)
+@given(st.lists(step, max_size=16), st.randoms(use_true_random=False))
 def test_state_does_not_depend_on_reading_order(steps, rnd: random.Random):
     names = ["A", "B", "C", "D", "E"]
     w = World()
     for m in ("B", "C"):
-        w.add("A", G, {"op": "admit", "member": m})
-    for by, target, kind, at, lag in steps:
+        w.add("A", {"op": "admit", "member": m})
+    for by_i, target_i, kind, at, dev, lag in steps:
         s = w.state()
+        by = names[by_i] if kind in ("forged", "admit", "leave", "merge") else s.owner
+        target = names[target_i]
+        gen = at % 3 if kind == "forged" else len(s.owners) - 1
         ids = list(s.nodes)
-        epoch = ids[at % len(ids)] if kind == "stale" else s.heads[at % len(s.heads)]
-        if kind == "merge":
+        parent = ids[at % len(ids)]
+        own = f"d_{by.lower()}{dev}"
+        if kind == "admit":
+            w.add(by, {"op": "admit", "member": target}, dev=dev)
+        elif kind == "leave":
+            w.add(by, {"op": "leave", "seen": {} if lag else w.seen(by, own)}, dev=dev)
+        elif kind == "merge":
             if len(s.heads) > 1:
-                w.merge(names[by], s.heads)
-        elif kind == "admit":
-            w.add(names[by], epoch, {"op": "admit", "member": names[target]})
+                w.merge(by, s.heads, dev)
+        elif kind == "rotate":
+            w.rotate(by, parent, gen, {} if lag else {target: {}}, dev)
+        elif kind == "transfer":
+            w.add(by, {"op": "transfer", "gen": gen, "member": target, "seen": {} if lag else w.seen(by, own)}, dev=dev)
         else:
-            w.remove(names[by], epoch, names[target], w.seen(w.metas[: max(0, len(w.metas) - lag)]))
+            w.add(by, {"op": "remove", "gen": gen, "member": target, "seen": {} if lag else w.seen(target)}, dev=dev)
     ref = summary(w.state())
     shuffled = list(w.metas)
     rnd.shuffle(shuffled)
     assert summary(w.state(shuffled)) == ref
     assert summary(w.state(list(reversed(w.metas)))) == ref
+    s = w.state()
+    assert s.owner in s.members and not (s.gone & s.members)
