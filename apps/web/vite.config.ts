@@ -10,7 +10,7 @@ import { defineConfig, type Plugin } from "vite";
  * APIs, Identity Services, Picker) and the Worker's /api/* are never handled or cached.
  */
 /** Standalone pages built as extra entries (not the app shell): never cached, never answered with the shell. */
-const STANDALONE_ENTRIES = ["agent-login.html"];
+const STANDALONE_ENTRIES = ["agent-login.html", "drive-file-test.html"];
 
 function serviceWorker(): Plugin {
   return {
