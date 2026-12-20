@@ -80,6 +80,8 @@ Why a duplicate gives an attacker nothing new: any collaborator with write acces
 ### 6. Authentication and scope
 
 - The adapter receives `getAccessToken(opts?: { refresh: boolean })`; it does not load Google Identity Services. The web app uses the GIS **token model** and asks for a new token when it expires (no refresh token in the browser).
+
+  > Amendment (2026-12-20, [proposal 0005](0005-persistent-session.md)): when the Worker holds the OAuth client secret, the web app uses the GIS **code model**; the Worker exchanges the code and refreshes access tokens, and the refresh token is kept sealed on the device. The token model stays as the fallback without the Worker.
 - **Scope decision: `https://www.googleapis.com/auth/drive` (full Drive) for now**, plus `drive.appdata` for the encrypted identity backup. Whether `drive.file` plus a Picker selection of the folder grants access to files created by the other account is undocumented (item 2). The app is in OAuth "Testing" mode (fewer than 100 test users, re-consent every 7 days), where the full scope needs no verification. The scope is configurable (`VITE_GOOGLE_SCOPES`); [TESTING-google-drive.md](../TESTING-google-drive.md) contains the two-account experiment that decides whether `drive.file` is enough before the app leaves Testing mode.
 - No token, key or decrypted content is logged. Request URLs logged in errors never include the token (it travels in the `Authorization` header).
 
