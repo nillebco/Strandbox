@@ -77,6 +77,12 @@ export interface StorageAdapter {
    * fails with StorageConflictError unless the file currently has that revision. Omitting the condition means create-only.
    */
   write(folder: FolderRef, path: string, data: Uint8Array, cond?: string | WriteCondition): Promise<FileMeta>;
+  /**
+   * Removes a file from the list folder (FORMAT.md § 8.7): deletes it for good, or, on a storage where only a file's
+   * owner may delete it (Google Drive), takes it out of the folder. With `ifRev`, fails with StorageConflictError
+   * unless the file currently has that revision. A file that is already gone is not an error.
+   */
+  remove(folder: FolderRef, path: string, cond?: { ifRev: string }): Promise<void>;
   share(folder: FolderRef, email: string): Promise<void>;
   unshare(folder: FolderRef, email: string): Promise<void>;
   watch(folder: FolderRef, onChange: () => void): Unsubscribe | null;

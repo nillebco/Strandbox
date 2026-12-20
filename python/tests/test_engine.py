@@ -5,7 +5,7 @@ import pytest
 from strandbox.engine import ListEngine, Me
 from strandbox.jcs import canonicalize
 from strandbox.keys import generate_device, generate_identity
-from strandbox.members import build_member_doc, device_entry
+from strandbox.members import build_member_doc, device_entry, digest_account
 from strandbox.storage import LocalDirAdapter, StorageAccessError
 from strandbox_tasks import doc as ops
 from strandbox_tasks.api import TaskList
@@ -50,7 +50,7 @@ def test_three_members_full_scenario(tmp_path):
     fake = generate_identity()
     forged = build_member_doc(
         fake,
-        [{"provider": P, "account_id": "acct-carol", "email": "carol@example.com"}],
+        [digest_account(A.list_id, {"provider": P, "account_id": "acct-carol", "email": "carol@example.com"})],
         [device_entry(mm.device, "2026-12-19T10:00:00Z")],
     )
     ma.write(folder, f"members/{fake.member_id}.json", (canonicalize(forged) + "\n").encode())
@@ -115,7 +115,7 @@ def test_unknown_format_version_refused(tmp_path):
     A = ListEngine.create(aa, am, ops.TASKS_APP, "l")
     p = tmp_path / "l" / "list.json"
     m = json.loads(p.read_text())
-    m["v"] = 3
+    m["v"] = 4
     p.write_text(json.dumps(m))
     with pytest.raises(ValueError, match="version"):
         ListEngine.open(aa, A.folder, am, ops.TASKS_APP)

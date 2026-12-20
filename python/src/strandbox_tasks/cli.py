@@ -101,7 +101,8 @@ def _store(home: Path, lst: Path) -> FileStore:
 def _open(home: Path, recovery_file: Path | None, lst: Path) -> ListEngine:
     _check_home(home, lst)
     adapter, me = _load(home, recovery_file)
-    return ListEngine.open(adapter, adapter.folder(lst), me, TASKS_APP, store=_store(home, lst))
+    # auto_upgrade: the owner's sync removes the email addresses of a v2 list from the folder (docs/proposals/0006)
+    return ListEngine.open(adapter, adapter.folder(lst), me, TASKS_APP, store=_store(home, lst), auto_upgrade=True)
 
 
 def _print(obj: Any) -> None:
@@ -111,8 +112,16 @@ def _print(obj: Any) -> None:
 @app.command()
 def init(
     home: HomeOpt,
-    email: Annotated[str, typer.Option(help="Your email: a label the others will see. Nothing verifies it.")],
-    account_id: Annotated[str | None, typer.Option(help="Account label (default: the email)")] = None,
+    email: Annotated[
+        str,
+        typer.Option(
+            help="Your email, as the inviter types it. Only its per-list digest is stored. Nothing verifies it."
+        ),
+    ],
+    account_id: Annotated[
+        str | None,
+        typer.Option(help="Account label, stored in clear: never an email (default: derived from your member id)"),
+    ] = None,
     storage: Annotated[
         str,
         typer.Option(
@@ -136,7 +145,7 @@ def init(
     cfg = {
         "storage": storage,
         "provider": SyncedDirAdapter.provider if storage == "synced" else provider,
-        "account_id": account_id or email,
+        "account_id": account_id or f"member-{ident.member_id[:12]}",
         "email": email,
     }
     (home / "config.json").write_text(json.dumps(cfg))
@@ -343,13 +352,13 @@ def remove(
 ) -> None:
     """Owner only. Removes a member: unshare + signed entry. Without --rotate the key does not change."""
     e = _open(home, recovery_file, lst)
-    email = e._declared_email(member_id)
+    who = e.email_of(member_id) or f"member {member_id}"
     epoch = e.remove(member_id, rotate=rotate)
     if epoch:
         typer.echo(epoch)
     if _manual(e.adapter):
         typer.echo(
-            f"Removal recorded. Now stop sharing this folder with {email} in your storage provider's app.", err=True
+            f"Removal recorded. Now stop sharing this folder with {who} in your storage provider's app.", err=True
         )
         if not epoch:
             typer.echo("Until you do (or rotate), they can still read and write the list.", err=True)

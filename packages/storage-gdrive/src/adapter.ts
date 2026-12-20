@@ -29,7 +29,8 @@ import { DRIVE_API, DRIVE_UPLOAD, DriveApiError, DriveHttp, type HttpOptions, mu
 export const FOLDER_MIME = "application/vnd.google-apps.folder";
 /** Sub-folders the creator makes up front, so that collaborators do not race on them. */
 export const LIST_SUBFOLDERS = ["keys", "log", "members", "membership"] as const;
-const FILE_FIELDS = "id,name,mimeType,parents,createdTime,md5Checksum,size,version,trashed,lastModifyingUser(permissionId,emailAddress)";
+const FILE_FIELDS =
+  "id,name,mimeType,parents,createdTime,md5Checksum,size,version,trashed,ownedByMe,lastModifyingUser(permissionId,emailAddress)";
 
 export interface DriveFile {
   id: string;
@@ -41,6 +42,7 @@ export interface DriveFile {
   size?: string;
   version?: string;
   trashed?: boolean;
+  ownedByMe?: boolean;
   lastModifyingUser?: { permissionId?: string; emailAddress?: string };
 }
 interface Permission {
@@ -400,6 +402,38 @@ export class GDriveAdapter implements StorageAdapter {
     }
     tree?.files.set(path, mine);
     return this.fileMeta(path, mine);
+  }
+
+  /**
+   * Only a file's owner may delete it in My Drive (https://developers.google.com/workspace/drive/api/guides/delete):
+   * own files are deleted for good (files.delete, which drops their revisions too); files of other users are taken
+   * out of the list folder (files.update with removeParents; owners and writers may "remove items from the My Drive
+   * folder", https://developers.google.com/workspace/drive/api/guides/ref-roles). To verify on real Drive: that the
+   * file then stops inheriting the folder's sharing (proposal 0006).
+   */
+  async remove(folder: FolderRef, path: string, cond?: { ifRev: string }): Promise<void> {
+    const { dir, name } = splitPath(path);
+    const tree = this.trees.get(folder.id);
+    const known = tree?.files.get(path);
+    let cur: DriveFile | undefined = known ? await this.meta(known.id).catch(() => undefined) : undefined;
+    if (!cur || cur.trashed) {
+      const dirIds = await this.findDir(folder, dir);
+      cur = dirIds ? (await this.filesNamed(dirIds, name))[0] : undefined;
+    }
+    if (!cur) return;
+    if (cond && this.fileMeta(path, cur).rev !== cond.ifRev) throw new StorageConflictError(path);
+    if (cur.ownedByMe) await this.http.raw({ method: "DELETE", url: `${DRIVE_API}/files/${encodeURIComponent(cur.id)}` }, path);
+    else
+      await this.http.json<DriveFile>(
+        {
+          method: "PATCH",
+          url: `${DRIVE_API}/files/${encodeURIComponent(cur.id)}`,
+          query: { removeParents: (cur.parents ?? []).join(","), fields: "id" },
+          json: {},
+        },
+        path,
+      );
+    tree?.files.delete(path);
   }
 
   // ------------------------------------------------------------------ sharing

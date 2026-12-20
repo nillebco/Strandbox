@@ -179,7 +179,7 @@ function Members({ session }: { session: ListSession }) {
   const r = session.report;
   const iAmOwner = r?.owner === session.myId;
   const attested = session.adapter.capabilities.attestation;
-  const emailOf = (id: string) => e.memberDoc(id)?.accounts.find((a) => a.provider === "gdrive")?.email ?? "";
+  const emailOf = (id: string) => e.emailOf(id);
   // invite, admission, removal, rotation, transfer and leave all need Google Drive (proposal 0004)
   const off = !session.canAct;
   const folderLink = `https://drive.google.com/drive/folders/${e.folder.id}`;

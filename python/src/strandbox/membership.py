@@ -1,4 +1,4 @@
-"""Format v2 membership: entries, owner role, content-addressed epochs, deterministic state (FORMAT.md § 8).
+"""Format v2/v3 membership: entries, owner role, content-addressed epochs, deterministic state (FORMAT.md § 8).
 
 Mirrors packages/core/src/membership.ts.
 """
@@ -9,12 +9,15 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .keys import MemberIdentity, genesis_epoch_id, merge_epoch_id, rotate_epoch_id
-from .log import FORMAT_VERSION, ChainCursor, ChainResult, is_heads, is_hex64, is_int, validate_chain, within
+from .log import ChainCursor, ChainResult, is_b64, is_heads, is_hex64, is_int, validate_chain, within
 from .primitives import sign_object, verify_object
+from .v3 import email_digest
 
 BASE = {"v", "seq", "prev", "ts", "epoch", "by", "op", "sig"}
 EXTRA = {
     "invite": {"provider", "email"},
+    "invite3": {"provider", "email_h"},
+    "upgrade": {"gen"},
     "admit": {"member"},
     "leave": {"seen"},
     "remove": {"gen", "member", "seen"},
@@ -31,10 +34,16 @@ _RE_MEMBER = re.compile(r"^[a-z2-7]+$")
 AuthorResolver = Callable[[str], tuple[bytes, set[str]] | None]
 
 
+def invite_digest(list_id: str, i: dict[str, Any]) -> str:
+    """The digest an invite stands for: its `email_h` (v3) or the digest of its `email` (v2)."""
+    return i["email_h"] if "email_h" in i else email_digest(list_id, i["email"])
+
+
 def build_membership_entry(
-    ident: MemberIdentity, *, seq: int, prev: str, ts: str, epoch: str, op: dict[str, Any]
+    ident: MemberIdentity, *, seq: int, prev: str, ts: str, epoch: str, op: dict[str, Any], v: int = 3
 ) -> dict[str, Any]:
-    entry = {"v": 2, "seq": seq, "prev": prev, "ts": ts, "epoch": epoch, "by": ident.member_id, **op}
+    """`v` defaults to 3; v2 entries (with `email` in clear) are written only in v2 mode."""
+    entry = {"v": v, "seq": seq, "prev": prev, "ts": ts, "epoch": epoch, "by": ident.member_id, **op}
     return sign_object("membership", entry, ident.ed_seed, 2)
 
 
@@ -46,13 +55,18 @@ def _is_cutoff(x: Any) -> bool:
     return isinstance(x, dict) and all(isinstance(k, str) and _RE_MEMBER.match(k) and is_heads(v) for k, v in x.items())
 
 
-def check_membership_entry(o: dict[str, Any], device_id: str, resolve: AuthorResolver) -> dict[str, Any]:
-    extra = EXTRA.get(o.get("op"))  # type: ignore[arg-type]
-    if extra is None:
+def check_membership_entry(
+    o: dict[str, Any], device_id: str, resolve: AuthorResolver, versions: tuple[int, ...] = (2, 3)
+) -> dict[str, Any]:
+    """`versions`: the entry versions the list allows ((3,) if created in v3, (2, 3) if created in v2)."""
+    op = o.get("op")
+    if not isinstance(op, str) or op not in EXTRA or op == "invite3":
         raise ValueError("unknown op")
+    extra = EXTRA["invite3" if op == "invite" and o.get("v") == 3 else op]
     if set(o) != BASE | extra:
         raise ValueError("unexpected fields")
-    if o["v"] != FORMAT_VERSION:
+    v = o["v"]
+    if isinstance(v, bool) or v not in versions or (op == "upgrade" and v != 3):
         raise ValueError("unknown entry version")
     if (
         not is_int(o["seq"], 1)
@@ -62,7 +76,9 @@ def check_membership_entry(o: dict[str, Any], device_id: str, resolve: AuthorRes
         or not isinstance(o["by"], str)
     ):
         raise ValueError("invalid fields")
-    if o["op"] == "invite" and not (isinstance(o["provider"], str) and isinstance(o["email"], str)):
+    if o["op"] == "invite" and not (
+        isinstance(o["provider"], str) and (is_b64(o["email_h"], 32) if v == 3 else isinstance(o["email"], str))
+    ):
         raise ValueError("invalid invite")
     if "member" in o and not isinstance(o["member"], str):
         raise ValueError("invalid member")
@@ -92,8 +108,10 @@ def check_membership_entry(o: dict[str, Any], device_id: str, resolve: AuthorRes
     return o
 
 
-def validate_membership_file(data: bytes, start: ChainCursor, device_id: str, resolve: AuthorResolver) -> ChainResult:
-    return validate_chain(data, start, lambda o: check_membership_entry(o, device_id, resolve))
+def validate_membership_file(
+    data: bytes, start: ChainCursor, device_id: str, resolve: AuthorResolver, versions: tuple[int, ...] = (2, 3)
+) -> ChainResult:
+    return validate_chain(data, start, lambda o: check_membership_entry(o, device_id, resolve, versions))
 
 
 @dataclass(eq=False)
@@ -127,6 +145,7 @@ class MembershipState:
     invites: list[dict[str, Any]]
     rotations: list[dict[str, Any]]
     rejected: list[tuple[EntryMeta, str]]
+    upgraded: bool = False  # a valid `upgrade` entry exists (FORMAT.md § 8.7)
 
 
 def _is_within(e: EntryMeta, x: EntryMeta) -> bool:
@@ -205,7 +224,8 @@ def compute_membership(list_id: str, creator: str, metas: list[EntryMeta]) -> Me
 
     rejected: list[tuple[EntryMeta, str]] = []
     valid_removes = [r for r in removes if owner_ok(r) and r.entry["member"] != r.entry["by"]]
-    for m in [*removes, *of("rotate"), *transfers]:
+    upgrades = of("upgrade")
+    for m in [*removes, *of("rotate"), *transfers, *upgrades]:
         if not owner_ok(m) or (m.entry["op"] == "remove" and m.entry["member"] == m.entry["by"]):
             rejected.append((m, NOT_OWNER))
     leaves = []
@@ -284,4 +304,5 @@ def compute_membership(list_id: str, creator: str, metas: list[EntryMeta]) -> Me
         invites=[i.entry for i in sorted((i for i in of("invite") if i.entry["by"] in members), key=order)],
         rotations=[r.entry for r in sorted(rotations, key=order)],
         rejected=sorted(rejected, key=lambda x: order(x[0])),
+        upgraded=any(owner_ok(u) for u in upgrades),
     )

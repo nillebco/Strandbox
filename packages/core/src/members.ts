@@ -4,6 +4,7 @@ import {
   b64,
   type DeviceKey,
   deviceIdFromPub,
+  emailDigest,
   fromB64,
   fromUtf8,
   keyId,
@@ -15,20 +16,28 @@ import {
   verifyObject,
   XNONCE_LEN,
 } from "@strandbox/crypto";
-import { isB64, isInt } from "./jsonl.js";
+import { hasExactKeys, isB64, isInt } from "./jsonl.js";
 
-export interface MemberAccount {
+/** Version 1 account (v2 mode, archives): the email in clear. */
+export interface MemberAccountV1 {
   provider: string;
   account_id: string;
   email: string;
 }
+/** Version 2 account (v3 mode): the per-list email digest (FORMAT.md § 6). */
+export interface MemberAccountV2 {
+  provider: string;
+  account_id: string;
+  email_h: string;
+}
+export type MemberAccount = MemberAccountV1 | MemberAccountV2;
 export interface MemberDevice {
   device_id: string;
   ed25519_pub: string;
   added: string;
 }
 export interface MemberDoc {
-  v: 1;
+  v: 1 | 2;
   accounts: MemberAccount[];
   age_recipient: string;
   ed25519_pub: string;
@@ -36,9 +45,16 @@ export interface MemberDoc {
   sig: string;
 }
 
-export function buildMemberDoc(id: MemberIdentity, accounts: MemberAccount[], devices: MemberDevice[]): MemberDoc {
-  return signObject("member", { v: 1 as const, accounts, age_recipient: id.ageRecipient, ed25519_pub: b64(id.edPub), devices }, id.edSeed);
+/** Builds a member document: version 2 (digests) when `v` is 2, version 1 (v2 mode only) otherwise. */
+export function buildMemberDoc(id: MemberIdentity, accounts: MemberAccount[], devices: MemberDevice[], v: 1 | 2 = 2): MemberDoc {
+  return signObject("member", { v, accounts, age_recipient: id.ageRecipient, ed25519_pub: b64(id.edPub), devices }, id.edSeed);
 }
+/** A declared account in version 2 form: the email (if any) replaced by its digest. */
+export const digestAccount = (listId: string, a: MemberAccount): MemberAccountV2 => ({
+  provider: a.provider,
+  account_id: a.account_id,
+  email_h: "email_h" in a ? a.email_h : emailDigest(listId, a.email),
+});
 export const deviceEntry = (d: DeviceKey, added: string): MemberDevice => ({ device_id: d.deviceId, ed25519_pub: b64(d.pub), added });
 
 /**
@@ -51,7 +67,7 @@ const AGE_X25519_RECIPIENT = /^age1[02-9ac-hj-np-z]{58}$/;
 export function validateMemberDoc(o: unknown, expectedId: string): MemberDoc {
   if (typeof o !== "object" || o === null) throw new Error("object expected");
   const d = o as Record<string, unknown>;
-  if (d.v !== 1) throw new Error("unknown version");
+  if (d.v !== 1 && d.v !== 2) throw new Error("unknown version");
   if (!isB64(d.ed25519_pub, 32)) throw new Error("invalid ed25519_pub");
   const pub = fromB64(d.ed25519_pub);
   if (memberIdFromPub(pub) !== expectedId) throw new Error("member-id ≠ hash of the public key");
@@ -59,8 +75,9 @@ export function validateMemberDoc(o: unknown, expectedId: string): MemberDoc {
   if (!Array.isArray(d.accounts)) throw new Error("invalid accounts");
   for (const a of d.accounts as unknown[]) {
     const x = a as Record<string, unknown>;
-    if (typeof x?.provider !== "string" || typeof x.account_id !== "string" || typeof x.email !== "string")
-      throw new Error("invalid account");
+    const ok =
+      d.v === 1 ? typeof x?.email === "string" : hasExactKeys(x ?? {}, ["account_id", "email_h", "provider"]) && isB64(x.email_h, 32);
+    if (!ok || typeof x?.provider !== "string" || typeof x.account_id !== "string") throw new Error("invalid account");
   }
   if (!Array.isArray(d.devices)) throw new Error("invalid devices");
   for (const dv of d.devices as unknown[]) {
@@ -79,7 +96,7 @@ export interface ManifestApp {
   schema: number;
 }
 export interface ListManifest {
-  v: 2;
+  v: 2 | 3;
   format: "strandbox";
   app: ManifestApp;
   list_id: string;
@@ -99,11 +116,12 @@ export function buildManifest(
   key: Uint8Array,
   app: ManifestApp,
   nonce: Uint8Array = randomBytes(XNONCE_LEN),
+  v: 2 | 3 = 3,
 ): ListManifest {
   return signObject(
     "list",
     {
-      v: 2 as const,
+      v,
       format: "strandbox" as const,
       app: { id: app.id, schema: app.schema },
       list_id: listId,
@@ -120,14 +138,14 @@ export function buildManifest(
 export function manifestVersion(o: unknown): number {
   const m = o as Record<string, unknown> | null;
   if (typeof m !== "object" || m === null || m.format !== "strandbox") throw new Error("list.json: unknown format");
-  if (m.v !== 1 && m.v !== 2) throw new Error(`list.json: unsupported format version (${String(m.v)})`);
+  if (m.v !== 1 && m.v !== 2 && m.v !== 3) throw new Error(`list.json: unsupported format version (${String(m.v)})`);
   return m.v;
 }
 
-/** Checks shape and version (v2 only; v1 lists go through the read-only v1 reader). The signature is verified separately. */
+/** Checks shape and version (v2 and v3; v1 lists go through the read-only v1 reader). The signature is verified separately. */
 export function parseManifest(o: unknown): ListManifest {
   const v = manifestVersion(o);
-  if (v !== 2) throw new Error(`list.json: format version ${v} is read-only, open it with the v1 reader`);
+  if (v === 1) throw new Error(`list.json: format version ${v} is read-only, open it with the v1 reader`);
   const m = o as Record<string, unknown>;
   const n = m.name as Record<string, unknown> | undefined;
   const a = m.app as Record<string, unknown> | undefined;

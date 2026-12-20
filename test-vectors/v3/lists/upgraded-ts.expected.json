@@ -1,0 +1,56 @@
+{
+ "epoch": "e_mcjmfd7bcj5jeywj4efwcsiuhfec4b2y",
+ "heads": [
+  "e_mcjmfd7bcj5jeywj4efwcsiuhfec4b2y"
+ ],
+ "owner": "2n2nrfb2264il72dy3eyywwo",
+ "active": [
+  "2n2nrfb2264il72dy3eyywwo",
+  "uu4fnerewwamfw5hbuuntntv"
+ ],
+ "issues": [],
+ "format": 3,
+ "state": {
+  "settings": {
+   "name": "Shared since v2",
+   "ntfy_server": "https://ntfy.sh",
+   "ntfy_topic": "sn4dcgf55ji7ghn3qlkvn4j5rm",
+   "epoch": "e_mcjmfd7bcj5jeywj4efwcsiuhfec4b2y"
+  },
+  "tasks": {
+   "01KCV00000000000000000V2A0": {
+    "title": "Written in v2 by alice",
+    "done": false,
+    "due": null,
+    "priority": 0,
+    "order": "01KCV00000000000000000V2A0",
+    "parent": null,
+    "deleted": false,
+    "notes": "",
+    "labels": []
+   },
+   "01KCV00000000000000000V2B0": {
+    "title": "Written in v2 by bob",
+    "done": false,
+    "due": null,
+    "priority": 0,
+    "order": "01KCV00000000000000000V2B0",
+    "parent": null,
+    "deleted": false,
+    "notes": "",
+    "labels": []
+   },
+   "01KCV00000000000000000V3B0": {
+    "title": "Written in v3 by bob",
+    "done": false,
+    "due": null,
+    "priority": 0,
+    "order": "01KCV00000000000000000V3B0",
+    "parent": null,
+    "deleted": false,
+    "notes": "",
+    "labels": []
+   }
+  }
+ }
+}

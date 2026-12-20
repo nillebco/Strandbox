@@ -1,6 +1,6 @@
 # Project rules
 
-- docs/FORMAT.md (format v2) is authoritative for the file format; docs/FORMAT-v1.md describes the frozen v1; docs/SPEC.md is the historical design spec. Any divergence = propose a change to the docs, do not improvise.
+- docs/FORMAT.md (format v3) is authoritative for the file format; docs/FORMAT-v1.md describes the frozen v1; docs/SPEC.md is the historical design spec. Any divergence = propose a change to the docs, do not improvise.
 - Go milestone by milestone (J0 → J5). Do not start a milestone before the previous one's criteria are green.
 - No hand-written cryptographic primitive: only @noble/* and age-encryption in TypeScript, PyNaCl and pyrage in Python. No Math.random for keys or nonces (crypto.getRandomValues).
 - Exception (approved, docs/proposals/0005-persistent-session.md): WebCrypto with **non-extractable** keys may be used in `apps/web` for local device-binding only (wrapping local secrets so that they only open on this device). Nothing shared, synced or part of the format may use it.

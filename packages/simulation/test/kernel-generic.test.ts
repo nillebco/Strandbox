@@ -66,7 +66,7 @@ describe("storage capabilities (FORMAT.md § 10.4)", () => {
     const B = await ListEngine.open(bob.adapter, A.folder, bob.me, KV_APP);
     const r = await A.sync();
     expect(r.pending).toEqual([
-      { memberId: bob.me.identity.memberId, admissible: false, reason: "fingerprint confirmation required", email: "bob@example.com" },
+      { memberId: bob.me.identity.memberId, admissible: false, reason: "fingerprint confirmation required", email: "" },
     ]);
     expect(r.accessWithoutKey).toBeNull();
     expect(await A.checkAccess()).toBeNull();

@@ -1,18 +1,18 @@
 # Strandbox POC report — milestones J0, J1 and J4 (Google Drive, first web app)
 
-Last updated: 2026-12-20 (persistent session, proposal 0005). Scope: J0 and J1 offline; J4 (Google Drive) and a first web app, tested against a fake Drive only. **Milestone order changed: J4 (Google Drive) now comes before J2 (Dropbox)**, because the first real two-person test uses two Google accounts on <https://strandbox.app>. Dropbox, ntfy and the MCP server are still out of scope.
+Last updated: 2026-12-20 (format v3, no email address in clear, proposal 0006; persistent session, proposal 0005). Scope: J0 and J1 offline; J4 (Google Drive) and a first web app, tested against a fake Drive only. **Milestone order changed: J4 (Google Drive) now comes before J2 (Dropbox)**, because the first real two-person test uses two Google accounts on <https://strandbox.app>. Dropbox, ntfy and the MCP server are still out of scope.
 
 ## Summary
 
 | | Result |
 |---|---|
-| `pnpm test` | **170 Vitest tests green** (worker 11, crypto 12, core 29, tasks 5, storage-memory 1, simulation 61 including the simulations with the Python agent and the offline-first tests, storage-gdrive 21, web 30) |
-| `pnpm --filter @strandbox/web e2e` | **11 Playwright tests green** (Chromium 1.65.2, virtual WebAuthn authenticator with and without PRF, Google mocked: GIS stub with token and code models + fake Drive + mocked `/api/google/*`; two tests reload the app with no network) |
-| `cd python && uv run pytest` | **93 tests green** (including Hypothesis and the shared-vector tests, v1 and v2) |
-| `pnpm typecheck`, `pnpm lint` (Biome), `ruff check`, `ruff format --check` | green (Biome: 4 style warnings in the web CSS/components, no error) |
+| `pnpm test` | **197 Vitest tests green** (worker 11, crypto 15, core 31, tasks 5, storage-memory 1, simulation 82, storage-gdrive 22, web 30) |
+| `cd apps/web && npx playwright test` | **11 Playwright tests green** (Chromium, virtual WebAuthn authenticator with and without PRF, Google mocked: GIS stub + fake Drive; one test reloads the app with no network; the two-account test checks that no file on Drive holds an email) |
+| `cd python && uv run pytest` | **121 tests green** (including Hypothesis and the shared-vector tests, v1, v2 and v3) |
+| `pnpm typecheck`, `pnpm lint` (Biome), `ruff check`, `ruff format --check` | green (Biome: 5 style warnings in web files, no error) |
 | Real Google | **not run**: no test against the real Drive API, GIS or the Picker yet — see § 3c and [docs/TESTING-google-drive.md](docs/TESTING-google-drive.md) |
 | TS ↔ Python interoperability | primitives and signed documents are **identical byte for byte**; lists written by one side are read by the other with an identical state, for two different domains; both sides reject tampered lines the same way |
-| File format | **v2** since the membership-hardening work (§ 3); v1 lists stay readable through a frozen read-only reader |
+| File format | **v3** since 2026-12-20: no email address in clear in a list folder (§ 3f); v2 lists stay readable and writable and are upgraded in place by their owner; v1 lists stay readable through a frozen read-only reader |
 | Upstream defect found | **pycrdt 0.14.13 (yrs)** loses updates received out of order when several are waiting for their dependencies. Hypothesis found it; it is worked around and covered by a regression test (§ 6) |
 
 ## 1. What was built, per milestone
@@ -210,6 +210,27 @@ Design: [proposal 0005](docs/proposals/0005-persistent-session.md). **No format 
 - "Use another identity" leaves the old identity's vault (incl. its refresh token) sealed in IndexedDB, as before for other vault data.
 - The `DifferentIdentityError` clearing, the 30-day limit in a real browser and the two-tab case have no end-to-end test (unit-tested store).
 
+## 3g. Format v3 — no email address in clear (2026-12-20)
+
+Problem: `members/<id>.json` (`accounts[].email`) and `invite` entries (`email`) held email addresses in clear, readable by anyone with access to the folder. Design and alternatives: [proposal 0006](docs/proposals/0006-no-plaintext-emails.md); normative text: FORMAT.md § 1, § 5, § 6, § 8.1, § 8.5, § 8.7, decisions 37–42.
+
+- **Digests.** `email-digest(list_id, email) = b64(HKDF-SHA256(ikm = normalize(email), salt = list_id, info = "strandbox/v3/email-digest"))` (existing HKDF in both languages, no new primitive). Member documents version 2 carry `email_h`; v3 `invite` entries carry `email_h`. Admission compares digests (also `modifiedBy.email` when attested). Emails shown in the app come from Drive's access list by account id (`ListEngine.emailOf`), nothing is stored.
+- **New lists are v3.** v2 lists are read and written with v2 forms until their owner upgrades them, so v2 clients keep working until then.
+- **Transparent in-place upgrade.** The owner's client (option `autoUpgrade`, on in the web app and the CLI; `upgrade()` for an explicit action) appends a signed `upgrade` entry, then moves every plaintext-bearing file (version 1 member documents, membership files with v2 lines) into an **encrypted archive** `archive/<epoch-id>/<key-id>/<archive-id>.json` holding their verbatim bytes, and removes them from the folder (conditional on the revision). A membership file is read as archived prefix ‖ folder content, so every hash, epoch id, `seen` head and checkpoint is unchanged and the membership function is the same pure function (plus the `upgrade` op, owner-only). Members replace their own version 1 document (remove, then create — never an in-place overwrite, to leave no plaintext revision on Drive). Invitees read nothing before admission (tentative keys open the archive once they are admitted). The cleanup runs at every owner sync, so late v2 entries (offline member, stale v2 client) are archived again. No new folder, no re-invite, no re-admission, no lost task.
+- **v2 clients** stop at their next sync (`list.json: creator's member document not found`: the creator's v1 document is archived or replaced) before they can upload or repair anything.
+- **Storage.** New `StorageAdapter.remove`: memory, local and synced directories delete; Google Drive deletes the user's own files (`files.delete`) and takes other users' files out of the folder (`files.update removeParents`), because only a file's owner can delete it in My Drive (URLs in the proposal).
+- **Tests.** Unit (digests, archive, version 2 documents, `upgrade` op, order-independence property tests extended with `upgrade` and v2/v3 invites, both languages); simulations in both languages: a v3 list and an upgraded v2 list (two members, a pending invitee) end with **no address in any file**, identical tasks, owner, members and epoch, the pending invitee is admitted on its archived invitation, late v2 entries are re-archived; the same upgrade on the fake Drive (own files deleted, Bob's files taken out of the folder) and on a synced folder; v3 vectors (`ts-written`, `py-written`, `tampered`, `kv-*`, `upgraded-ts`, `upgraded-py`) read identically by both languages with no address in any file; Playwright two-account test asserts no address on the fake Drive.
+
+**Limits.**
+
+- The digest is pseudonymisation: anyone with folder access and a candidate address can confirm it (one HKDF). On Drive every collaborator can read the folder's sharing list anyway.
+- `account_id` (Drive `permissionId`) stays in clear: opaque and already shown by the provider; the member id links a person across lists anyway.
+- On Drive, other members' old files are taken out of the folder, not destroyed: they stay in their author's own Drive. **To verify on real Drive**: that a folder owner may `removeParents` another user's file and that collaborators then lose access to it.
+- Until the owner syncs with an updated client a v2 list keeps its plaintext. A list whose owner never comes back is never upgraded.
+- A stale v2 client that performs a membership action before its next sync can upload a plaintext file once; it is archived again at the owner's next sync.
+- Local stores on members' devices keep the v2 lines (outside the folder). The archive is never compacted.
+- No Playwright test of the upgrade itself: the web app's identity comes from a passkey created in the browser, so a v2 list owned by it cannot be prepared from Node without test-only hooks; the engine paths it uses are covered by the simulations.
+
 ## 4. Results of the "to verify" items
 
 | Spec item | Result | How |
@@ -279,7 +300,7 @@ Still open:
 - **The owner's declarations are trusted** (`seen`, `cutoff`, the choice between two concurrent transfers).
 - **Provider mapping of ownership transfer and of create-only writes**: to verify (J2).
 - **Member documents** can be deleted or rolled back by another member.
-- **Plaintext metadata**: `membership/` (invited emails, who admitted whom, removals, epoch DAG), `members/` and checkpoints are readable by the provider. To be written up in `THREAT_MODEL.md`.
+- **Plaintext metadata**: `membership/` (who admitted whom, removals, epoch DAG), `members/` (account ids, device keys) and checkpoints are readable by the provider; email addresses are only digests since v3 (§ 3f). To be written up in `THREAT_MODEL.md`.
 - **Scaling**: every member reads every other member's log, checkpoints grow with the number of devices, and each key is wrapped once per member; the design targets small groups. Beyond that, MLS with a relay is the direction (proposal 0001).
 - Spec open questions still open: compaction/snapshots, revoking a single device without rotating for everyone, the agent's rights.
 - POC: the `rev` of `LocalDirAdapter` is a content hash, and the export/import with the in-memory cloud rewrites the whole folder.

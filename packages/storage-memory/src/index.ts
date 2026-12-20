@@ -207,6 +207,14 @@ export class MemoryAdapter implements StorageAdapter {
     for (const w of f.watchers) w();
     return { path, rev: s.rev, size: data.length, modifiedBy: { ...s.modifiedBy } };
   }
+  async remove(folder: FolderRef, path: string, cond?: { ifRev: string }): Promise<void> {
+    const f = this.cloud.folderFor(folder, this.acct.accountId);
+    const cur = f.files.get(path);
+    if (!cur) return;
+    if (cond && cur.rev !== cond.ifRev) throw new StorageConflictError(path);
+    f.files.delete(path);
+    for (const w of f.watchers) w();
+  }
   async share(folder: FolderRef, email: string): Promise<void> {
     const f = this.cloud.folderFor(folder, this.acct.accountId);
     const a = this.cloud.accountByEmail(email);

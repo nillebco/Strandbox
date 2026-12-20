@@ -8,15 +8,17 @@ from .ids import device_id_from_pub, member_id_from_pub
 from .keys import DeviceKey, MemberIdentity, key_id
 from .log import is_b64, is_int
 from .primitives import XNONCE_LEN, aead_open, aead_seal, random_bytes, sign_object, verify_object
+from .v3 import email_digest
 
 
 def build_member_doc(
-    ident: MemberIdentity, accounts: list[dict[str, str]], devices: list[dict[str, str]]
+    ident: MemberIdentity, accounts: list[dict[str, str]], devices: list[dict[str, str]], v: int = 2
 ) -> dict[str, Any]:
+    """Version 2 (digests) when `v` is 2, version 1 (v2 mode only) otherwise."""
     return sign_object(
         "member",
         {
-            "v": 1,
+            "v": v,
             "accounts": accounts,
             "age_recipient": ident.age_recipient,
             "ed25519_pub": b64(ident.ed_pub),
@@ -24,6 +26,12 @@ def build_member_doc(
         },
         ident.ed_seed,
     )
+
+
+def digest_account(list_id: str, a: dict[str, str]) -> dict[str, str]:
+    """A declared account in version 2 form: the email (if any) replaced by its digest."""
+    h = a["email_h"] if "email_h" in a else email_digest(list_id, a["email"])
+    return {"provider": a["provider"], "account_id": a["account_id"], "email_h": h}
 
 
 def device_entry(d: DeviceKey, added: str) -> dict[str, str]:
@@ -38,7 +46,8 @@ AGE_X25519_RECIPIENT = re.compile(r"age1[02-9ac-hj-np-z]{58}")
 def validate_member_doc(d: Any, expected_id: str) -> dict[str, Any]:
     if not isinstance(d, dict):
         raise ValueError("object expected")
-    if d.get("v") != 1:
+    v = d.get("v")
+    if isinstance(v, bool) or v not in (1, 2):
         raise ValueError("unknown version")
     if not is_b64(d.get("ed25519_pub"), 32):
         raise ValueError("invalid ed25519_pub")
@@ -49,11 +58,15 @@ def validate_member_doc(d: Any, expected_id: str) -> dict[str, Any]:
     if not isinstance(ar, str) or not AGE_X25519_RECIPIENT.fullmatch(ar):
         raise ValueError("invalid age_recipient")
     accounts = d.get("accounts")
-    if not isinstance(accounts, list) or not all(
-        isinstance(a, dict) and all(isinstance(a.get(k), str) for k in ("provider", "account_id", "email"))
-        for a in accounts
-    ):
+    if not isinstance(accounts, list):
         raise ValueError("invalid accounts")
+    for a in accounts:
+        if v == 1:
+            ok = isinstance(a, dict) and isinstance(a.get("email"), str)
+        else:
+            ok = isinstance(a, dict) and set(a) == {"account_id", "email_h", "provider"} and is_b64(a["email_h"], 32)
+        if not ok or not isinstance(a.get("provider"), str) or not isinstance(a.get("account_id"), str):
+            raise ValueError("invalid account")
     devices = d.get("devices")
     if not isinstance(devices, list):
         raise ValueError("invalid devices")
@@ -82,6 +95,7 @@ def build_manifest(
     app_id: str,
     app_schema: int,
     nonce: bytes | None = None,
+    v: int = 3,
 ) -> dict[str, Any]:
     """`key` is a key of the genesis epoch."""
     n = nonce if nonce is not None else random_bytes(XNONCE_LEN)
@@ -89,7 +103,7 @@ def build_manifest(
     return sign_object(
         "list",
         {
-            "v": 2,
+            "v": v,
             "format": "strandbox",
             "app": {"id": app_id, "schema": app_schema},
             "list_id": list_id,
@@ -106,15 +120,15 @@ def manifest_version(m: Any) -> int:
     """Format version of a list.json, or an error if it is not a Strandbox manifest."""
     if not isinstance(m, dict) or m.get("format") != "strandbox":
         raise ValueError("list.json: unknown format")
-    if m.get("v") not in (1, 2) or isinstance(m.get("v"), bool):
+    if m.get("v") not in (1, 2, 3) or isinstance(m.get("v"), bool):
         raise ValueError(f"list.json: unsupported format version ({m.get('v')})")
     return m["v"]
 
 
 def parse_manifest(m: Any) -> dict[str, Any]:
-    """Checks shape and version (v2 only; v1 lists go through the read-only v1 reader)."""
+    """Checks shape and version (v2 and v3; v1 lists go through the read-only v1 reader)."""
     v = manifest_version(m)
-    if v != 2:
+    if v == 1:
         raise ValueError(f"list.json: format version {v} is read-only, open it with the v1 reader")
     n = m.get("name")
     if (

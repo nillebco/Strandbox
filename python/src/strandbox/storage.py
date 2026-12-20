@@ -72,6 +72,11 @@ class StorageAdapter(Protocol):
     def list(self, folder: FolderRef, path: str) -> list[FileMeta]: ...
     def read(self, folder: FolderRef, path: str) -> bytes: ...
     def write(self, folder: FolderRef, path: str, data: bytes, if_rev: str | None = None) -> FileMeta: ...
+    def remove(self, folder: FolderRef, path: str, if_rev: str | None = None) -> None:
+        """Removes a file from the list folder (FORMAT.md § 8.7). With `if_rev`, raises StorageConflictError
+        unless the file currently has that revision. A file that is already gone is not an error."""
+        ...
+
     def share(self, folder: FolderRef, email: str) -> None: ...
     def unshare(self, folder: FolderRef, email: str) -> None: ...
     def list_access(self, folder: FolderRef) -> list[dict[str, str]]: ...
@@ -184,6 +189,18 @@ class LocalDirAdapter:
         self._save(root, "files.json", files)
         return FileMeta(path, _rev(data), len(data), self.account())
 
+    def remove(self, folder: FolderRef, path: str, if_rev: str | None = None) -> None:
+        root = self._root(folder)
+        p = self._safe(root, path)
+        if not p.is_file():
+            return
+        if if_rev is not None and _rev(p.read_bytes()) != if_rev:
+            raise StorageConflictError(path)
+        p.unlink()
+        files = self._load(root, "files.json", {})
+        files.pop(path, None)  # type: ignore[union-attr]
+        self._save(root, "files.json", files)
+
     def _lookup(self, root: Path, email: str) -> dict[str, str]:
         accounts = self._load(root, "accounts.json", {})
         acct = accounts.get(email.lower())  # type: ignore[union-attr]
@@ -282,6 +299,7 @@ FORMAT_PATHS = [
     re.compile(r"^members/[a-z2-7]{24}\.json$"),
     re.compile(r"^keys/e_[a-z2-7]{32}/k_[a-z2-7]{16}/[a-z2-7]{24}\.age$"),
     re.compile(r"^(log|membership)/d_[a-z2-7]{16}\.jsonl$"),
+    re.compile(r"^archive/e_[a-z2-7]{32}/k_[a-z2-7]{16}/a_[a-z2-7]{26}\.json$"),
 ]
 # (directory, name): a non-format file there named <stem><anything><extension> is a conflict copy
 _CONFLICT_SPOTS = [
@@ -289,6 +307,7 @@ _CONFLICT_SPOTS = [
     (re.compile(r"^members$"), re.compile(r"^[a-z2-7]{24}.+\.json$")),
     (re.compile(r"^keys/e_[a-z2-7]{32}/k_[a-z2-7]{16}$"), re.compile(r"^[a-z2-7]{24}.+\.age$")),
     (re.compile(r"^(log|membership)$"), re.compile(r"^d_[a-z2-7]{16}.+\.jsonl$")),
+    (re.compile(r"^archive/e_[a-z2-7]{32}/k_[a-z2-7]{16}$"), re.compile(r"^a_[a-z2-7]{26}.+\.json$")),
 ]
 TMP_MARK = ".sb-tmp-"
 
@@ -414,6 +433,17 @@ class SyncedDirAdapter:
             if tmp.exists():
                 tmp.unlink()
         return FileMeta(path, _rev(data), len(data), None)
+
+    def remove(self, folder: FolderRef, path: str, if_rev: str | None = None) -> None:
+        """Deletes the file locally; the sync client propagates the deletion (the check only holds locally)."""
+        if not is_format_path(path):
+            raise StorageAccessError(f"path outside the folder: {path}")
+        p = self._root(folder) / path
+        if not p.is_file():
+            return
+        if if_rev is not None and _rev(p.read_bytes()) != if_rev:
+            raise StorageConflictError(path)
+        p.unlink()
 
     def share(self, folder: FolderRef, email: str) -> None:
         """Nothing to do here: the user shares the folder in the provider's own app."""

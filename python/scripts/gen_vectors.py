@@ -1,7 +1,7 @@
-"""Generates the format v2 vectors written by Python: v2/lists/py-written/ and v2/lists/kv-py-written/.
+"""Generates the format v3 vectors written by Python: v3/lists/{py-written,kv-py-written,upgraded-py}/.
 
 Usage: cd python && uv run python scripts/gen_vectors.py   (re-run only when the format changes)
-The v1 vectors (test-vectors/v1/) are frozen and never regenerated.
+The v1 and v2 vectors (test-vectors/v1/, test-vectors/v2/) are frozen and never regenerated.
 """
 
 import json
@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from forge import Forge  # noqa: E402
 from kvnotes import KV_APP, kv_append, kv_put, kv_remove  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[2] / "test-vectors" / "v2"
+ROOT = Path(__file__).resolve().parents[2] / "test-vectors" / "v3"
 PROVIDER = "memory"  # same provider as the TS simulation, for interoperability
 _t = [datetime(2026, 12, 20, 9, 0, 0, tzinfo=UTC)]
 
@@ -52,6 +52,7 @@ def write_expected(lists: Path, name: str, engine: ListEngine, report, actors: d
             {"path": i.path, **({"line": i.line} if i.line is not None else {}), "reason": i.reason}
             for i in report.issues
         ],
+        "format": report.format,
         "state": engine.state(),
     }
     (lists / f"{name}.expected.json").write_text(json.dumps(expected, indent=1, ensure_ascii=False) + "\n")
@@ -169,11 +170,43 @@ def kv_list(lists: Path) -> None:
     write_expected(lists, "kv-py-written", A, report, actors, KV_APP)
 
 
+def upgraded_list(lists: Path) -> None:
+    """A list created in v2 (two members, a pending invitation) and upgraded in place by its owner (§ 8.7)."""
+    name = "upgraded-py"
+    shutil.rmtree(lists / name, ignore_errors=True)
+    actors = people(lists, ["alice", "bob", "carol"])
+    (aa, am, _), (ba, bm, _), (ca, cm, _) = actors.values()
+    A = ListEngine.create(aa, am, ops.TASKS_APP, name, now=now, create_version=2)
+    accounts = {a["email"]: a["accountId"] for _, _, a in actors.values()}
+    (lists / name / ".meta" / "accounts.json").write_text(json.dumps(accounts, indent=1, sort_keys=True))
+    A.invite("bob@example.com")
+    B = ListEngine.open(ba, A.folder, bm, ops.TASKS_APP, now=now)
+    A.sync()
+    A.admit_pending()
+    B.sync()
+    A.transact(lambda d: ops.create_task(d, "Written in v2 by alice (Python)", task_id="T-V2A"))
+    B.transact(lambda d: ops.create_task(d, "Written in v2 by bob (Python)", task_id="T-V2B"))
+    A.invite("carol@example.com")
+    ListEngine.open(ca, A.folder, cm, ops.TASKS_APP, now=now)
+    A.sync()
+    B.sync()
+    A2 = ListEngine.open(aa, A.folder, am, ops.TASKS_APP, now=now, auto_upgrade=True)
+    B2 = ListEngine.open(ba, A.folder, bm, ops.TASKS_APP, now=now)
+    B2.transact(lambda d: ops.create_task(d, "Written in v3 by bob (Python)", task_id="T-V3B"))
+    B2.invite("carol@example.com")
+    report = A2.sync()
+    B2.sync()
+    assert A2.state_json() == B2.state_json()
+    assert report.format == 3 and report.issues == []
+    write_expected(lists, name, A2, report, actors, ops.TASKS_APP)
+
+
 def main() -> None:
     lists = ROOT / "lists"
     lists.mkdir(parents=True, exist_ok=True)
     tasks_list(lists)
     kv_list(lists)
+    upgraded_list(lists)
     print("vectors written to", ROOT)
 
 

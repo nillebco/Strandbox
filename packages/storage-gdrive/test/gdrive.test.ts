@@ -318,10 +318,12 @@ describe("a shared task list on the fake Drive (kernel end to end)", () => {
     const LB = await ListEngine.open(B, LA.folder, meB, TASKS_APP);
     const r = await LA.sync();
     expect(r.pending).toEqual([
-      { memberId: meB.identity.memberId, admissible: false, reason: "fingerprint confirmation required", email: "bob@example.com" },
+      { memberId: meB.identity.memberId, admissible: false, reason: "fingerprint confirmation required", email: "" },
     ]);
     expect(r.accessWithoutKey).toEqual([]);
     expect(await LA.checkAccess()).toEqual([{ accountId: bob.permissionId, email: "bob@example.com" }]);
+    // the member document only holds a digest: the email shown comes from Drive's access list
+    expect(LA.report().pending[0]?.email).toBe("bob@example.com");
     await LA.admit(meB.identity.memberId, fingerprint(meB.identity.edPub, meB.identity.ageRecipient).join(" "));
     expect(await LA.checkAccess()).toEqual([]);
     await LB.sync();
@@ -337,7 +339,8 @@ describe("a shared task list on the fake Drive (kernel end to end)", () => {
       ["Bread", false],
     ]);
     // nothing in plaintext on Drive
-    for (const f of d.files.values()) expect(text(f.data)).not.toMatch(/Milk|Bread|Groceries/);
+    for (const f of d.files.values()) expect(text(f.data)).not.toMatch(/Milk|Bread|Groceries|@example\.com/);
+    expect(LA.emailOf(meB.identity.memberId)).toBe("bob@example.com");
     // a duplicate of Bob's log, added by someone with write access, is reported and ignored
     const bobLog = d.find(`${meB.device.deviceId}.jsonl`)[0];
     d.put(alice, bobLog?.parents[0] as string, `${meB.device.deviceId}.jsonl`, utf8("garbage\n"));
@@ -351,6 +354,43 @@ describe("a shared task list on the fake Drive (kernel end to end)", () => {
     expect((await A.listAccess(LA.folder)).map((x) => x.accountId)).toEqual([alice.permissionId]);
     await expect(LB.sync()).rejects.toBeInstanceOf(StorageNotFoundError);
     expect((await LA.sync()).active).toEqual([meA.identity.memberId]);
+  });
+
+  it("upgrade of a v2 list: own files are deleted, other members' files are taken out of the folder (proposal 0006)", async () => {
+    const d = new FakeDrive();
+    const alice = d.addAccount("alice@example.com");
+    const bob = d.addAccount("bob@example.com");
+    const A = adapterFor(d, alice);
+    const B = adapterFor(d, bob);
+    const meA = { identity: await generateIdentity(), device: generateDevice() };
+    const meB = { identity: await generateIdentity(), device: generateDevice() };
+    const LA = await ListEngine.create(A, meA, TASKS_APP, "Groceries", { createVersion: 2 });
+    await LA.invite("bob@example.com");
+    const LB = await ListEngine.open(B, LA.folder, meB, TASKS_APP);
+    await LA.sync();
+    await LA.admit(meB.identity.memberId, fingerprint(meB.identity.edPub, meB.identity.ageRecipient).join(" "));
+    await LB.sync();
+    await LB.invite("alice@example.com"); // Bob's own membership file now holds an address too
+    await LB.transact((doc) => void createTask(doc, { title: "Bread" }));
+    const inFolder = () => {
+      const under = (id: string | undefined, n = 0): boolean =>
+        id === LA.folder.id || (!!id && n < 10 && (d.files.get(id)?.parents ?? []).some((p) => under(p, n + 1)));
+      return [...d.files.values()].filter((f) => f.parents.some((p) => under(p)));
+    };
+    const withEmail = () => inFolder().filter((f) => /@example\.com/.test(text(f.data)));
+    expect(withEmail().length).toBeGreaterThan(0);
+    const LA2 = await ListEngine.open(A, LA.folder, meA, TASKS_APP, { autoUpgrade: true });
+    expect((await LA2.sync()).issues).toEqual([]);
+    expect(withEmail()).toEqual([]);
+    // Bob's files were removed from the folder, not deleted: Drive only lets their owner delete them
+    const outside = [...d.files.values()].filter((f) => f.parents.length === 0);
+    expect(outside.map((f) => [f.owner, f.name].join(" ")).sort()).toEqual(
+      [`${bob.permissionId} ${meB.device.deviceId}.jsonl`, `${bob.permissionId} ${meB.identity.memberId}.json`].sort(),
+    );
+    const rb = await LB.sync();
+    expect([rb.issues, rb.format, listTasks(LB.doc).map((t) => t.title)]).toEqual([[], 3, ["Bread"]]);
+    expect(withEmail()).toEqual([]);
+    expect(listTasks(LA2.doc).map((t) => t.title)).toEqual(["Bread"]);
   });
 
   it("a second engine instance on the same device catches the lost update and the owner repairs it", async () => {

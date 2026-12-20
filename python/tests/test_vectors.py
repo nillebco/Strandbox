@@ -77,7 +77,7 @@ def test_log_lines_byte_identical():
 def test_membership_entries_byte_identical():
     last = None
     for c in P["membership_entry"]:
-        e = build_membership_entry(IDENT, seq=c["seq"], prev=c["prev"], ts=c["ts"], epoch=c["epoch"], op=c["op"])
+        e = build_membership_entry(IDENT, seq=c["seq"], prev=c["prev"], ts=c["ts"], epoch=c["epoch"], op=c["op"], v=2)
         assert canonicalize(e) == c["raw"]
         if c["op"]["op"] == "rotate":
             last = rotate_epoch_id(L, c["epoch"], hash_line(c["raw"]))
@@ -96,7 +96,7 @@ def test_membership_entries_byte_identical():
 def test_manifest_and_key_envelope():
     m = P["manifest"]
     built = build_manifest(
-        IDENT, L, m["created"], m["name"], H(m["key_hex"]), m["app"]["id"], m["app"]["schema"], H(m["nonce_hex"])
+        IDENT, L, m["created"], m["name"], H(m["key_hex"]), m["app"]["id"], m["app"]["schema"], H(m["nonce_hex"]), 2
     )
     assert canonicalize(built) == m["raw"]
     parsed = parse_manifest(json.loads(m["raw"]))

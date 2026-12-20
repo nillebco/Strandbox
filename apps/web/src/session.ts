@@ -101,7 +101,7 @@ export class ListSession {
     const store = vault.store(listPrefix(folderId));
     await importLegacyStore(folderId, store);
     const folder: FolderRef = { provider: "gdrive", id: folderId };
-    const engine = await ListEngine.openLocal(adapter, folder, me, TASKS_APP, { store, deferWrites: true });
+    const engine = await ListEngine.openLocal(adapter, folder, me, TASKS_APP, { store, deferWrites: true, autoUpgrade: true });
     return engine ? new ListSession(engine, adapter, vault, env) : null;
   }
 
@@ -111,7 +111,8 @@ export class ListSession {
     await importLegacyStore(folderId, store);
     const folder: FolderRef = { provider: "gdrive", id: folderId };
     try {
-      const engine = await ListEngine.open(adapter, folder, me, TASKS_APP, { store, deferWrites: true });
+      // autoUpgrade: the owner's sync removes the email addresses of a v2 list from Drive (docs/proposals/0006)
+      const engine = await ListEngine.open(adapter, folder, me, TASKS_APP, { store, deferWrites: true, autoUpgrade: true });
       const s = new ListSession(engine, adapter, vault, env);
       s.lastSync = new Date();
       await s.remember();

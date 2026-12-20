@@ -110,6 +110,7 @@ export class FakeDrive {
       createdTime: f.createdTime,
       version: String(f.version),
       trashed: f.trashed,
+      ownedByMe: f.owner === viewer.permissionId,
       ...(f.mimeType === FOLDER ? {} : { size: String(f.data.length), md5Checksum: createHash("md5").update(f.data).digest("hex") }),
       lastModifyingUser: this.user(f.lastModifier, viewer),
     };
@@ -318,6 +319,15 @@ export class FakeDrive {
       const visible = f && !f.trashed && (f.appData ? f.owner === a.permissionId : this.role(a, f) !== null);
       if (!f || !visible) return err(404, "notFound", "File not found.");
       if (m === "GET") return r.query.get("alt") === "media" ? { status: 200, body: f.data.slice() } : json(200, this.view(f, a));
+      if (m === "PATCH" && r.query.has("removeParents")) {
+        // removing a file from a folder needs write access to that folder, not ownership of the file
+        const gone = (r.query.get("removeParents") ?? "").split(",").filter(Boolean);
+        if (!gone.every((pid) => f.parents.includes(pid) && this.canWrite(a, this.files.get(pid))))
+          return err(403, "insufficientFilePermissions", "The user does not have sufficient permissions for this file.");
+        f.parents = f.parents.filter((pid) => !gone.includes(pid));
+        this.change(f.id);
+        return json(200, { id: f.id });
+      }
       if (m === "DELETE") {
         if (f.owner !== a.permissionId)
           return err(403, "insufficientFilePermissions", "The user does not have sufficient permissions for this file.");
