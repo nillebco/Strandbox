@@ -33,7 +33,7 @@ Strandbox has two layers:
 | `member-id` | `b32(SHA-256(member ed25519_pub)[0:15])` — 24 characters | `cms3qugcq4mrn2xcapyo7q6i` |
 | `device-id` | `"d_" + b32(SHA-256(device ed25519_pub)[0:10])` — 18 characters | `d_cms3qugcq4mrn2xc` |
 | `list_id` | `b32(16 random bytes)` — 26 characters | |
-| `epoch-id` | `"e_" + b32(H2("epoch", desc)[0:20])` — 34 characters, see § 8.1 | |
+| `epoch-id` | `"e_" + b32(H2("epoch", desc)[0:20])` — 34 characters, see § 8.4 | |
 | `key-id` | `"k_" + b32(SHA-256(UTF8("strandbox/v2/key-id\n") \|\| key)[0:10])` — 18 characters | |
 | ntfy topic | `b32(16 random bytes)`, regenerated at each epoch | |
 | app id | `^[a-z][a-z0-9._-]{0,63}$` | `tasks` |
@@ -47,7 +47,7 @@ Strandbox has two layers:
   list.json                                 manifest signed by the creator               (write-once)
   members/<member-id>.json                  a member's public document                    (rewritten by that member only)
   keys/<epoch-id>/<key-id>/<member-id>.age  a key of that epoch, wrapped for this member  (write-once)
-  membership/<device-id>.jsonl              signed invite/admit/remove/merge log          (appended by this device only)
+  membership/<device-id>.jsonl              signed membership log (§ 8)                   (appended by this device only)
   log/<device-id>.jsonl                     operations and checkpoints                    (appended by this device only)
   snapshots/<device-id>.json                (not implemented)
 ```
@@ -105,106 +105,101 @@ An age v1 file (X25519 recipient, binary format) whose plaintext is the JCS of:
 {"by":"<wrapper member-id>","epoch":"<epoch-id>","key":"<b64 32 B>","kid":"<key-id>","list_id":"…","member":"<recipient member-id>","sig":"…","v":2}
 ```
 
-Acceptance: `list_id`, `epoch`, `kid`, `member` match the list and the path; `kid = key-id(key)`; valid `listkey` signature by `by`; `by ∈ members(epoch)` (§ 8.2).
+Acceptance: `list_id`, `epoch`, `kid`, `member` match the list and the path; `kid = key-id(key)`; valid `listkey` signature by `by`; `by` is admitted (§ 8.2) and `by ∉ excluded(epoch)` (§ 8.4).
 
-- **An epoch may have several keys.** Any member of an epoch may publish a candidate key for it (normally only the member who created the epoch does). Every accepted candidate is a valid key of the epoch; each log line names the key it uses (`kid`, § 9.1).
+- **An epoch may have several keys.** Any member may publish a candidate key for an epoch (normally only the owner device that rotated does; a merge epoch gets one from each member that merged). Every accepted candidate is a valid key of the epoch; each log line names the key it uses (`kid`, § 9.1).
 - **Writers use the lowest `key-id`** (byte order of the string) among the accepted candidates they hold for the current epoch. Two members who publish candidates concurrently therefore converge on one key without coordination, and lines written under the other candidate in the meantime stay readable.
-- **Top-up.** A member who holds a candidate key of an epoch wraps it for any member of that epoch who has no file for that `key-id` (this also covers a creator that crashed between writing its entry and its key files).
+- **Top-up.** A member who holds a candidate key of an epoch wraps it for any current member who has no file for that `key-id` (this also covers an owner device that crashed between writing its `rotate` entry and its key files).
 - **Admission** (decision pending snapshots): the admitting member wraps, for the new member, every key it holds of **every epoch**, so the new member can rebuild the document from the logs. A new member therefore reads the whole history.
 
 ## 8. `membership/<device-id>.jsonl`
 
-### 8.1 Entries and epochs
+### 8.1 Roles and entries
+
+A list has exactly **one owner**: its creator at first, then whoever ownership was transferred to. The intent is that the protocol owner is also the owner of the shared folder at the provider (mapping of a protocol transfer to a Dropbox/Drive ownership transfer: **to verify**, not specified here).
+
+| Action | Who |
+|---|---|
+| invite, admit, declare a merge epoch | any member |
+| leave (remove oneself) | any member except the owner |
+| remove another member, rotate the key, transfer ownership | **the owner only** |
 
 Each line has the common fields `v` (= 2), `seq`, `prev`, `ts`, `epoch`, `by`, `op`, `sig`, plus exactly the fields of its `op`:
 
 | `op` | Extra fields | Meaning |
 |---|---|---|
 | `invite` | `provider`, `email` | the folder was shared with this account |
-| `admit` | `member` | `member` joins `epoch` |
-| `remove` | `member`, `seen`, `cutoff` | creates a new epoch without `member` |
-| `merge` | `parents` | declares the merge epoch of `parents` |
+| `admit` | `member` | `member` joins the list |
+| `leave` | `seen` | `by` leaves the list |
+| `remove` | `gen`, `member`, `seen` | the owner removes `member`; **no new key** |
+| `rotate` | `gen`, `cutoff` | the owner starts a new epoch (new key) whose parent is `epoch` |
+| `transfer` | `gen`, `member`, `seen` | the owner hands ownership to `member` |
+| `merge` | `parents` | declares the merge epoch of `parents` (§ 8.4) |
 
-- `seen` (remove): map `device-id → head` of **every** `membership/` file the author had accepted when writing the entry (its own file's head is the entry's `seq − 1`).
-- `cutoff` (remove): map `device-id → head` of the `log/` file of **every device of the removed member**, as accepted by the author.
+- `epoch`: the current epoch of the author when writing (for `rotate`: the parent of the new epoch; for `merge`: the merge epoch id itself).
+- `gen`: the ownership generation the author acts under: 0 for the creator, +1 at each transfer.
+- `seen`: map `device-id → head` of `membership/` files. In `remove`: the files of **the removed member's devices**, as accepted by the owner. In `leave` and `transfer`: the files of the author's **other** devices. It fixes which entries of that member still count (below).
+- `cutoff` (rotate): map `member-id → {device-id → head}` giving, for **every member removed or gone at that time** and each of its devices, the head of its `log/` file as accepted by the owner (`{}` for a member with no log).
 - `parents` (merge): at least two distinct epoch ids, sorted.
 - Chain rules: § 9.2 with `kind = "membership"`. `by` must exist in `members/` and list the `device-id` of the file name.
+
+An entry `e` is **within** an entry `x` of the same member iff they are in the same file and `e.seq < x.seq`, or they are in different files and `e.seq ≤ x.seen[e's device][0]` (a missing device counts as 0).
+
+### 8.2 Membership state (deterministic)
+
+The state is a pure function of the set of chain-valid entries; it does not depend on the order in which files or lines are read.
+
+**Owners.** `owner₀ = creator`. For `g = 0, 1, …`: among the `transfer` entries with `gen = g`, `by = owner_g`, `member ≠ by`, whose `member` has been admitted by someone (rule "admitted" below, ignoring limits) and is not the target of a `remove` entry of a generation `< g`, or of generation `g` and within the transfer, the one with the **lowest line hash** is `T_g`, and `owner_{g+1} = T_g.member`. If there is none, `owner_g` is the current owner.
+
+**Owner entries.** A `remove`, `rotate` or `transfer` entry `e` is valid iff `e.by = owner_{e.gen}`, and, if `T_{e.gen}` exists and is not `e`, `e` is within `T_{e.gen}`; a `remove` must also have `member ≠ by`. Every other `remove` / `rotate` / `transfer` entry is **ignored by every client and reported** as the sync issue `not signed by the owner`. So an ordinary member cannot remove or rotate, and a former owner's owner-only entries written after its transfer have no effect.
+
+**Leaving.** A `leave` entry is valid unless its author is the current owner (issue `the owner cannot leave`); the owner transfers first.
+
+**Limits.** A member is *gone* once it is the target of a valid `remove` or the author of a valid `leave`. An entry of a gone member still counts iff it is within at least one of those entries. A gone member is never admitted again (it would need a new identity).
+
+**Admitted.** Least fixed point: the creator is admitted; `m` is admitted if an `admit` of `m` exists whose author is admitted and whose entry counts under the limits.
+
+**Members** = admitted members that are not gone. The owner is always a member.
+
+### 8.3 Removal without rotation — what it does and does not give
+
+`remove` (and `leave`) is: provider `unshare` + the signed entry. Clients stop listing the member and its devices, stop wrapping keys for it, and ignore its later membership entries (limits above). **Nothing is re-encrypted and no key changes.** The removed member keeps the list key, everything it already read, and its valid device signatures. Consequences, accepted as the default trade-off:
+
+- Confidentiality of later data against a removed member rests **only on the provider's share permissions**. If it regains read access to the folder (re-share, the folder moved under a shared parent), it can decrypt everything written since.
+- There is **no cutoff** on its `log/` files: lines it wrote before the unshare took effect, and any line it manages to write later, are accepted by every client like before. Clients agree because the rule is the same for all (accept every chain-valid line); see proposal 0001, "Open question".
+- `listAccess` (§ storage adapter) is how a client notices that a non-member has access again.
+
+To actually cut a member off, the owner **rotates** (§ 8.4), alone or as "remove and rotate".
+
+### 8.4 Epochs, rotation and the merge rule
 
 **Epochs are content-addressed.** With `desc` the JCS object below, `epoch-id = "e_" + b32(H2("epoch", desc)[0:20])`:
 
 | Epoch | `desc` | Parents |
 |---|---|---|
 | genesis | `{"kind":"genesis","list_id":L}` | none |
-| created by a `remove` entry | `{"entry":lh(entry line),"kind":"remove","list_id":L,"parent":entry.epoch}` | `entry.epoch` |
+| created by a valid `rotate` entry | `{"entry":lh(entry line),"kind":"rotate","list_id":L,"parent":entry.epoch}` | `entry.epoch` |
 | merge | `{"kind":"merge","list_id":L,"parents":[...sorted]}` | `parents` |
 
-For a `merge` entry, `epoch` must equal the merge epoch id of its `parents`. The id of a merge epoch does not depend on who declares it: two members who merge the same epochs concurrently declare **the same epoch**.
+- A valid `rotate` entry whose `epoch` exists creates an epoch. `excluded(E) = excluded(parent) ∪ keys(cutoff)`: the members that were gone when it was created.
+- A `merge` entry is accepted iff all its parents exist, `epoch` is their merge id, and its author is admitted and the entry counts under the limits. `excluded(M) = ⋃ excluded(parent)`.
+- The **heads** are the epochs that are not a parent of another epoch. One head: it is the **current epoch**. Writers always use the current epoch.
 
-### 8.2 Membership state (deterministic)
+**Rotation** (owner): append the `rotate` entry, then publish a fresh key for the new epoch to the current members (§ 7), then regenerate the ntfy topic. From then on (§ 9.3) the lines of the members listed in `cutoff` are cut at the recorded heads, and they hold no key of the new epoch.
 
-The state is the least fixed point of the following rules over all chain-valid entries; it does not depend on the order in which files or lines are read.
+**Concurrent rotations** can only come from two devices of the owner. They create sibling epochs, hence several heads and no current epoch. **Any member that observes several heads, before it writes anything else, appends a `merge` entry whose parents are all the heads it sees**, then publishes a candidate key for the merge epoch to the current members (§ 7).
 
-1. The genesis epoch exists; `base(genesis) = {creator}`, `removed(genesis) = ∅`.
-2. `members(E) = base(E) ∪ {m : an accepted "admit" of m at E}`.
-3. An entry `e` with `op ≠ merge` is **accepted** iff `e.epoch` exists and `e.by ∈ members(e.epoch)`; an `admit` is additionally ignored if its `member ∈ removed(e.epoch)` (a removed member cannot be re-admitted).
-4. An accepted `remove` entry `r` creates the epoch `E' = id(r)` with parent `P = r.epoch`:
-   - `removed(E') = removed(P) ∪ {r.member}`;
-   - `base(E') = (base(P) ∪ {m : accepted "admit" of m at P that is within r.seen}) \ {r.member}`, where an entry from device `d` with sequence `s` is *within* `r.seen` iff `s ≤ r.seen[d][0]` (missing `d` counts as 0), or `d` is `r`'s own device and `s < r.seq`.
-5. A `merge` entry `g` is accepted iff all its parents exist, `g.epoch` is their merge id and `g.by ∈ ⋂ members(parent)`. It creates the epoch `M` with `base(M) = ⋂ members(parent)` and `removed(M) = ⋃ removed(parent)`. The intersection applies **the union of all removals**, and drops anyone who was admitted on one side only (they are re-admitted in `M` by the normal admission check).
+**Convergence.** Let all clients have read the same files and let no new `rotate` be written. (a) They compute the same owners, members, epochs and heads (§ 8.2 is a function of the entry set). (b) With several heads `Hs`, every merging client declares `merge(Hs)`, the same id; after it the only head is `merge(Hs)`. (c) Merges of different head sets are themselves heads and (b) applies again; each merge strictly reduces the number of heads among the epochs known at that time, and new heads only appear with new `rotate` entries. (d) Concurrent candidate keys for one epoch are all valid and writers pick the lowest `key-id`.
 
-Because epoch ids are hashes of their causes, the epochs form a DAG and rules 1–5 are monotone: accepting more entries never invalidates an accepted one.
-
-### 8.3 Late removals by a removed member, and seniority
-
-A removed member who still has write access to the folder can append entries at an epoch where it was still a member. Rule 4 already keeps its late `admit` entries out of the new epoch (they are not within `seen`). Its late `remove` entries would create sibling epochs; they are **voided** as follows.
-
-**Seniority.** `depth(creator) = 0`; `depth(m) = 1 + min depth(author)` over the accepted `admit` entries of `m` (any epoch). Member `a` is *senior* to `b` iff `(depth(a), a) < (depth(b), b)` (depth first, then the member ids as strings). Seniority cannot be changed by the member itself after it joined.
-
-For two `remove` entries `e` and `r` (different entries): `r` **cuts** `e` iff
-
-- `r.member = e.by` (r removes the author of e), and
-- `e` is not within `r.seen` (the author of r had not seen e), and
-- not (`e.member = r.by` and `e.by` is senior to `r.by`).
-
-The last condition is the **mutual removal** case (A removes B while B removes A): the two entries cannot be told apart from a retaliation written afterwards, and the declarations (`seen`, `cutoff`) of the two sides cannot both be trusted, so exactly one side must win and it must not be choosable by the loser: **the senior member's removal stands and the junior's is void**.
-
-```
-valid = ∅, void = ∅
-repeat
-  for every undecided remove entry e:
-    C = { r not in void : r cuts e }
-    if C = ∅              → e becomes valid
-    else if C ∩ valid ≠ ∅ → e becomes void
-  if nothing changed and some entries are undecided:
-    the undecided entry whose author is most senior becomes valid
-    (same author: lowest device id, then lowest seq)
-until every entry is decided
-```
-
-An epoch is **ignored** iff it was created by a void entry or has an ignored parent. Ignored epochs never become current, lines written at them are not accepted (§ 9.3), and the `cutoff` of a void entry is not applied.
-
-Consequences, all deliberate:
-
-- a removed member cannot remove third parties afterwards, and cannot undo or answer the removal by a senior;
-- a **concurrent** removal of a third party by a member who is being removed at the same time is void too (it is indistinguishable from a late one); the remaining members redo it if they want it;
-- a senior member can always answer a junior's removal with a removal that wins. In particular **the creator cannot be removed against its will by protocol alone**; removing a senior relies on the provider-side `unshare`;
-- the "nothing changed" branch only fires for a ring of three or more members each removing the next one concurrently.
-
-### 8.4 Current epoch and merge rule
-
-- The **heads** are the non-ignored epochs that are not a parent of another non-ignored epoch.
-- One head: it is the **current epoch**. `active members = members(current)`.
-- Several heads (concurrent removals): there is no current epoch until a merge epoch exists. **Any client that is in `⋂ members(heads)` and observes several heads, before it writes anything else, appends a `merge` entry whose parents are all the heads it sees**, then publishes a candidate key for the merge epoch (§ 7).
-
-**Convergence.** Let all clients have read the same set of files and let no new `remove` entry be written. (a) They compute the same epochs, member sets, void set and heads, because § 8.2–8.3 are a function of the set of entries. (b) If there are several heads `Hs`, every client that merges declares `merge(Hs)`, the same epoch id; after it, `Hs` are parents and the only head is `merge(Hs)`, so no further merge happens. (c) If clients merged different head sets because they had seen different entries, each such merge is a head and (b) applies again; every merge strictly reduces the number of heads among the epochs known at that time, and new heads only appear with new `remove` entries, so the process terminates. (d) Concurrent candidate keys for the same epoch are all valid and writers pick the lowest `key-id` (§ 7), so key material converges without another epoch.
+*Why a merge epoch and not "lowest epoch id wins":* picking one sibling would silently discard the other rotation, which may be the one that excluded a member (the winning key could have been wrapped for that member by the device that had not seen the removal); the owner would have to notice and rotate again, and that second rotation can collide in the same way. The merge id depends only on its parents, so concurrent merges coincide and the process ends, and the merge key is wrapped for the members as computed by § 8.2, which already reflects every removal.
 
 ### 8.5 Admission (checked by the admitting member)
 
-For a `members/<id>.json` whose member is not in `members(current)` and not in `removed(current)`: valid signature; an account declared for the list's provider; the file's `modifiedBy.accountId` = the declared `account_id` (and `modifiedBy.email`, when provided, = the declared email, case-insensitive); an accepted `invite` entry for that provider and email whose author is in `members(current)`. The admitting member then writes the key files (§ 7), then an `admit` entry at the current epoch.
+For a `members/<id>.json` whose member is neither a member nor gone: valid signature; an account declared for the list's provider; the file's `modifiedBy.accountId` = the declared `account_id` (and `modifiedBy.email`, when provided, = the declared email, case-insensitive); an `invite` entry for that provider and email whose author is a current member. The admitting member then writes the key files (§ 7), then an `admit` entry.
 
-### 8.6 Removal (performed by the removing member)
+### 8.6 Ownership transfer
 
-After merging if needed (§ 8.4): provider `unshare`; append the `remove` entry with `seen` and `cutoff`; publish a key for the new epoch to `base(new epoch)`; regenerate the ntfy topic.
+The owner appends a `transfer` entry naming a current member, with `gen` = its generation. Two transfers of the same generation (two devices of the owner) are resolved by the lowest line hash (§ 8.2); the owner is trusted for this choice. A list whose owner is gone without transferring cannot remove members or rotate any more (accepted limit).
 
 ## 9. `log/<device-id>.jsonl`
 
@@ -225,7 +220,7 @@ Checkpoint line — exactly these fields, nothing encrypted:
 {"heads":{"log":{"<device-id>":[12,"<hex>"]},"membership":{"<device-id>":[3,"<hex>"]}},"prev":"<hex 64>","seq":2,"sig":"<b64>","t":"cp","ts":"…","v":2}
 ```
 
-`heads` are the heads of every `log/` and `membership/` file the device has accepted, its own files included (its own `log/` head is the line before the checkpoint). A device **must** write a checkpoint before its next operation line whenever the `membership` heads it has accepted differ from those of its last checkpoint, and **should** write one from time to time otherwise (the implementations do so every 16 operation lines when any head changed, and on request).
+`heads` are the heads of every `log/` and `membership/` file the device has accepted, its own files included (its own `log/` head is the line before the checkpoint). Checkpoints have one purpose: **making truncation and divergence provable** to clients that never saw the missing lines (§ 10.2). They play no part in accepting lines. A device should write one from time to time (the implementations do so every 16 operation lines when any head changed, and on request).
 
 ### 9.2 Chain validation (in order)
 
@@ -238,16 +233,18 @@ At the first failure, **the line and the whole rest of the file are ignored** an
 
 ### 9.3 Acceptance of chain-valid lines
 
-Let `d` be the device, `y` its owner. Lines are examined in order:
+Let `d` be the device, `y` its owner (the member whose document lists `d`). `y` must be admitted (§ 8.2); otherwise the file waits. Lines are examined in order:
 
-1. **Removal cutoff.** If `y` is removed by at least one non-void `remove` entry, let `c = max` over those entries of `cutoff[d][0]` (missing `d` counts as 0). A line with `seq > c` and every line after it are rejected, **whatever epoch they claim** (issue `beyond removal cutoff`). The maximum is used so that every line some remover had already accepted stays accepted by everyone.
-2. A checkpoint line that passes 1 is accepted and becomes the device's *view* for the lines that follow.
-3. An operation line `L` is **accepted** iff
-   - `L.epoch` is a non-ignored epoch and `y ∈ members(L.epoch)` (otherwise the line waits: the membership it depends on may not have been read yet), and
-   - **the author had not seen that epoch superseded**: no non-void accepted `remove` entry with `epoch = L.epoch`, and no accepted `merge` entry having `L.epoch` among its parents, is within the `membership` heads of the last checkpoint that precedes `L` in the file (same *within* test as § 8.2; with no checkpoint nothing is within). Otherwise the line alone is rejected (issue `stale epoch`), and
-   - the key `L.kid` of `L.epoch` is held and decryption succeeds (a missing key makes the line and the rest wait; a decryption or Yjs failure is an issue and stops the file).
+1. **Rotation cutoff.** If `y` appears in the `cutoff` of at least one valid `rotate` entry, let `c = max` over those entries of `cutoff[y][d][0]` (missing `d` counts as 0). A line with `seq > c` and every line after it are rejected, **whatever epoch they claim** (issue `beyond rotation cutoff`). The maximum is used so that a line an earlier rotation had kept stays accepted.
+2. A checkpoint line that passes 1 is accepted (it is only used by § 10.2).
+3. An operation line that passes 1 is **accepted** iff its `epoch` exists, `y ∉ excluded(epoch)`, the key `kid` of that epoch is held, and decryption succeeds. An unknown epoch or a missing key makes the line and the rest of the file wait; a decryption or Yjs failure is an issue and stops the file.
 
-So a remaining member's line at an old epoch is accepted when it was written before its author saw the removal, even if it reaches the folder later, and is rejected once the author's own checkpoint shows it had seen the removal. An honest device never writes such a line: it switches to the new epoch, and the mandatory checkpoint of § 9.1 makes its view verifiable. Rules 1–3 can reject a line that was accepted before the removal was read; implementations then rebuild the `Y.Doc` from the accepted lines.
+There is deliberately no other rule:
+
+- lines of a **current member at an old epoch** are accepted (a device that has not seen a rotation yet; rejecting them would not un-leak anything). Writers must use the newest epoch they know;
+- lines of a **member removed without rotation** are accepted without limit (§ 8.3).
+
+Rule 1 can reject a line a client had already applied before it read the rotation; implementations then rebuild the `Y.Doc` from the accepted lines.
 
 ## 10. Kernel state
 
@@ -302,11 +299,11 @@ A minimal second domain that exists only in the test suites to prove the kernel 
 | Path | Content |
 |---|---|
 | `v1/` | the frozen version-1 vectors, byte-identical to their original publication; read by the v1 readers of both implementations |
-| `v2/primitives.json` | epoch ids, key id, tagged hashes, an operation line, a checkpoint line, the four membership entries, a manifest, a key envelope — produced by TS, rebuilt **byte for byte** by Python (signature and decryption only where a random nonce or age is involved) |
-| `v2/lists/ts-written/`, `v2/lists/py-written/` | complete `tasks` lists including two concurrent removals, the merge epoch, a removed member's post-cutoff lines and a stale-epoch line; each is read by both implementations with the same state, epoch, members and issues |
+| `v2/primitives.json` | epoch ids, key id, tagged hashes, an operation line, a checkpoint line, one membership entry of each kind, a manifest, a key envelope — produced by TS, rebuilt **byte for byte** by Python (signature and decryption only where a random nonce or age is involved) |
+| `v2/lists/ts-written/`, `v2/lists/py-written/` | complete `tasks` lists including a removal without rotation, an ownership transfer, a leave, two concurrent rotations by two devices of the owner and their merge epoch, a line beyond a rotation cutoff and a `remove` signed by a non-owner; each is read by both implementations with the same state, epoch, owner, members and issues |
 | `v2/lists/tampered/` | `ts-written` with one log line altered |
 | `v2/lists/kv-ts-written/`, `v2/lists/kv-py-written/` | `kvnotes` lists (second domain) |
-| `*/lists/*.expected.json` (v2), `*.expected-state.json` (v1) | expected state, current epoch, active members and issues |
+| `*/lists/*.expected.json` (v2), `*.expected-state.json` (v1) | expected state, current epoch, owner, members and issues |
 | `*/lists/*.secrets.json` | **test** identities of the readers — never reuse |
 
 The `.meta/` directory inside each frozen list is not part of the format (simulated ACL and `modifiedBy` of the local-directory test adapter).
@@ -315,19 +312,19 @@ Regenerating v2 vectors (only when the format changes, bumping `v`): `pnpm --fil
 
 ## 13. Decisions
 
-Decisions 1–16 of version 1 are in [FORMAT-v1.md § 13](FORMAT-v1.md); those that still apply unchanged: domain separation of signatures (1), AAD of line encryption (2), genesis bound to list and device (3), signed key envelope (4), signed `list.json` with `app` (5), X25519-only recipients (9), no re-admission (10), BIP39 recovery phrase (12), KEK and `identity.enc` (13, 14, identity strings stay `strandbox/v1/...`), kernel/domain split (15).
+Decisions 1–16 of version 1 are in [FORMAT-v1.md § 13](FORMAT-v1.md); those that still apply unchanged: domain separation of signatures (1), AAD of line encryption (2), genesis bound to list and device (3), signed key envelope (4), signed `list.json` with `app` (5), X25519-only recipients (9), no re-admission of a gone member (10), BIP39 recovery phrase (12), KEK and `identity.enc` (13, 14, identity strings stay `strandbox/v1/...`), kernel/domain split (15).
 
 | # | Topic | v2 decision | Reason |
 |---|---|---|---|
 | 17 | Shape of a list | still **one shared folder**. Per-member folders, and MLS over a relay for large groups, are possible later format versions | see proposal 0001 |
-| 18 | Epoch identity | content hash of the epoch's cause instead of an integer (§ 8.1) | concurrent removals can no longer claim the same epoch number |
-| 19 | Key files | `keys/<epoch-id>/<key-id>/<member-id>.age`, create-only, several keys per epoch, lowest `key-id` for writing (§ 7) | no path is written with two different contents; concurrent key publication converges without coordination |
-| 20 | Concurrent removals | sibling epochs, then a merge epoch whose id depends only on its parents; member set = intersection of the parents' members = union of removals (§ 8.2, § 8.4) | deterministic, coordination-free, convergence argument in § 8.4 |
-| 21 | Membership per epoch | `members(E)` is computed along the epoch DAG; a `remove` entry commits to the membership heads it saw (`seen`) | a removed member's late `admit` cannot leak into later epochs |
-| 22 | Late removals by a removed member; mutual removal | late removals are void; in a mutual removal the senior member wins (§ 8.3). This replaces the v1 rule "both removals apply" | bounds what a removed member with leftover write access can do. "Both apply" was unsafe: the retaliating side chooses its own `seen`/`cutoff`, and could use them to drop every other member or every line of its remover. A non-grindable order is needed; seniority gives one, at the price of a soft hierarchy (the creator cannot be removed by protocol alone). An explicit owner role remains an open question |
-| 23 | Removal cutoff for `log/` | per-device `[seq, hash]` in the `remove` entry; maximum over concurrent removals (§ 9.3) | a removed member cannot add lines at any epoch; using the maximum never un-accepts a line a remover had accepted |
-| 24 | Old-epoch lines of remaining members | accepted unless the author's own checkpoint shows it had seen the epoch superseded (§ 9.3) | "had not seen the removal" becomes verifiable; a member that hides its view is not prevented from writing at an old epoch (it is a trusted member, and the key it uses is known to the removed member — see proposal) |
-| 25 | Truncation and deletion | detected (local copy, checkpoints), not prevented; owner repairs automatically; others restore only explicitly and only prefix-extending (§ 10) | a shared folder cannot enforce per-file write rights; see § 10.3 for why non-owner repair is not automatic |
+| 18 | Owner role | exactly one owner (the creator, then by `transfer`); only the owner removes others, rotates and transfers; anyone may leave; a non-owner's `remove`/`rotate`/`transfer` is ignored and reported (§ 8.1–8.2) | matches what users expect from a shared folder, and removes every conflict between removers (no mutual removals, no seniority) |
+| 19 | Default removal | `remove` = unshare + signed entry, **no key rotation, no cutoff on log lines** (§ 8.3) | cheap and predictable; later confidentiality against the removed member rests on the provider's share permissions, which is stated as an accepted trade-off |
+| 20 | Key rotation | explicit owner action (`rotate`, or "remove and rotate"); creates a content-addressed epoch and carries the cutoff for every gone member (§ 8.4, § 9.3) | the only operation that cryptographically cuts a member off |
+| 21 | Epoch identity and key files | epoch id = hash of its cause; `keys/<epoch-id>/<key-id>/<member-id>.age`, create-only, several keys per epoch, lowest `key-id` for writing (§ 7) | no path is written with two different contents; concurrent key publication converges without coordination |
+| 22 | Concurrent rotations (two devices of the owner) | sibling epochs, then a merge epoch whose id depends only on its parents, declared by any member (§ 8.4) | provably converges; "lowest id wins" was rejected because it can discard the rotation that excluded someone |
+| 23 | Membership entries of a gone member | `remove` / `leave` / `transfer` carry `seen`; later entries of that member do not count (§ 8.2) | without it a removed member's late `admit` would either count (a puppet would receive the next rotated key) or all its past admits would be undone. This is the one limit kept on default removal; it concerns membership entries only, not log lines |
+| 24 | Old-epoch lines | accepted (§ 9.3) | rejecting them does not un-leak anything; the earlier checkpoint-based "stale epoch" rule was removed |
+| 25 | Truncation and deletion | detected (local copy, checkpoints), not prevented; owner of the file repairs automatically; others restore only explicitly and only prefix-extending (§ 10) | a shared folder cannot enforce per-file write rights; see § 10.3 for why non-owner repair is not automatic |
 | 26 | History for new members | a new member receives every key of every epoch (§ 7) | kept from v1 (decision 7) **pending snapshots**: without them a new member cannot rebuild the document; consequence: it reads the whole history, deleted content included |
-| 27 | Member documents | unchanged from v1 | not affected by the three issues; rolling a member document back to an older signed version is not detected yet (open) |
+| 27 | Member documents | unchanged from v1 | rolling a member document back to an older signed version is not detected yet (open) |
 | 28 | v1 lists | read-only: opened by the v1 reader, never written, no in-place upgrade | keeps old vectors readable at the cost of a frozen copy of the v1 reader |
