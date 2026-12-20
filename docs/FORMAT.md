@@ -1,6 +1,6 @@
 # Strandbox file format — version 2
 
-> This document is **authoritative** for the file format. Version 1 is frozen and described in [FORMAT-v1.md](FORMAT-v1.md); clients can still read v1 lists but only write v2. The original design spec is [SPEC.md](SPEC.md) (historical). Decisions and divergences are listed in § 13; the motivation for v2 is in [proposals/0001-membership-hardening.md](proposals/0001-membership-hardening.md).
+> This document is **authoritative** for the file format. Version 1 is frozen and described in [FORMAT-v1.md](FORMAT-v1.md); clients can still read v1 lists but only write v2. The original design spec is [SPEC.md](SPEC.md) (historical). Decisions and divergences are listed in § 13; the motivation for v2 is in [proposals/0001-membership-hardening.md](proposals/0001-membership-hardening.md); storage capabilities and synced folders in [0002](proposals/0002-synced-folder-storage.md); Google Drive in [0003](proposals/0003-google-drive.md).
 > The two implementations (TypeScript `packages/*`, Python `python/`) are locked together by the vectors in `test-vectors/` (§ 12).
 
 Strandbox has two layers:
@@ -52,7 +52,7 @@ Strandbox has two layers:
   snapshots/<device-id>.json                (not implemented)
 ```
 
-**Write discipline.** Write-once files are written with the storage adapter's **create-only** mode (the write fails if the path exists; Dropbox `mode: add` without autorename, Drive create with a precondition) and are never overwritten. If a create-only write of a key file fails because the path exists, the writer treats it as done: the path is derived from the key itself, so the file can only hold the same key. Append-only files are rewritten by their owner with the provider's revision check (`ifRev`), always as a byte extension of the previous content, except for repair (§ 10.3).
+**Write discipline.** Write-once files are written with the storage adapter's **create-only** mode (the write fails if the path exists; Dropbox `mode: add` without autorename; Google Drive has no such mode and the adapter emulates it, see § 10.4 and proposal 0003) and are never overwritten. If a create-only write of a key file fails because the path exists, the writer treats it as done: the path is derived from the key itself, so the file can only hold the same key. Append-only files are rewritten by their owner with the provider's revision check (`ifRev`), always as a byte extension of the previous content, except for repair (§ 10.3).
 
 No path is ever written by two clients with different meaningful content; that is what removes the v1 conflict on `keys/<epoch>/<member-id>.age`.
 
@@ -116,7 +116,7 @@ Acceptance: `list_id`, `epoch`, `kid`, `member` match the list and the path; `ki
 
 ### 8.1 Roles and entries
 
-A list has exactly **one owner**: its creator at first, then whoever ownership was transferred to. The intent is that the protocol owner is also the owner of the shared folder at the provider (mapping of a protocol transfer to a Dropbox/Drive ownership transfer: **to verify**, not specified here).
+A list has exactly **one owner**: its creator at first, then whoever ownership was transferred to. The intent is that the protocol owner is also the owner of the shared folder at the provider. The provider-side transfer is a separate client action that never changes the protocol rules: on Google Drive the client offers the folder's ownership (`pendingOwner`) after a `transfer` entry and the new owner accepts it ([proposal 0003](proposals/0003-google-drive.md) § 8); Dropbox: to verify.
 
 | Action | Who |
 |---|---|
@@ -296,6 +296,8 @@ A storage adapter declares what the storage guarantees; the kernel chooses its r
 - a non-format file located in a format directory and named `<stem><anything><extension>`, where `<stem>` and `<extension>` are those of a format file of that directory (`list` + `.json`, a member id + `.json` or `.age`, a device id + `.jsonl`) — a conflict copy such as `d_… (conflicted copy).jsonl` or `<member-id> (1).json` — is reported as the sync issue `conflict copy` (with its path) and otherwise ignored;
 - a file shorter than the local copy is reported as `file truncated` (§ 10.2) even though it may only be late; the client keeps serving its copy, and the issue disappears when the file is complete.
 
+**Storage whose names are not unique in a directory** (Google Drive, proposal 0003): every reader resolves duplicates the same way. Directories with the same name are one directory (union of their children). Among files with the same name in a directory, the **canonical** one is the earliest by creation time, then the smallest file id; it is the only one read or updated, and every other copy is reported as `conflict copy` (path `<path> (duplicate <file id>)`) and ignored. Such a storage has `create_only` false; an adapter that emulates create-only by "create, then list again, and withdraw if not canonical" gives the same outcome as a refused create.
+
 ### 10.5 Fingerprint
 
 `fingerprint(member)` = six words of the BIP39 English list encoding the first 66 bits of `SHA-256(UTF8("strandbox/v1/fingerprint\n" + ed25519_pub (b64) + "\n" + age_recipient))`. It identifies a member's identity keys, is the same in every list, and is compared ignoring case and surrounding whitespace.
@@ -359,3 +361,7 @@ Decisions 1–16 of version 1 are in [FORMAT-v1.md § 13](FORMAT-v1.md); those t
 | 30 | Admission without attestation | fingerprint supplied by the admitting member, never automatic (§ 8.5) | without attestation an invite alone would let anyone who can write to the folder obtain the keys |
 | 31 | Trailing partial line | not read, not an issue (§ 9.2) — replaces the `incomplete last line` issue | half-written and half-synced files are normal on a synced folder; real truncation is covered by § 10.2 |
 | 32 | `age_recipient` validation | exact X25519 recipient pattern (§ 3) instead of "starts with `age1` and not `age1pq`" | the old rule rejected about one valid X25519 recipient in 1024 (those whose first two data characters are `pq`); the v1 reader is frozen and keeps the old rule |
+| 33 | Google Drive capabilities | `attestation` false until verified (configurable), `access_list` true, `create_only` false; create-only emulated with pre-generated ids and read-after-write; `rev` = content MD5 (proposal 0003) | Drive documents neither create-only, nor `If-Match`, nor the visibility of `lastModifyingUser` to other users |
+| 34 | Duplicate names | duplicate directories are merged; the canonical file is the earliest created, then the smallest id; other copies are `conflict copy` (§ 10.4) | deterministic for every reader; a winning duplicate is no worse than an in-place overwrite, which any collaborator can already do |
+| 35 | Provider ownership | a protocol `transfer` is followed by an optional provider transfer (Drive: `pendingOwner`, then `transferOwnership`); the protocol owner stays authoritative either way (§ 8.1) | keeps the kernel rule independent of a provider step that needs the other person's consent |
+| 36 | Change detection on Drive | polling `changes.list` (about every 5 s while visible), no `changes.watch` | `changes.watch` needs a webhook, i.e. a backend |
