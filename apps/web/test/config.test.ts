@@ -9,7 +9,11 @@ describe("web config", () => {
     for (const h of ["strandbox.pages.dev", "strandbox.workers.dev", "127.0.0.1", "evilstrandbox.app", "strandbox.app.evil.com"])
       expect(() => rpIdFor(h)).toThrow(/only work on strandbox.app or localhost/);
   });
-  it("reads the Google config with the full Drive scope by default, overridable", () => {
+  it("asks for drive.file and drive.appdata by default, never the restricted drive scope (proposal 0008)", () => {
+    expect(DEFAULT_SCOPES).toEqual(["https://www.googleapis.com/auth/drive.file", "https://www.googleapis.com/auth/drive.appdata"]);
+    expect(DEFAULT_SCOPES).not.toContain("https://www.googleapis.com/auth/drive");
+  });
+  it("reads the Google config with the default scopes, overridable", () => {
     const c = readConfig({ VITE_GOOGLE_CLIENT_ID: "cid", VITE_GOOGLE_APP_ID: "83519627408" });
     expect(c).toEqual({
       clientId: "cid",

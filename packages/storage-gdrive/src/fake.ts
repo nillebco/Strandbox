@@ -2,6 +2,7 @@
  * In-memory fake of the subset of Drive REST v3 used by GDriveAdapter, exposed as a fetch function. Test-only.
  * It reproduces what matters for the adapter: names not unique in a folder, no create-only, no If-Match,
  * creator-owned files, access inherited from folder permissions, lastModifyingUser, md5Checksum, changes.list.
+ * Accounts can be narrowed to the `drive.file` scope (`useFileScope`, docs/proposals/0008-drive-file-scope.md).
  * Hooks let tests inject rate limits and concurrent writers. `dump()` / `FakeDrive.load()` use the JSON format of the
  * Python port (python/tests/fake_gdrive.py), so a TypeScript and a Python client can work on the same state in turn.
  */
@@ -69,6 +70,31 @@ export class FakeDrive {
   before?: (r: FakeRequest) => FakeResponse | undefined;
   /** Called after a successful file creation (lets a test add a concurrent duplicate). */
   afterCreate?: (f: FakeFile) => void;
+  /**
+   * Accounts whose token only has `drive.file`, with the items picked in the Picker. Not part of `dump()`: it models
+   * the token, not the Drive state. What it reproduces (proposal 0008):
+   * - an item is reachable when it, or one of its ancestors, was picked or created by the account (V6/V6b verified on
+   *   real Drive for picked folders; V6c, children written by others in a folder the app created, is assumed);
+   * - `changes.list` only reports the account's own files and the picked items (V6d, the pessimistic assumption).
+   */
+  private readonly fileScope = new Map<string, Set<string>>();
+
+  /** Narrows an account's token to `drive.file`: from now on it reaches only what it created or picked. */
+  useFileScope(a: FakeAccount): void {
+    if (!this.fileScope.has(a.permissionId)) this.fileScope.set(a.permissionId, new Set());
+  }
+  /** What the Google Picker does when the user picks an item: grants the app access to it (drive.file). */
+  grant(a: FakeAccount, fileId: string): void {
+    this.fileScope.get(a.permissionId)?.add(fileId);
+  }
+  /** The token's scope lets it reach this item (always true for a full-`drive` token). */
+  private reach(a: FakeAccount, f: FakeFile | undefined): boolean {
+    const picked = this.fileScope.get(a.permissionId);
+    if (!picked) return true;
+    for (let cur = f, depth = 0; cur && depth < 50; cur = this.files.get(cur.parents[0] ?? ""), depth++)
+      if (picked.has(cur.id) || cur.owner === a.permissionId) return true;
+    return false;
+  }
 
   /** The whole state as JSON (shared format with python/tests/fake_gdrive.py). */
   dump(): FakeDriveDump {
@@ -120,6 +146,7 @@ export class FakeDrive {
 
   private role(a: FakeAccount, f: FakeFile | undefined, depth = 0): "owner" | "writer" | "reader" | null {
     if (!f || depth > 50) return null;
+    if (depth === 0 && !this.reach(a, f)) return null;
     if (f.owner === a.permissionId) return "owner";
     const p = f.perms.find((x) => x.id === a.permissionId);
     if (p) return p.role;
@@ -438,8 +465,20 @@ export class FakeDrive {
           const f = this.files.get(c.fileId);
           const seen = f && !f.appData && this.role(a, f) !== null;
           return seen ? { fileId: c.fileId, removed: false, file: { parents: f.parents } } : { fileId: c.fileId, removed: true };
+        })
+        .filter((c) => {
+          // drive.file: only the account's own files and the picked items are reported (V6d, pessimistic)
+          const picked = this.fileScope.get(a.permissionId);
+          if (!picked) return true;
+          const f = this.files.get(c.fileId);
+          return !!f && (f.owner === a.permissionId || picked.has(f.id));
         });
       return json(200, { changes: visible, newStartPageToken: String(this.changes.length + 1) });
+    }
+    // test hook (not a Drive endpoint): the Google Picker stub of the browser tests reports a pick here
+    if (p === "/__fake/pick" && m === "POST") {
+      this.grant(a, r.query.get("id") ?? "");
+      return json(200, {});
     }
     return err(400, "badRequest", `fake drive: unsupported ${m} ${p}`);
   }

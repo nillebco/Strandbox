@@ -3,7 +3,16 @@
  * writes are applied locally at once (deferred writes) and flushed in the background, network actions go through
  * a serial queue, and Drive's change feed is polled while the page is visible.
  */
-import { type AccountRef, type FolderRef, ListEngine, type Me, type SyncReport, UnsupportedAppError } from "@strandbox/core";
+import {
+  type AccountRef,
+  type FolderRef,
+  ListEngine,
+  type Me,
+  StorageAccessError,
+  StorageNotFoundError,
+  type SyncReport,
+  UnsupportedAppError,
+} from "@strandbox/core";
 import type { GDriveAdapter } from "@strandbox/storage-gdrive";
 import { TASKS_APP } from "@strandbox/tasks";
 import type * as Y from "yjs";
@@ -44,6 +53,21 @@ async function importLegacyStore(folderId: string, to: SealedStore): Promise<voi
 }
 
 export const POLL_MS = 5000;
+/**
+ * Under `drive.file`, whether `changes.list` reports the files other members create in a picked folder is
+ * undocumented (proposal 0008, V6d): without full `drive`, a full sync also runs this often while the page is visible.
+ */
+export const FALLBACK_SYNC_MS = 30_000;
+
+/** A full sync is due regardless of the change feed: the token is narrowed and the last sync is old enough. */
+export function fallbackSyncDue(fullDrive: boolean, lastSync: number | null, now: number): boolean {
+  return !fullDrive && (lastSync === null || now - lastSync >= FALLBACK_SYNC_MS);
+}
+
+/** Drive refuses the list folder itself: under drive.file, a folder this app never created nor was given in the Picker. */
+export function isFolderUnreachable(e: unknown, folderId: string): boolean {
+  return (e instanceof StorageNotFoundError && e.message === `not found: ${folderId}`) || e instanceof StorageAccessError;
+}
 const listPrefix = (folderId: string) => `list/${folderId}/`;
 
 export interface SessionEnv {
@@ -51,6 +75,8 @@ export interface SessionEnv {
   canSync: () => boolean;
   /** The browser believes it is online. */
   online: () => boolean;
+  /** The Google token has the full `drive` scope (default true: no fallback sync). */
+  fullDrive?: () => boolean;
 }
 
 export class ListSession {
@@ -61,6 +87,8 @@ export class ListSession {
   busy = false;
   /** The last network attempt failed for lack of a network. */
   netDown = false;
+  /** Drive refused the list folder (404/403): the user can grant access through the Picker (proposal 0008). */
+  noAccess = false;
   /** Members this client admitted automatically (invited, and Drive attests account and address, FORMAT.md § 8.5). */
   autoAdmitted: { memberId: string; email: string }[] = [];
   private queue: Promise<unknown> = Promise.resolve();
@@ -183,10 +211,10 @@ export class ListSession {
         const r = await fn(this.engine);
         this.error = null;
         this.netDown = false;
+        this.noAccess = false;
         return r;
       } catch (e) {
-        if (isNetworkError(e)) this.netDown = true;
-        else this.error = (e as Error).message;
+        this.failed(e);
         throw e;
       } finally {
         this.busy = false;
@@ -196,6 +224,15 @@ export class ListSession {
     });
     this.queue = p.catch(() => undefined);
     return p;
+  }
+
+  /** Records why a network attempt failed: no network, no access to the folder (shown as a card), or an error. */
+  private failed(e: unknown) {
+    if (isNetworkError(e)) this.netDown = true;
+    else if (isFolderUnreachable(e, this.engine.folder.id)) {
+      this.noAccess = true;
+      this.error = null;
+    } else this.error = (e as Error).message;
   }
 
   async sync(opts: { access?: boolean } = {}): Promise<void> {
@@ -251,6 +288,8 @@ export class ListSession {
     if (this.timer) return;
     const tick = async () => {
       if (document.visibilityState !== "visible" || this.busy) return;
+      // Drive refuses the folder: wait for "Grant access to this list" instead of failing every 5 s
+      if (this.noAccess) return;
       this.flushSoon();
       // never poll without a valid token: renewing it may open a Google popup, which needs a user gesture
       if (!this.env.canSync() || !this.env.online()) return;
@@ -260,11 +299,13 @@ export class ListSession {
           await this.adapter.pollChanges(this.engine.folder);
           this.feedStarted = true;
           await this.sync();
-        } else if (await this.adapter.pollChanges(this.engine.folder)) await this.sync();
+        } else {
+          const changed = await this.adapter.pollChanges(this.engine.folder);
+          if (changed || fallbackSyncDue(this.env.fullDrive?.() ?? true, this.lastSync?.getTime() ?? null, Date.now())) await this.sync();
+        }
         this.netDown = false;
       } catch (e) {
-        if (isNetworkError(e)) this.netDown = true;
-        else this.error = (e as Error).message;
+        this.failed(e);
         this.emit();
       }
     };

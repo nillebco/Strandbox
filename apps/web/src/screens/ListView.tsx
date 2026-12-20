@@ -33,7 +33,16 @@ function useSession(s: ListSession) {
 
 const myFingerprint = (s: ListSession) => fingerprint(s.engine.me.identity.edPub, s.engine.me.identity.ageRecipient).join(" ");
 
-export function ListView({ session, onBack }: { session: ListSession; onBack: () => void }) {
+interface ListViewProps {
+  session: ListSession;
+  onBack: () => void;
+  /** The Google token has no full `drive` scope (proposal 0008). */
+  limitedScope?: boolean;
+  /** Opens the Google Picker on this list's folder and syncs; false when the user did not select it. */
+  onGrant?: (() => Promise<boolean>) | undefined;
+}
+
+export function ListView({ session, onBack, limitedScope = false, onGrant }: ListViewProps) {
   useSession(session);
   const [tab, setTab] = useState<Tab>("tasks");
   let name = "Strandbox list";
@@ -67,6 +76,7 @@ export function ListView({ session, onBack }: { session: ListSession; onBack: ()
           {session.error}
         </p>
       )}
+      {session.noAccess && <GrantAccess session={session} onGrant={onGrant} />}
       {!session.isMember ? (
         <Waiting session={session} />
       ) : (
@@ -91,10 +101,50 @@ export function ListView({ session, onBack }: { session: ListSession; onBack: ()
           </nav>
           {tab === "tasks" && <Tasks session={session} />}
           {tab === "members" && <Members session={session} />}
-          {tab === "sync" && <SyncStatus session={session} />}
+          {tab === "sync" && <SyncStatus session={session} onGrant={limitedScope ? onGrant : undefined} />}
         </>
       )}
     </>
+  );
+}
+
+/** Drive refuses the list folder (proposal 0008): under drive.file, one selection in the Picker gives access back. */
+function GrantAccess({ session, onGrant }: { session: ListSession; onGrant: (() => Promise<boolean>) | undefined }) {
+  const { run, pending, error } = useAction();
+  const [declined, setDeclined] = useState(false);
+  return (
+    <section className="card attention" data-testid="grant-access">
+      <h3 className="section-title">
+        <IconAlert />
+        Google Drive does not give Strandbox this list
+      </h3>
+      <p className="muted">
+        Strandbox only sees the Drive folders it created or that you selected. Select this list's folder once to give it access. If you were
+        removed from the list, or its folder was deleted, this cannot help.
+      </p>
+      {onGrant ? (
+        <Button
+          disabled={!session.canAct}
+          pending={pending !== null}
+          pendingLabel="Waiting for Google Drive…"
+          onClick={() =>
+            void run("grant", async () => {
+              setDeclined(!(await onGrant()));
+            })
+          }
+        >
+          Grant access to this list
+        </Button>
+      ) : (
+        <p className="muted small">The Google Picker is not configured in this build.</p>
+      )}
+      {declined && <p className="hint">The folder was not selected: nothing changed.</p>}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </section>
   );
 }
 
@@ -654,7 +704,7 @@ function Members({ session }: { session: ListSession }) {
   );
 }
 
-function SyncStatus({ session }: { session: ListSession }) {
+function SyncStatus({ session, onGrant }: { session: ListSession; onGrant: (() => Promise<boolean>) | undefined }) {
   const r = session.report;
   const { run, pending } = useAction();
   const notify = useToast();
@@ -690,6 +740,19 @@ function SyncStatus({ session }: { session: ListSession }) {
       <Button className="secondary" disabled={!session.canAct} pending={pending !== null} pendingLabel="Syncing…" onClick={syncNow}>
         Sync now
       </Button>
+      {onGrant && (
+        <p className="muted small">
+          Missing a member's changes? Strandbox only sees the Drive folders you selected or it created.{" "}
+          <button
+            type="button"
+            className="link"
+            disabled={!session.canAct || pending !== null}
+            onClick={() => void run("grant", () => onGrant().then(() => notify("Access checked.")))}
+          >
+            Grant access to this list
+          </button>
+        </p>
+      )}
       <h4>Access without a key</h4>
       {session.access === null ? (
         <p className="muted">Access list unavailable.</p>

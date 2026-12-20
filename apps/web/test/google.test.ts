@@ -249,3 +249,34 @@ describe("Worker without its client secret (proposal 0008)", () => {
     expect(auth.degraded).toBe(true);
   });
 });
+
+describe("granted scopes (proposal 0008)", () => {
+  const FULL = "https://www.googleapis.com/auth/drive";
+  const FILE = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.appdata";
+
+  it("an old refresh token granted full drive keeps working and is recognised; a refresh's scope is kept", async () => {
+    const { auth, saved } = setup(() => ({ status: 200, body: { access_token: "ya29.n", expires_in: 3599, scope: `${FULL} ${FILE}` } }));
+    auth.restore(expired);
+    expect(auth.fullDrive).toBe(false); // unknown until Google says
+    expect(await auth.getAccessToken()).toBe("ya29.n");
+    expect(auth.fullDrive).toBe(true);
+    expect(saved.at(-1)?.scope).toBe(`${FULL} ${FILE}`);
+  });
+
+  it("a drive.file token is not full drive, and the scope survives a restore", async () => {
+    const { auth } = setup(() => ({ status: 200, body: { access_token: "ya29.n", expires_in: 3599, scope: FILE } }));
+    auth.restore(expired);
+    await auth.getAccessToken();
+    expect(auth.fullDrive).toBe(false);
+    const again = setup(() => ({ status: 500, body: {} }));
+    again.auth.restore({ token: "t", expiresAt: Date.now() + 60_000, scope: `${FILE} ${FULL}` });
+    expect(again.auth.fullDrive).toBe(true);
+  });
+
+  it("the token model records the scope Google approved", async () => {
+    const { auth } = setupWithGis(() => ({ status: 200, body: { available: false } }));
+    await auth.signIn("");
+    expect(auth.snapshot()?.scope).toBe(FILE);
+    expect(auth.fullDrive).toBe(false);
+  });
+});

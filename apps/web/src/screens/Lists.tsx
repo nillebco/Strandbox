@@ -15,7 +15,8 @@ interface Props {
   onSignOut: () => void;
   onCreate: (name: string) => Promise<void>;
   onOpen: (folderId: string) => Promise<void>;
-  onPick: () => Promise<string | null>;
+  /** The Google Picker; with `only`, narrowed to that folder id (a pasted link) for a one-click confirmation. */
+  onPick: (only?: string) => Promise<string | null>;
 }
 
 export function Lists({ vault, online, signedIn, email, canPick, onSignIn, onSignOut, onCreate, onOpen, onPick }: Props) {
@@ -166,7 +167,16 @@ export function Lists({ vault, online, signedIn, email, canPick, onSignIn, onSig
             e.preventDefault();
             const id = parseFolderId(link);
             if (!id) setError("Paste a Google Drive folder link or id.");
-            else void guard("link", () => onOpen(id));
+            else
+              void guard("link", async () => {
+                // under drive.file only a folder selected in Google's Picker can be opened (proposal 0008)
+                if (!canPick) return onOpen(id);
+                const picked = await onPick(id);
+                if (picked) return onOpen(picked);
+                throw new Error(
+                  "Nothing opened: select the folder in Google Drive's window to open it. If it did not show there, ask the person who shared it to share it with this Google account.",
+                );
+              });
           }}
         >
           <input
@@ -186,6 +196,7 @@ export function Lists({ vault, online, signedIn, email, canPick, onSignIn, onSig
           </Button>
         </form>
         {needs && <p className="hint">{needs}</p>}
+        {canPick && <p className="hint">Strandbox only sees the Drive folders you select: Google asks you to confirm the folder.</p>}
       </section>
     </>
   );

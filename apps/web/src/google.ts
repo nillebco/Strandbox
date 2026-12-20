@@ -15,11 +15,13 @@
 
 import { b64, randomBytes } from "@strandbox/crypto";
 import { DriveOfflineError } from "@strandbox/storage-gdrive";
-import type { AppConfig } from "./config.js";
+import { type AppConfig, DRIVE_FULL_SCOPE } from "./config.js";
 
 interface TokenResponse {
   access_token?: string;
   expires_in?: number | string;
+  /** "A space-delimited list of scopes that are approved by the user" (GIS reference). */
+  scope?: string;
   error?: string;
   error_description?: string;
 }
@@ -113,6 +115,8 @@ export interface SavedToken {
   expiresAt: number;
   hint?: string;
   refreshToken?: string;
+  /** The scopes Google granted (space-separated), when it said (proposal 0008). */
+  scope?: string;
 }
 
 /** Where Google sends the user back in redirect UX (an authorized redirect URI of the OAuth client). */
@@ -149,6 +153,8 @@ export class GoogleAuth {
   private expiresAt = 0;
   private hint: string | undefined;
   private refreshToken: string | undefined;
+  /** The scopes Google granted, from the last token, exchange or refresh response; null when unknown. */
+  private granted: string | null = null;
   private refreshing: Promise<string> | null = null;
   private mode: "code" | "token" | null;
   /**
@@ -173,6 +179,14 @@ export class GoogleAuth {
   /** Drive is usable without a prompt: a live access token, or a refresh token to get one. */
   get signedIn(): boolean {
     return (this.token !== null && Date.now() < this.expiresAt) || (this.refreshToken !== undefined && !this.workerDown);
+  }
+
+  /**
+   * The granted scopes include the restricted full `drive` scope (a grant from before proposal 0008, or kept by
+   * `include_granted_scopes`). False when unknown: the app then behaves as with `drive.file` only.
+   */
+  get fullDrive(): boolean {
+    return this.granted?.split(/\s+/).includes(DRIVE_FULL_SCOPE) ?? false;
   }
 
   /** Google's token service (the Worker) is unavailable: one-hour tokens, Google may ask again every hour. */
@@ -204,6 +218,7 @@ export class GoogleAuth {
       expiresAt: live ? this.expiresAt : 0,
       ...(this.hint ? { hint: this.hint } : {}),
       ...(this.refreshToken ? { refreshToken: this.refreshToken } : {}),
+      ...(this.granted ? { scope: this.granted } : {}),
     };
   }
   private changed() {
@@ -251,8 +266,10 @@ export class GoogleAuth {
     return this.mode;
   }
 
-  private setAccess(accessToken: string, expiresIn: unknown) {
+  private setAccess(accessToken: string, expiresIn: unknown, scope?: unknown) {
     this.token = accessToken;
+    // a refresh may omit the scope: keep what the grant said
+    if (typeof scope === "string" && scope) this.granted = scope;
     // renew a minute early
     this.expiresAt = Date.now() + (Number(expiresIn ?? 3600) - 60) * 1000;
   }
@@ -340,7 +357,7 @@ export class GoogleAuth {
   }
 
   private async exchange(code: string, redirectUri: string): Promise<void> {
-    const r = await this.api<{ access_token?: string; expires_in?: number; refresh_token?: string }>("token", {
+    const r = await this.api<{ access_token?: string; expires_in?: number; refresh_token?: string; scope?: string }>("token", {
       code,
       redirect_uri: redirectUri,
     });
@@ -355,7 +372,7 @@ export class GoogleAuth {
       throw new Error(`Google sign-in failed (${r.body.error ?? r.status}).`);
     }
     this.mode = "code";
-    this.setAccess(r.body.access_token, r.body.expires_in);
+    this.setAccess(r.body.access_token, r.body.expires_in, r.body.scope);
     // Identity Services' code model always asks for offline access, so a refresh token is expected; keep the old one otherwise
     if (r.body.refresh_token) this.refreshToken = r.body.refresh_token;
     this.changed();
@@ -373,7 +390,7 @@ export class GoogleAuth {
           const client = this.tokenClient;
           client.callback = (r) => {
             if (!r.access_token) return reject(new Error(r.error_description ?? r.error ?? "Google sign-in failed."));
-            this.setAccess(r.access_token, r.expires_in);
+            this.setAccess(r.access_token, r.expires_in, r.scope);
             this.changed();
             resolve();
           };
@@ -393,6 +410,7 @@ export class GoogleAuth {
   /** Reuses what an earlier page load kept: the access token until it expires, and the refresh token. */
   restore(t: SavedToken): boolean {
     if (t.hint) this.hint = t.hint;
+    if (t.scope) this.granted = t.scope;
     if (t.refreshToken) {
       this.refreshToken = t.refreshToken;
       this.mode = "code";
@@ -409,9 +427,11 @@ export class GoogleAuth {
   private refresh(): Promise<string> {
     this.refreshing ??= (async () => {
       try {
-        const r = await this.api<{ access_token?: string; expires_in?: number }>("refresh", { refresh_token: this.refreshToken });
+        const r = await this.api<{ access_token?: string; expires_in?: number; scope?: string }>("refresh", {
+          refresh_token: this.refreshToken,
+        });
         if (r.status === 200 && r.body.access_token) {
-          this.setAccess(r.body.access_token, r.body.expires_in);
+          this.setAccess(r.body.access_token, r.body.expires_in, r.body.scope);
           this.changed();
           return r.body.access_token;
         }
@@ -487,7 +507,11 @@ export async function pickFolder(cfg: AppConfig, token: string): Promise<string 
  * drive.file scope" (https://developers.google.com/workspace/drive/picker/reference/picker.pickerbuilder.setappid).
  * `multiple` turns on MULTISELECT_ENABLED (https://developers.google.com/workspace/drive/picker/reference/picker.feature).
  */
-export async function pickFolders(cfg: AppConfig, token: string, opts: { multiple?: boolean; title?: string } = {}): Promise<string[]> {
+export async function pickFolders(
+  cfg: AppConfig,
+  token: string,
+  opts: { multiple?: boolean; title?: string; fileIds?: string[] } = {},
+): Promise<string[]> {
   await loadScript("https://apis.google.com/js/api.js");
   await new Promise<void>((resolve, reject) =>
     window.gapi?.load("picker", { callback: resolve, onerror: () => reject(new Error("Picker failed to load")) }),
@@ -506,18 +530,26 @@ export async function pickFolders(cfg: AppConfig, token: string, opts: { multipl
       .setOwnedByMe(false)
       .setMimeTypes("application/vnd.google-apps.folder")
       .setQuery(PICKER_QUERY);
-    let b = new p.PickerBuilder()
-      .setTitle(opts.title ?? "Choose a Strandbox list folder")
-      .addView(shared)
-      .addView(mine)
-      .setOAuthToken(token)
-      .setCallback((data: Record<string, unknown>) => {
-        const action = data[p.Response.ACTION];
-        if (action === p.Action.PICKED) {
-          const docs = data[p.Response.DOCUMENTS] as Record<string, string>[];
-          resolve(docs.map((d) => d[p.Document.ID]).filter((x): x is string => typeof x === "string"));
-        } else if (action === p.Action.CANCEL) resolve([]);
-      });
+    // narrowed to known folder ids (a pasted link, a list to grant access to): "Sets the file IDs included in the view
+    // … If you include the file ID of a file that the user doesn't have access to, the file is excluded from the view"
+    // (https://developers.google.com/workspace/drive/picker/reference/picker.docsview.setfileids); it overrides
+    // setParent/setEnableDrives, so neither is set. The user confirms with one click (proposal 0008).
+    const only = opts.fileIds?.length
+      ? new p.DocsView(p.ViewId.FOLDERS)
+          .setIncludeFolders(true)
+          .setSelectFolderEnabled(true)
+          .setMimeTypes("application/vnd.google-apps.folder")
+          .setFileIds(opts.fileIds.join(","))
+      : null;
+    let b = new p.PickerBuilder().setTitle(opts.title ?? "Choose a Strandbox list folder");
+    b = only ? b.addView(only) : b.addView(shared).addView(mine);
+    b = b.setOAuthToken(token).setCallback((data: Record<string, unknown>) => {
+      const action = data[p.Response.ACTION];
+      if (action === p.Action.PICKED) {
+        const docs = data[p.Response.DOCUMENTS] as Record<string, string>[];
+        resolve(docs.map((d) => d[p.Document.ID]).filter((x): x is string => typeof x === "string"));
+      } else if (action === p.Action.CANCEL) resolve([]);
+    });
     if (opts.multiple) b = b.enableFeature(p.Feature.MULTISELECT_ENABLED);
     if (cfg.appId) b = b.setAppId(cfg.appId);
     if (cfg.apiKey) b = b.setDeveloperKey(cfg.apiKey);
