@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Passkey PRF test</title>
+    <meta name="robots" content="noindex" />
+    <link rel="stylesheet" href="/prf-test.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Passkey PRF test</h1>
+      <p>
+        Strandbox unlocks your identity with a secret your passkey computes (the WebAuthn <em>PRF</em> extension). The same passkey must
+        give the same answer on every device. This page asks your passkey for a test answer and shows a short fingerprint of it.
+      </p>
+      <p class="muted">
+        It uses a test value different from the app's, so nothing shown here can unlock anything. Nothing is sent anywhere.
+      </p>
+      <ol>
+        <li>Tap <strong>Test a passkey</strong> and pick your Strandbox passkey (for example in Proton Pass).</li>
+        <li>Do the same on your other device, with the same passkey.</li>
+        <li>Compare the fingerprints. Same credential, different fingerprint: the password manager is not consistent.</li>
+      </ol>
+      <button id="run" type="button">Test a passkey</button>
+      <p id="error" class="error" role="alert"></p>
+      <table>
+        <thead>
+          <tr><th>Time</th><th>Credential</th><th>PRF fingerprint</th><th>Device</th></tr>
+        </thead>
+        <tbody id="results"></tbody>
+      </table>
+      <button id="copy" type="button" class="secondary" hidden>Copy results</button>
+      <p class="muted"><a href="/">Back to Strandbox</a></p>
+    </main>
+    <script src="/prf-test.js" type="module"></script>
+  </body>
+</html>
