@@ -173,3 +173,88 @@ test("two Google accounts share a list: invite, open by link, admission by finge
   await ctxA.close();
   await ctxB.close();
 });
+
+test("offline: the app loads with no network, shows the list from the local store, queues a task and flushes it once back online", async ({
+  browser,
+}) => {
+  const drive = new FakeDrive();
+  drive.addAccount("alice@example.com");
+  drive.addAccount("bob@example.com");
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  await mockGoogle(ctxA, drive, "token-1");
+  await mockGoogle(ctxB, drive, "token-2");
+  const alice = await ctxA.newPage();
+  const bob = await ctxB.newPage();
+  await withAuthenticator(alice, true);
+  await withAuthenticator(bob, true);
+
+  // Alice creates a list with a task and shares it with Bob (admission by fingerprint)
+  await newIdentity(alice);
+  await alice.getByLabel("List name").fill("Cabin");
+  await alice.getByRole("button", { name: "Create" }).click();
+  await alice.getByLabel("New task").fill("Firewood");
+  await alice.getByRole("button", { name: "Add" }).click();
+  await expect(alice.getByTestId("sync-state")).toHaveText("Synced", { timeout: 15_000 });
+  await alice.getByRole("button", { name: "Members" }).click();
+  await alice.getByLabel("Email to invite").fill("bob@example.com");
+  await alice.getByRole("button", { name: "Invite" }).click();
+  await expect(alice.getByText(/Shared with bob@example.com/)).toBeVisible();
+  const folder = [...drive.files.values()].find((f) => f.name === "Strandbox list");
+  if (!folder) throw new Error("no list folder");
+  await newIdentity(bob);
+  await bob.getByLabel("Folder link").fill(`https://drive.google.com/drive/folders/${folder.id}`);
+  await bob.getByRole("button", { name: "Open", exact: true }).click();
+  const words = (await bob.getByTestId("my-fingerprint").textContent())?.trim() ?? "";
+  await alice.getByLabel("Six words of bob@example.com").fill(words);
+  await alice.getByRole("button", { name: "Admit" }).click();
+  await expect(alice.getByText("Admitted.")).toBeVisible({ timeout: 15_000 });
+  await expect(bob.getByRole("button", { name: "Firewood", exact: true })).toBeVisible({ timeout: 15_000 });
+
+  // the service worker controls the page once the shell is cached
+  await alice.evaluate(async () => {
+    await navigator.serviceWorker.ready;
+  });
+
+  // offline: reload, unlock, open the list from the local store
+  await ctxA.setOffline(true);
+  await alice.reload();
+  // the page did load with no network (from the service worker), but Playwright's emulation leaves navigator.onLine
+  // true in the reloaded document until the network state changes again
+  await ctxA.setOffline(false);
+  await ctxA.setOffline(true);
+  expect(await alice.evaluate(() => navigator.onLine)).toBe(false);
+  await alice.getByRole("button", { name: "Unlock with passkey" }).click();
+  await alice.getByRole("button", { name: /Cabin/ }).click();
+  await expect(alice.getByRole("button", { name: "Firewood", exact: true })).toBeVisible();
+  await expect(alice.getByTestId("sync-state")).toHaveText("Offline — 0 changes waiting");
+  await alice.getByLabel("New task").fill("Matches");
+  await alice.getByRole("button", { name: "Add" }).click();
+  await expect(alice.getByRole("button", { name: "Matches", exact: true })).toBeVisible();
+  await expect(alice.getByTestId("sync-state")).toHaveText("Offline — 1 change waiting");
+  await alice.getByRole("button", { name: "Members" }).click();
+  await expect(alice.getByTestId("needs-network")).toContainText("Offline");
+  await expect(alice.getByRole("button", { name: "Invite" })).toBeDisabled();
+  await alice.getByRole("button", { name: "Tasks" }).click();
+  const logBefore = [...drive.files.values()].filter((f) => f.name.endsWith(".jsonl")).map((f) => f.data.length);
+
+  // back online: the Google token did not survive the reload, so the app asks to reconnect, then flushes
+  await ctxA.setOffline(false);
+  await expect(alice.getByTestId("sync-state")).toHaveText("Reconnect Google");
+  await alice.getByRole("button", { name: "Reconnect Google" }).click();
+  await expect(alice.getByTestId("sync-state")).toHaveText("Synced", { timeout: 15_000 });
+  const logAfter = [...drive.files.values()].filter((f) => f.name.endsWith(".jsonl")).map((f) => f.data.length);
+  expect(logAfter.reduce((a, b) => a + b, 0)).toBeGreaterThan(logBefore.reduce((a, b) => a + b, 0));
+  for (const f of drive.files.values()) expect(new TextDecoder().decode(f.data)).not.toMatch(/Matches|Firewood|Cabin/);
+  await expect(bob.getByRole("button", { name: "Matches", exact: true })).toBeVisible({ timeout: 15_000 });
+  // the service worker cache holds the app shell only, never a Google response
+  const cached = await alice.evaluate(async () => {
+    const out: string[] = [];
+    for (const k of await caches.keys()) for (const r of await (await caches.open(k)).keys()) out.push(r.url);
+    return out;
+  });
+  expect(cached.length).toBeGreaterThan(2);
+  for (const u of cached) expect(new URL(u).origin).toBe("http://localhost:4173");
+  await ctxA.close();
+  await ctxB.close();
+});
