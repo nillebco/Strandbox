@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { parseFolderId } from "../config.js";
+import { Button, ProgressBar, Spinner } from "../feedback.js";
 import type { Vault } from "../sealed.js";
 import { type KnownList, knownLists } from "../session.js";
+import { Avatar, EmptyArt, IconChevron, IconFolder, IconLink, IconPlus } from "../ui.js";
 
 interface Props {
   vault: Vault | null;
@@ -43,52 +45,81 @@ export function Lists({ vault, online, signedIn, email, canPick, onSignIn, onSig
 
   return (
     <>
+      <div className="page-progress">
+        <ProgressBar active={busy !== null} label="Working" />
+      </div>
+      <div className="page-head">
+        <h2>Your lists</h2>
+        {signedIn && (
+          <span className="account">
+            {email && <Avatar label={email} size="sm" />}
+            <span className="email">{email}</span>
+            <button type="button" className="link" onClick={onSignOut}>
+              sign out
+            </button>
+          </span>
+        )}
+      </div>
       {!signedIn && (
-        <section className="card">
-          <h2>Connect Google Drive</h2>
-          <p>Lists are folders in your Google Drive. Strandbox only ever stores encrypted files there.</p>
-          {!online && <p className="muted small">You are offline: lists already on this device still open.</p>}
-          <button type="button" disabled={busy !== null || !online} onClick={() => guard("signin", onSignIn)}>
-            Sign in with Google
-          </button>
+        <section className="card connect">
+          <span className="tile">
+            <IconFolder size={24} />
+          </span>
+          <div className="grow">
+            <h3>Connect Google Drive</h3>
+            <p className="muted">Lists are folders in your Google Drive. Strandbox only ever stores encrypted files there.</p>
+            {!online && <p className="muted small">You are offline: lists already on this device still open.</p>}
+            <Button
+              disabled={busy !== null || !online}
+              pending={busy === "signin"}
+              pendingLabel="Signing in…"
+              onClick={() => guard("signin", onSignIn)}
+            >
+              Sign in with Google
+            </Button>
+          </div>
         </section>
       )}
-      <section className="card">
-        <div className="row spread">
-          <h2>Your lists</h2>
-          {signedIn && (
-            <span className="muted small">
-              {email}{" "}
-              <button type="button" className="link" onClick={onSignOut}>
-                sign out
-              </button>
-            </span>
-          )}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+      {lists.length === 0 ? (
+        <div className="card empty">
+          <EmptyArt />
+          <strong>No lists yet</strong>
+          <p>No list on this device yet. Create one below, or open a list someone shared with you.</p>
         </div>
-        {error && (
-          <p className="error" role="alert">
-            {error}
-          </p>
-        )}
-        {lists.length === 0 ? (
-          <p className="muted">No list on this device yet.</p>
-        ) : (
-          <ul className="lists">
-            {lists.map((l) => (
-              <li key={l.folderId}>
-                <button type="button" className="item" disabled={busy !== null} onClick={() => guard(l.folderId, () => onOpen(l.folderId))}>
+      ) : (
+        <ul className="lists">
+          {lists.map((l) => (
+            <li key={l.folderId}>
+              <button type="button" className="item" disabled={busy !== null} onClick={() => guard(l.folderId, () => onOpen(l.folderId))}>
+                <Avatar label={l.name} size="lg" />
+                <span className="name">
                   {l.name}
-                  {busy === l.folderId && <span className="muted"> opening…</span>}
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-      <section className="card">
-        <h3>New list</h3>
+                  <span className="meta">End-to-end encrypted · Google Drive</span>
+                </span>
+                {busy === l.folderId ? (
+                  <span className="opening">
+                    <Spinner /> Opening…
+                  </span>
+                ) : (
+                  <IconChevron className="ic go" />
+                )}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <section className="card new-list">
+        <h3 className="section-title">
+          <IconPlus />
+          New list
+        </h3>
         <form
-          className="row"
+          className="field"
           onSubmit={(e) => {
             e.preventDefault();
             const n = name.trim();
@@ -96,24 +127,28 @@ export function Lists({ vault, online, signedIn, email, canPick, onSignIn, onSig
           }}
         >
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Groceries" aria-label="List name" maxLength={200} />
-          <button type="submit" disabled={busy !== null || !name.trim() || !drive}>
-            {busy === "create" ? "Creating…" : "Create"}
-          </button>
+          <Button type="submit" disabled={busy !== null || !name.trim() || !drive} pending={busy === "create"} pendingLabel="Creating…">
+            Create
+          </Button>
         </form>
-        {needs && <p className="muted small">{needs}</p>}
-        <p className="muted small">
+        {needs && <p className="hint">{needs}</p>}
+        <p className="hint">
           {
             "Creates a folder named “Strandbox – <list name>” in your Drive. Google and the people you share it with can see that folder name; the tasks stay encrypted."
           }
         </p>
       </section>
       <section className="card">
-        <h3>Open a shared list</h3>
+        <h3 className="section-title">
+          <IconLink />
+          Open a shared list
+        </h3>
         {canPick && (
-          <button
-            type="button"
-            className="secondary"
+          <Button
+            className="secondary block"
             disabled={busy !== null || !drive}
+            pending={busy === "pick"}
+            pendingLabel="Opening Google Drive…"
             onClick={() =>
               guard("pick", async () => {
                 const id = await onPick();
@@ -121,11 +156,12 @@ export function Lists({ vault, online, signedIn, email, canPick, onSignIn, onSig
               })
             }
           >
+            <IconFolder size={18} />
             Choose a folder in Google Drive
-          </button>
+          </Button>
         )}
         <form
-          className="row"
+          className="field"
           onSubmit={(e) => {
             e.preventDefault();
             const id = parseFolderId(link);
@@ -139,11 +175,17 @@ export function Lists({ vault, online, signedIn, email, canPick, onSignIn, onSig
             placeholder="https://drive.google.com/drive/folders/…"
             aria-label="Folder link"
           />
-          <button type="submit" className="secondary" disabled={busy !== null || !link.trim() || !drive}>
+          <Button
+            type="submit"
+            className="secondary"
+            disabled={busy !== null || !link.trim() || !drive}
+            pending={busy === "link"}
+            pendingLabel="Opening…"
+          >
             Open
-          </button>
+          </Button>
         </form>
-        {needs && <p className="muted small">{needs}</p>}
+        {needs && <p className="hint">{needs}</p>}
       </section>
     </>
   );

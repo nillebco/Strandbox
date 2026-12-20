@@ -1,8 +1,28 @@
 import { fingerprint } from "@strandbox/crypto";
 import { createTask, deleteTask, listTasks, setDone, setTaskField, type Task } from "@strandbox/tasks";
-import { useEffect, useReducer, useState } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 import { describeError } from "../errors.js";
+import { Button, ProgressBar, useAction, useToast } from "../feedback.js";
 import type { ListSession } from "../session.js";
+import {
+  Avatar,
+  dateInputValue,
+  dueLabel,
+  EmptyArt,
+  IconAlert,
+  IconBack,
+  IconCalendar,
+  IconCheck,
+  IconChevronDown,
+  IconCloudOff,
+  IconPlus,
+  IconSync,
+  IconTasks,
+  IconTrash,
+  IconUsers,
+  PRIORITIES,
+  syncTone,
+} from "../ui.js";
 
 type Tab = "tasks" | "members" | "sync";
 
@@ -24,16 +44,23 @@ export function ListView({ session, onBack }: { session: ListSession; onBack: ()
   }
   const r = session.report;
   const issues = r?.issues.length ?? 0;
+  const tone = syncTone(session.status);
+  const toneIcon = { ok: <IconCheck />, busy: <IconSync />, offline: <IconCloudOff />, attention: <IconAlert /> }[tone];
   return (
     <>
       <header className="listhead">
-        <button type="button" className="link" onClick={onBack}>
-          ← Lists
-        </button>
+        <div className="bar">
+          <button type="button" className="link back" onClick={onBack}>
+            <IconBack />
+            Lists
+          </button>
+          <span className={`pill ${tone}`} data-testid="sync-state" role="status">
+            {toneIcon}
+            {session.status}
+          </span>
+        </div>
         <h2 data-testid="list-name">{name}</h2>
-        <span className="muted small" data-testid="sync-state" role="status">
-          {session.status}
-        </span>
+        <ProgressBar active={tone === "busy"} label="Syncing" />
       </header>
       {session.error && (
         <p className="error" role="alert">
@@ -44,16 +71,23 @@ export function ListView({ session, onBack }: { session: ListSession; onBack: ()
         <Waiting session={session} />
       ) : (
         <>
-          <nav className="tabs">
-            {(["tasks", "members", "sync"] as const).map((t) => (
-              <button key={t} type="button" className={tab === t ? "active" : ""} onClick={() => setTab(t)}>
-                {t === "tasks"
-                  ? "Tasks"
-                  : t === "members"
-                    ? `Members${r?.pending.length ? ` (${r.pending.length})` : ""}`
-                    : `Sync${issues ? ` (${issues})` : ""}`}
-              </button>
-            ))}
+          <nav className="tabs" aria-label="List sections">
+            {(["tasks", "members", "sync"] as const).map((t) => {
+              const count = t === "members" ? (r?.pending.length ?? 0) : t === "sync" ? issues : 0;
+              return (
+                <button
+                  key={t}
+                  type="button"
+                  className={tab === t ? "active" : ""}
+                  aria-current={tab === t ? "page" : undefined}
+                  onClick={() => setTab(t)}
+                >
+                  <span className="tab-ic">{t === "tasks" ? <IconTasks /> : t === "members" ? <IconUsers /> : <IconSync />}</span>
+                  {t === "tasks" ? "Tasks" : t === "members" ? "Members" : "Sync"}
+                  {count > 0 && <span className="count">{count}</span>}
+                </button>
+              );
+            })}
           </nav>
           {tab === "tasks" && <Tasks session={session} />}
           {tab === "members" && <Members session={session} />}
@@ -65,35 +99,95 @@ export function ListView({ session, onBack }: { session: ListSession; onBack: ()
 }
 
 function Waiting({ session }: { session: ListSession }) {
+  const { run, pending } = useAction();
   return (
-    <section className="card">
+    <section className="card waiting">
+      <span className="hero-tile">
+        <IconUsers size={28} />
+      </span>
       <h3>Waiting for admission</h3>
-      <p>
+      <p className="muted">
         You joined this list, but no member has admitted you yet. Read these six words to the person who invited you (by phone, in person —
         not by copying them into the same chat as the invitation):
       </p>
       <p className="fingerprint" data-testid="my-fingerprint">
         {myFingerprint(session)}
       </p>
-      <p className="muted small">This page checks for changes every few seconds.</p>
-      <button type="button" className="secondary" disabled={!session.canAct} onClick={() => void session.sync().catch(() => undefined)}>
+      <p className="hint">This page checks for changes every few seconds.</p>
+      <Button
+        className="secondary"
+        disabled={!session.canAct}
+        pending={pending !== null}
+        pendingLabel="Checking…"
+        onClick={() => void run("check", () => session.sync())}
+      >
         Check now
-      </button>
+      </Button>
     </section>
   );
 }
 
+type Act = (fn: (doc: ListSession["doc"]) => void) => Promise<void>;
+
 function Tasks({ session }: { session: ListSession }) {
   const [title, setTitle] = useState("");
-  const [editing, setEditing] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
+  const [open, setOpen] = useState<string | null>(null);
+  const [showDone, setShowDone] = useState(true);
   const tasks: Task[] = listTasks(session.doc);
   // applied locally at once, uploaded in the background (proposal 0004)
-  const act = (fn: (doc: typeof session.doc) => void) => session.write(fn).catch(() => undefined);
+  const act: Act = (fn) => session.write(fn).catch(() => undefined);
+  const todo = tasks.filter((t) => !t.done);
+  const done = tasks.filter((t) => t.done);
+  const loading = tasks.length === 0 && !session.lastSync && session.status === "Syncing…";
+
+  const row = (t: Task) => {
+    const due = t.due ? dueLabel(t.due) : null;
+    const isOpen = open === t.id;
+    const firstNote = t.notes.split("\n")[0]?.trim();
+    return (
+      <li key={t.id} className={`${t.done ? "done" : ""}${isOpen ? " open" : ""}`}>
+        <div className="task-row">
+          <span className="tick">
+            <input
+              type="checkbox"
+              className={t.priority ? `p${t.priority}` : undefined}
+              checked={t.done}
+              aria-label={`Done: ${t.title}`}
+              onChange={(e) => {
+                // read the value now: the controlled checkbox is reset before the queued write runs
+                const checked = e.target.checked;
+                void act((doc) => setDone(doc, t.id, checked));
+              }}
+            />
+            <IconCheck />
+          </span>
+          <div className="task-main">
+            <button type="button" className="title" aria-expanded={isOpen} onClick={() => setOpen(isOpen ? null : t.id)}>
+              {t.title}
+            </button>
+            {(due || t.priority > 0 || firstNote) && (
+              <div className="task-meta">
+                {due && (
+                  <span className={`chip${due.late && !t.done ? " late" : due.soon ? " soon" : ""}`}>
+                    <IconCalendar />
+                    {due.text}
+                  </span>
+                )}
+                {t.priority > 0 && <span className={`prio p${t.priority}`}>{PRIORITIES[t.priority]}</span>}
+                {firstNote && <span className="note-hint">{firstNote}</span>}
+              </div>
+            )}
+          </div>
+        </div>
+        {isOpen && <TaskEditor task={t} act={act} onClose={() => setOpen(null)} />}
+      </li>
+    );
+  };
+
   return (
-    <section className="card">
+    <section className="card tasks-card">
       <form
-        className="row"
+        className="field add-task"
         onSubmit={(e) => {
           e.preventDefault();
           const t = title.trim();
@@ -105,67 +199,120 @@ function Tasks({ session }: { session: ListSession }) {
         }}
       >
         <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Add a task" aria-label="New task" maxLength={500} />
-        <button type="submit" disabled={!title.trim()}>
-          Add
+        <button type="submit" aria-label="Add" disabled={!title.trim()}>
+          <IconPlus />
         </button>
       </form>
-      {tasks.length === 0 && <p className="muted">Nothing to do.</p>}
-      <ul className="tasks">
-        {tasks.map((t) => (
-          <li key={t.id} className={t.done ? "done" : ""}>
-            <input
-              type="checkbox"
-              checked={t.done}
-              aria-label={`Done: ${t.title}`}
-              onChange={(e) => {
-                // read the value now: the controlled checkbox is reset before the queued write runs
-                const checked = e.target.checked;
-                void act((doc) => setDone(doc, t.id, checked));
-              }}
-            />
-            {editing === t.id ? (
-              <form
-                className="grow row"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const v = draft.trim();
-                  setEditing(null);
-                  if (v && v !== t.title) void act((doc) => setTaskField(doc, t.id, "title", v));
-                }}
-              >
-                <input
-                  className="grow"
-                  value={draft}
-                  aria-label={`Edit ${t.title}`}
-                  ref={(el) => el?.focus()}
-                  onChange={(e) => setDraft(e.target.value)}
-                  onBlur={() => setEditing(null)}
-                />
-              </form>
-            ) : (
-              <button
-                type="button"
-                className="title grow"
-                onClick={() => {
-                  setEditing(t.id);
-                  setDraft(t.title);
-                }}
-              >
-                {t.title}
-              </button>
-            )}
-            <button
-              type="button"
-              className="icon"
-              aria-label={`Delete ${t.title}`}
-              onClick={() => void act((doc) => deleteTask(doc, t.id))}
-            >
-              ×
-            </button>
-          </li>
-        ))}
-      </ul>
+      {loading ? (
+        <ul className="skeleton" aria-label="Loading tasks">
+          <li />
+          <li />
+          <li />
+        </ul>
+      ) : tasks.length === 0 ? (
+        <div className="empty empty-tasks" data-testid="empty-tasks">
+          <EmptyArt />
+          <strong>Nothing to do.</strong>
+          <p>Add a task above. Everyone in this list sees it; nobody else can read it.</p>
+        </div>
+      ) : (
+        <>
+          {todo.length === 0 && <p className="all-done">All done. Nice work.</p>}
+          <ul className="tasks">{todo.map(row)}</ul>
+          {done.length > 0 && (
+            <details className="completed" open={showDone} onToggle={(e) => setShowDone(e.currentTarget.open)}>
+              <summary>
+                <IconChevronDown size={18} />
+                Completed ({done.length})
+              </summary>
+              <ul className="tasks">{done.map(row)}</ul>
+            </details>
+          )}
+        </>
+      )}
     </section>
+  );
+}
+
+/** Title, notes, due date and priority of one task; every change is written at once (local first). */
+function TaskEditor({ task: t, act, onClose }: { task: Task; act: Act; onClose: () => void }) {
+  const [title, setTitle] = useState(t.title);
+  const [notes, setNotes] = useState(t.notes);
+  const titleRef = useRef<HTMLInputElement>(null);
+  useEffect(() => titleRef.current?.focus(), []);
+  const saveTitle = () => {
+    const v = title.trim();
+    if (!v) setTitle(t.title);
+    else if (v !== t.title) void act((doc) => setTaskField(doc, t.id, "title", v));
+  };
+  const saveNotes = () => {
+    if (notes !== t.notes) void act((doc) => setTaskField(doc, t.id, "notes", notes));
+  };
+  return (
+    <div className="task-edit">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          saveTitle();
+          onClose();
+        }}
+      >
+        <label>
+          Title
+          <input
+            ref={titleRef}
+            className="title-input"
+            value={title}
+            aria-label={`Edit ${t.title}`}
+            maxLength={500}
+            onChange={(e) => setTitle(e.target.value)}
+            onBlur={saveTitle}
+          />
+        </label>
+      </form>
+      <label>
+        Notes
+        <textarea rows={2} value={notes} placeholder="Add details" onChange={(e) => setNotes(e.target.value)} onBlur={saveNotes} />
+      </label>
+      <div className="fields">
+        <label>
+          Due date
+          <input
+            type="date"
+            value={dateInputValue(t.due)}
+            onChange={(e) => {
+              const v = e.target.value || null;
+              void act((doc) => setTaskField(doc, t.id, "due", v));
+            }}
+          />
+        </label>
+        <label>
+          Priority
+          <select
+            value={t.priority}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              void act((doc) => setTaskField(doc, t.id, "priority", v));
+            }}
+          >
+            {PRIORITIES.map((p, i) => (
+              <option key={p} value={i}>
+                {p}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <div className="actions">
+        <button type="button" className="danger" aria-label={`Delete ${t.title}`} onClick={() => void act((doc) => deleteTask(doc, t.id))}>
+          <IconTrash size={18} />
+          Delete
+        </button>
+        <button type="button" className="secondary" onClick={onClose}>
+          Close
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -227,7 +374,7 @@ function Members({ session }: { session: ListSession }) {
         </p>
       )}
       <section className="card">
-        <h3>You</h3>
+        <h3 className="section-title">You</h3>
         <p className="muted small">Your six words (the same in every list):</p>
         <p className="fingerprint" data-testid="my-fingerprint">
           {myFingerprint(session)}
@@ -235,27 +382,29 @@ function Members({ session }: { session: ListSession }) {
         {pendingOwner && (
           <p>
             You were offered the ownership of this Drive folder.{" "}
-            <button
-              type="button"
-              disabled={off}
+            <Button
+              disabled={off || busy !== null}
+              pending={busy === "You now own the Drive folder."}
+              pendingLabel="Accepting…"
               onClick={() => run("You now own the Drive folder.", () => session.adapter.acceptOwnership(e.folder))}
             >
               Accept Drive ownership
-            </button>
+            </Button>
           </p>
         )}
         {!iAmOwner && (
-          <button
-            type="button"
+          <Button
             className="danger"
-            disabled={off}
+            disabled={off || busy !== null}
+            pending={busy === "You left the list."}
+            pendingLabel="Leaving…"
             onClick={() =>
               confirm("Leave this list? You will need a new identity to come back.") &&
               run("You left the list.", () => session.run((x) => x.leave()))
             }
           >
             Leave list
-          </button>
+          </Button>
         )}
       </section>
 
@@ -264,75 +413,86 @@ function Members({ session }: { session: ListSession }) {
         <ul className="members">
           {(r?.active ?? []).map((id) => (
             <li key={id}>
-              <div>
-                <strong>{emailOf(id) || id}</strong> {id === r?.owner && <span className="badge">owner</span>}{" "}
-                {id === session.myId && <span className="badge">you</span>}
-                <div className="muted small">{id}</div>
+              <div className="person">
+                <Avatar label={emailOf(id) || id} />
+                <div>
+                  <strong>{emailOf(id) || id}</strong> {id === r?.owner && <span className="badge owner">owner</span>}{" "}
+                  {id === session.myId && <span className="badge">you</span>}
+                  <div className="muted small">{id}</div>
+                </div>
               </div>
               {iAmOwner && id !== session.myId && (
                 <div className="actions">
-                  <button
-                    type="button"
+                  <Button
                     className="secondary"
-                    disabled={off}
+                    disabled={off || busy !== null}
+                    pending={busy === `remove:${id}`}
+                    pendingLabel="Removing…"
                     onClick={() =>
                       confirm(`Remove ${emailOf(id)}? Their Drive access is removed; the key does not change.`) &&
-                      run("Removed.", () => session.run((x) => x.remove(id)))
+                      run("Removed.", () => session.run((x) => x.remove(id)), `remove:${id}`)
                     }
                   >
                     Remove
-                  </button>
-                  <button
-                    type="button"
+                  </Button>
+                  <Button
                     className="danger"
-                    disabled={off}
+                    disabled={off || busy !== null}
+                    pending={busy === `rotate:${id}`}
+                    pendingLabel="Removing…"
                     onClick={() =>
                       confirm(`Remove ${emailOf(id)} and rotate the key? They cannot decrypt anything written from now on.`) &&
-                      run("Removed; key rotated.", () => session.run((x) => x.remove(id, { rotate: true })))
+                      run("Removed; key rotated.", () => session.run((x) => x.remove(id, { rotate: true })), `rotate:${id}`)
                     }
                   >
                     Remove + rotate
-                  </button>
-                  <button
-                    type="button"
+                  </Button>
+                  <Button
                     className="secondary"
-                    disabled={off}
+                    disabled={off || busy !== null}
+                    pending={busy === `transfer:${id}`}
+                    pendingLabel="Transferring…"
                     onClick={() =>
                       confirm(
                         `Make ${emailOf(id)} the owner of this list? You will no longer be able to remove members or rotate the key.`,
                       ) &&
-                      run("Ownership transferred. Drive ownership of the folder was offered too.", async () => {
-                        await session.run((x) => x.transfer(id));
-                        if (emailOf(id)) await session.adapter.offerOwnership(e.folder, emailOf(id)).catch(() => undefined);
-                      })
+                      run(
+                        "Ownership transferred. Drive ownership of the folder was offered too.",
+                        async () => {
+                          await session.run((x) => x.transfer(id));
+                          if (emailOf(id)) await session.adapter.offerOwnership(e.folder, emailOf(id)).catch(() => undefined);
+                        },
+                        `transfer:${id}`,
+                      )
                     }
                   >
                     Make owner
-                  </button>
+                  </Button>
                 </div>
               )}
             </li>
           ))}
         </ul>
         {iAmOwner && (
-          <button
-            type="button"
+          <Button
             className="secondary"
-            disabled={off}
+            disabled={off || busy !== null}
+            pending={busy === "Key rotated."}
+            pendingLabel="Rotating…"
             onClick={() =>
               confirm("Rotate the list key? (after losing a device, for example)") &&
               run("Key rotated.", () => session.run((x) => x.rotate()))
             }
           >
             Rotate key
-          </button>
+          </Button>
         )}
       </section>
 
       <section className="card">
         <h3>Invite</h3>
         <form
-          className="row"
+          className="field"
           onSubmit={(ev) => {
             ev.preventDefault();
             const m = email.trim();
@@ -356,16 +516,19 @@ function Members({ session }: { session: ListSession }) {
             placeholder="friend@gmail.com"
             aria-label="Email to invite"
           />
-          <button type="submit" disabled={off || !email.trim() || busy === "invite"}>
-            {busy === "invite" ? "Inviting…" : "Invite"}
-          </button>
+          <Button type="submit" disabled={off || !email.trim() || busy !== null} pending={busy === "invite"} pendingLabel="Inviting…">
+            Invite
+          </Button>
         </form>
         {invited.length > 0 && (
           <>
             <h4>Invited, not joined yet</h4>
             <ul className="members" data-testid="invited">
               {invited.map((a) => (
-                <li key={a.accountId}>{a.email}</li>
+                <li key={a.accountId}>
+                  {a.email && <Avatar label={a.email} size="sm" />}
+                  {a.email}
+                </li>
               ))}
             </ul>
           </>
@@ -388,8 +551,11 @@ function Members({ session }: { session: ListSession }) {
       </section>
 
       {(r?.pending.length ?? 0) > 0 && (
-        <section className="card">
-          <h3>Waiting for admission</h3>
+        <section className="card attention">
+          <h3 className="section-title">
+            <IconAlert />
+            Waiting for admission
+          </h3>
           {!attested && (
             <p className="muted small">
               Ask each person for the six words their Strandbox shows, through a channel you trust (call, in person), and type them here.
@@ -398,17 +564,24 @@ function Members({ session }: { session: ListSession }) {
           <ul className="members">
             {r?.pending.map((p) => (
               <li key={p.memberId}>
-                <div>
-                  <strong>{p.email || p.memberId}</strong>
-                  <div className="muted small">
-                    {p.reason === "fingerprint confirmation required" || p.reason === "ok" ? p.memberId : p.reason}
+                <div className="person">
+                  <Avatar label={p.email || p.memberId} />
+                  <div>
+                    <strong>{p.email || p.memberId}</strong>
+                    <div className="muted small">
+                      {p.reason === "fingerprint confirmation required" || p.reason === "ok" ? p.memberId : p.reason}
+                    </div>
                   </div>
                 </div>
                 <form
                   className="row"
                   onSubmit={(ev) => {
                     ev.preventDefault();
-                    void run("Admitted.", () => session.run((x) => x.admit(p.memberId, attested ? undefined : (words[p.memberId] ?? ""))));
+                    void run(
+                      "Admitted.",
+                      () => session.run((x) => x.admit(p.memberId, attested ? undefined : (words[p.memberId] ?? ""))),
+                      `admit:${p.memberId}`,
+                    );
                   }}
                 >
                   {!attested && (
@@ -420,9 +593,14 @@ function Members({ session }: { session: ListSession }) {
                       autoComplete="off"
                     />
                   )}
-                  <button type="submit" disabled={off || (!attested && !(words[p.memberId] ?? "").trim())}>
+                  <Button
+                    type="submit"
+                    disabled={off || busy !== null || (!attested && !(words[p.memberId] ?? "").trim())}
+                    pending={busy === `admit:${p.memberId}`}
+                    pendingLabel="Admitting…"
+                  >
                     Admit
-                  </button>
+                  </Button>
                 </form>
               </li>
             ))}
@@ -440,9 +618,23 @@ function Members({ session }: { session: ListSession }) {
 
 function SyncStatus({ session }: { session: ListSession }) {
   const r = session.report;
+  const { run, pending } = useAction();
+  const notify = useToast();
+  const syncNow = () =>
+    void run("sync", async () => {
+      try {
+        await session.sync({ access: true });
+        notify("Sync finished.");
+      } catch (e) {
+        notify(describeError(e), { ok: false, retry: syncNow });
+      }
+    });
   return (
     <section className="card">
-      <h3>Sync</h3>
+      <h3 className="section-title">
+        <IconSync />
+        Sync
+      </h3>
       <dl className="kv">
         <dt>Status</dt>
         <dd>{session.status}</dd>
@@ -457,21 +649,16 @@ function SyncStatus({ session }: { session: ListSession }) {
           </a>
         </dd>
       </dl>
-      <button
-        type="button"
-        className="secondary"
-        disabled={!session.canAct}
-        onClick={() => void session.sync({ access: true }).catch(() => undefined)}
-      >
+      <Button className="secondary" disabled={!session.canAct} pending={pending !== null} pendingLabel="Syncing…" onClick={syncNow}>
         Sync now
-      </button>
+      </Button>
       <h4>Access without a key</h4>
       {session.access === null ? (
         <p className="muted">Access list unavailable.</p>
       ) : session.access.length === 0 ? (
         <p className="muted">Only members have access to the folder.</p>
       ) : (
-        <ul>
+        <ul className="issues">
           {session.access.map((a) => (
             <li key={a.accountId}>
               {a.email ?? a.accountId} has access to the Drive folder but is not a member (they only see ciphertext).
