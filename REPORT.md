@@ -177,6 +177,21 @@ Design: [proposal 0004](docs/proposals/0004-offline-first.md). **No format chang
 - The two-tab takeover and the sealed-store migration of earlier clear-text data have no automated test.
 - The Content-Type Cloudflare gives `manifest.json` and `sw.js`, and the headers in production, are to verify with `curl` (§ 4b step 8).
 
+## 3e. Passkeys on more than one device (2026-12-20)
+
+Problem: a passkey kept in Proton Pass sealed the identity on iOS; on a desktop browser the Proton Pass extension returns another PRF output for the same credential, so the passkey's wrap does not open ("invalid tag"). **No format change**: `identity.enc` (FORMAT-v1 decision 14, unchanged in v2) already holds any number of `prf` wraps of one DEK; nothing new is written on disk, no version bump, no new vectors.
+
+- **Crypto (TS and Python).** `unsealIdentityWithPrf` / `unsealIdentityWithRecovery` (`unseal_identity_with_*`) return the bundle and the DEK; `openIdentityWithDek`; `addPrfWrap(file, dek, {credentialId, prfOutput})` adds a wrap without touching the bundle or the other wraps and **replaces in place** the wrap of the same credential; `removeWrap(file, credentialId)` never removes the recovery wrap. Tested: add, replace, remove, other wraps and recovery still open, wrong DEK refused, and the frozen v1 `identity.enc` vector with a passkey added later (both languages).
+- **Web app.** The DEK stays in memory while unlocked (never persisted). A *Passkeys* section lists the passkeys (short credential id; the format records no creation date), adds one on this device (create with PRF, get right after when the authenticator gives no PRF at creation) and removes one. After a recovery unlock that followed a passkey which opened nothing, the app offers **Re-register this passkey for this device** (the failed attempt's PRF output is kept in memory only, on a non-enumerable error property) or **Add a passkey**.
+- **Backup.** `identity.enc` in the app-data folder used to be written only when absent. It is now merged on unlock and after every passkey change (`apps/web/src/backup.ts`): the remote bundle must open with the DEK (otherwise it is another identity and is **never overwritten**; an error is shown); union of passkey wraps by credential id; **for a credential on both sides this device's wrap wins**; passkeys removed during this unlock are not brought back; written back only when different; the local copy is updated.
+- **Tests.** Unit (crypto TS + Python, merge rule and sync in the web app). Playwright: a second browser context restores the identity, unlocks with the phrase, adds passkey B, locks, unlocks with B; the first device still unlocks with A, learns B from the backup and removes it (backup updated). The "same credential, different PRF" case: the credential is copied into the second device's virtual authenticator; Chromium gives no PRF output for an imported credential, so a test-only wrapper of `navigator.credentials.get` supplies that device's own PRF output; the passkey fails, the phrase unlocks, re-registration replaces the wrap, the passkey then unlocks on that device, and still on the first one.
+
+**Limits.**
+
+- One wrap per credential: re-registering a passkey replaces the entry of the device that set it up. Devices that already hold the identity keep their own entry (this device's wrap wins the merge), so both keep working, but the remote backup carries the wrap of the device that synced last, and a device restoring later gets that one. Adding a **new** passkey on the second device avoids this; with a provider that varies the PRF per client, each client needs its own passkey. Opening any of several wraps of one credential would lift this without a format change on disk, but changes what a reader must do: to decide.
+- Removing a passkey sticks only for the device and session that removed it: another device holding an older copy with that wrap brings it back at its next merge (no tombstones or timestamps in the format).
+- The real Proton Pass behaviour (iOS app vs browser extension) is reported, not reproduced here; TESTING-google-drive.md step 23 checks it by hand.
+
 ## 4. Results of the "to verify" items
 
 | Spec item | Result | How |
