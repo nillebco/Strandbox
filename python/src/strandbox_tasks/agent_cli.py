@@ -170,6 +170,8 @@ def agent_join(
         e = a.open(folder)
         ref = a.remember(e.folder.id, e.list_id, alias)
     ident = a.me.identity
+    for mid in a.admitted:
+        typer.echo(f"Admitted automatically: {e.email_of(mid) or mid}")
     if e.has_key():
         typer.echo(f"active member of {e.list_name()!r} (folder {ref.folder_id})")
         return

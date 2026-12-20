@@ -74,6 +74,10 @@ def load_lists(home: Path) -> list[ListRef]:
     return [ListRef(x["folder_id"], x["list_id"], x.get("alias"), x.get("joined", "")) for x in raw.get("lists", [])]
 
 
+def me_active(e: ListEngine) -> bool:
+    return e.me.identity.member_id in e.report().active
+
+
 class Agent:
     """One agent member on one machine. Every open-sync-write cycle runs under `with agent.lock():`."""
 
@@ -83,6 +87,8 @@ class Agent:
         self.me = Me(secret.identity, secret.device)
         self.adapter = adapter
         self.home = home
+        # members admitted automatically by the last open() (invited, and Drive attests account and address)
+        self.admitted: list[str] = []
 
     def __repr__(self) -> str:
         return f"Agent(member_id={self.me.identity.member_id!r})"
@@ -167,6 +173,9 @@ class Agent:
             raise StorageNotFoundError(
                 f"folder {folder_id}: not found, or not shared with the agent's Google account"
             ) from None
+        self.admitted = []
+        if e.has_key() and me_active(e) and any(p.admissible for p in e.report().pending):
+            self.admitted = e.admit_pending()  # automatic admission, as every client does (FORMAT.md § 8.5)
         known = next((r for r in self.lists() if r.folder_id == folder_id), None)
         if known is None or known.list_id != e.list_id:
             self.remember(folder_id, e.list_id)

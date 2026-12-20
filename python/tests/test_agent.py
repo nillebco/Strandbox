@@ -18,8 +18,9 @@ from strandbox.agent_secret import (
     encode_agent_secret,
     generate_agent_secret,
 )
-from strandbox.engine import ListEngine
+from strandbox.engine import ListEngine, Me
 from strandbox.google_auth import GoogleAuthError, WorkerTokenProvider, check_api
+from strandbox.keys import generate_device, generate_identity
 from strandbox.storage_gdrive import GDriveAdapter
 from strandbox_tasks import TASKS_APP, agent_cli, cli
 from strandbox_tasks import agent as agent_mod
@@ -279,3 +280,21 @@ def test_strandbox_tasks_drive_without_secrets_fails_with_one_line(world, monkey
     monkeypatch.delenv("STRANDBOX_AGENT_KEY")
     code, _, err = run_main(monkeypatch, capsys, "--drive", world.owner.folder.id, "list")
     assert code == 1 and err.startswith("error: STRANDBOX_AGENT_KEY is not set")
+
+
+def test_the_agent_admits_attested_invitees_when_it_runs(world):
+    a = agent_mod.Agent.from_env()
+    with a.lock():
+        a.open(world.owner.folder.id)
+    world.owner.sync()
+    world.owner.admit_pending()
+    bob = world.drive.add_account("bob@example.com")
+    world.owner.invite("bob@example.com")
+    meB = Me(generate_identity(), generate_device())
+    ListEngine.open(
+        GDriveAdapter(lambda _r: bob.token, transport=world.drive.transport), world.owner.folder, meB, TASKS_APP
+    )
+    with a.lock():
+        e = a.open(world.owner.folder.id)
+    assert a.admitted == [meB.identity.member_id]
+    assert meB.identity.member_id in e.report().active
