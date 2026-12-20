@@ -19,6 +19,7 @@ import {
   type IdentityFile,
   identityFromBundle,
   type MemberIdentity,
+  openIdentityWithDek,
   PRF_SALT,
   type PrfCredential,
   randomBytes,
@@ -34,6 +35,7 @@ import {
 import { getPrfOutput, PrfUnavailableError } from "@strandbox/crypto/webauthn";
 import { passkeyUnlockError } from "./errors.js";
 import { kv } from "./idb.js";
+import { RememberedDevice } from "./remember.js";
 
 export { PrfUnavailableError };
 
@@ -178,6 +180,28 @@ export async function unlockWithRecovery(file: IdentityFile, phrase: string): Pr
   return { identity, device: await deviceFor(identity), dek };
 }
 
+/** "Remember this device" for the identity stored here (proposal 0005). */
+export const remembered = new RememberedDevice(kv);
+
+/**
+ * Silent unlock on a remembered device: opens the identity.enc stored here with the remembered DEK. Null when there is
+ * no record, it expired, or it does not open the stored file (the record is then removed).
+ */
+export async function unlockRemembered(): Promise<{ unlocked: Unlocked; file: IdentityFile } | null> {
+  const r = await remembered.open();
+  if (!r) return null;
+  const stored = await loadIdentityFile();
+  try {
+    if (!stored) throw new Error("no identity");
+    const identity = await identityFromBundle(openIdentityWithDek(stored.file, r.dek));
+    if (identity.memberId !== r.memberId) throw new Error("another identity");
+    return { unlocked: { identity, device: await deviceFor(identity), dek: r.dek }, file: stored.file };
+  } catch {
+    await remembered.clear();
+    return null;
+  }
+}
+
 /** Creates a passkey on this device and adds its wrap to the identity file (saved locally). */
 export async function addPasskey(rpId: string, file: IdentityFile, u: Unlocked): Promise<{ file: IdentityFile; credentialId: string }> {
   const p = await createPasskey(rpId, `Strandbox ${u.identity.memberId.slice(0, 6)}`);
@@ -202,5 +226,6 @@ export async function removePasskey(file: IdentityFile, u: Unlocked, credentialI
 
 /** Forgets the identity on this device (the encrypted file can be restored from Google Drive or an exported copy). */
 export async function forgetIdentity(): Promise<void> {
+  await remembered.clear();
   await kv.del("identity");
 }

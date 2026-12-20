@@ -13,12 +13,16 @@ import {
   unlockWithPasskey,
   unlockWithRecovery,
 } from "../identity.js";
+import { REMEMBER_MAX_IDLE_DAYS } from "../remember.js";
 
 interface Props {
   rpId: string | null;
   rpError: string | null;
-  /** `mismatch`: the passkey attempt that failed before a recovery unlock, offered for re-registration (memory only). */
-  onUnlocked: (u: Unlocked, file: IdentityFile, mismatch?: PrfCredential) => void;
+  /**
+   * `mismatch`: the passkey attempt that failed before a recovery unlock, offered for re-registration (memory only).
+   * `remember`: keep this device unlocked across reloads (proposal 0005).
+   */
+  onUnlocked: (u: Unlocked, file: IdentityFile, opts: { mismatch?: PrfCredential; remember: boolean }) => void;
   /** Reads identity.enc from the Google account's app data (signs in first). */
   restoreFromDrive: () => Promise<IdentityFile | null>;
 }
@@ -46,6 +50,16 @@ export function Unlock({ rpId, rpError, onUnlocked, restoreFromDrive }: Props) {
   const [created, setCreated] = useState<Created | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [mismatch, setMismatch] = useState<PrfCredential | null>(null);
+  const [remember, setRemember] = useState(true);
+  const rememberBox = (
+    <label className="check">
+      <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> Remember this device
+      <span className="muted small">
+        {" "}
+        — stay unlocked after a reload (up to {REMEMBER_MAX_IDLE_DAYS} days without use); untick on a shared computer
+      </span>
+    </label>
+  );
 
   useEffect(() => {
     loadIdentityFile().then(
@@ -93,13 +107,14 @@ export function Unlock({ rpId, rpError, onUnlocked, restoreFromDrive }: Props) {
         <label className="check">
           <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} /> I have written down the 24 words
         </label>
+        {rememberBox}
         <button
           type="button"
           disabled={!confirmed}
           onClick={() => {
             const { recoveryPhrase: _shownOnce, ...u } = created;
             setCreated(null);
-            onUnlocked(u, created.file);
+            onUnlocked(u, created.file, { remember });
           }}
         >
           Continue
@@ -127,11 +142,12 @@ export function Unlock({ rpId, rpError, onUnlocked, restoreFromDrive }: Props) {
         <>
           <h2>Unlock your identity</h2>
           <p className="muted">Member {stored.memberId}</p>
+          {rememberBox}
           {hasPasskey && (
             <button
               type="button"
               disabled={busy || !rpId}
-              onClick={() => guard(async () => onUnlocked(await unlockWithPasskey(rpId as string, stored.file), stored.file))}
+              onClick={() => guard(async () => onUnlocked(await unlockWithPasskey(rpId as string, stored.file), stored.file, { remember }))}
             >
               Unlock with passkey
             </button>
@@ -139,7 +155,9 @@ export function Unlock({ rpId, rpError, onUnlocked, restoreFromDrive }: Props) {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              void guard(async () => onUnlocked(await unlockWithRecovery(stored.file, phrase), stored.file, mismatch ?? undefined));
+              void guard(async () =>
+                onUnlocked(await unlockWithRecovery(stored.file, phrase), stored.file, { remember, ...(mismatch ? { mismatch } : {}) }),
+              );
             }}
           >
             <label>

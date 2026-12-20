@@ -4,11 +4,21 @@ export const PRODUCTION_RP_ID = "strandbox.app";
 
 export const DEFAULT_SCOPES = ["https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/drive.appdata"];
 
+/**
+ * How the app gets Google tokens (proposal 0005): `code` = Identity Services code model + the Worker's /api/google
+ * (refresh token, no popup after the first sign-in); `token` = the token model alone (a popup every hour, no Worker);
+ * `auto` = `code` when POST /api/google/status says the Worker is configured, otherwise `token`.
+ */
+export type AuthMode = "code" | "token" | "auto";
+
 export interface AppConfig {
   clientId: string;
   apiKey: string;
   appId: string;
   scopes: string[];
+  authMode: AuthMode;
+  /** `redirect_uri` sent with a code obtained in a popup (proposal 0005: "postmessage", to verify against real Google). */
+  popupRedirectUri: string;
 }
 
 export function readConfig(env: Record<string, string | undefined>): AppConfig {
@@ -18,6 +28,8 @@ export function readConfig(env: Record<string, string | undefined>): AppConfig {
     apiKey: env.VITE_GOOGLE_API_KEY ?? "",
     appId: env.VITE_GOOGLE_APP_ID ?? "",
     scopes: scopes.length ? scopes : DEFAULT_SCOPES,
+    authMode: env.VITE_GOOGLE_AUTH_MODE === "code" || env.VITE_GOOGLE_AUTH_MODE === "token" ? env.VITE_GOOGLE_AUTH_MODE : "auto",
+    popupRedirectUri: env.VITE_GOOGLE_CODE_REDIRECT_URI || "postmessage",
   };
 }
 

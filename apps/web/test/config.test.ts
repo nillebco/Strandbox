@@ -11,7 +11,16 @@ describe("web config", () => {
   });
   it("reads the Google config with the full Drive scope by default, overridable", () => {
     const c = readConfig({ VITE_GOOGLE_CLIENT_ID: "cid", VITE_GOOGLE_APP_ID: "83519627408" });
-    expect(c).toEqual({ clientId: "cid", apiKey: "", appId: "83519627408", scopes: DEFAULT_SCOPES });
+    expect(c).toEqual({
+      clientId: "cid",
+      apiKey: "",
+      appId: "83519627408",
+      scopes: DEFAULT_SCOPES,
+      authMode: "auto",
+      popupRedirectUri: "postmessage",
+    });
+    expect(readConfig({ VITE_GOOGLE_AUTH_MODE: "token" }).authMode).toBe("token");
+    expect(readConfig({ VITE_GOOGLE_AUTH_MODE: "nonsense" }).authMode).toBe("auto");
     expect(readConfig({ VITE_GOOGLE_SCOPES: " a  b " }).scopes).toEqual(["a", "b"]);
   });
   it("parses Drive folder links and ids", () => {
