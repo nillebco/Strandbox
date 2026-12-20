@@ -1,0 +1,56 @@
+{
+ "epoch": "e_nhdg733atk5pvhcqck4b6gxn742rihgn",
+ "heads": [
+  "e_nhdg733atk5pvhcqck4b6gxn742rihgn"
+ ],
+ "owner": "n5hjjt2c7ls3ps7pewi6fqwe",
+ "active": [
+  "4ov23ergvbjm7dagsxltycti",
+  "n5hjjt2c7ls3ps7pewi6fqwe"
+ ],
+ "issues": [],
+ "format": 3,
+ "state": {
+  "settings": {
+   "ntfy_server": "https://ntfy.sh",
+   "name": "upgraded-py",
+   "ntfy_topic": "coodyzqamahsx5zvcujmcv5aey",
+   "epoch": "e_nhdg733atk5pvhcqck4b6gxn742rihgn"
+  },
+  "tasks": {
+   "T-V3B": {
+    "notes": "",
+    "done": false,
+    "priority": 0,
+    "due": null,
+    "order": "T-V3B",
+    "labels": [],
+    "parent": null,
+    "deleted": false,
+    "title": "Written in v3 by bob (Python)"
+   },
+   "T-V2A": {
+    "priority": 0,
+    "notes": "",
+    "parent": null,
+    "order": "T-V2A",
+    "done": false,
+    "labels": [],
+    "deleted": false,
+    "due": null,
+    "title": "Written in v2 by alice (Python)"
+   },
+   "T-V2B": {
+    "priority": 0,
+    "title": "Written in v2 by bob (Python)",
+    "done": false,
+    "notes": "",
+    "deleted": false,
+    "order": "T-V2B",
+    "labels": [],
+    "due": null,
+    "parent": null
+   }
+  }
+ }
+}

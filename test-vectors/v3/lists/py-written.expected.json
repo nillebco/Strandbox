@@ -1,0 +1,105 @@
+{
+ "epoch": "e_egqngnc35yvchjahr4cf7qckthsqyydb",
+ "heads": [
+  "e_egqngnc35yvchjahr4cf7qckthsqyydb"
+ ],
+ "owner": "qltoimw5544v5tkbmkboszyx",
+ "active": [
+  "5zfprwxutvdcigu5j4ndzhqz",
+  "qltoimw5544v5tkbmkboszyx"
+ ],
+ "issues": [
+  {
+   "path": "log/d_jnmckhnga3lzvwjx.jsonl",
+   "line": 3,
+   "reason": "beyond rotation cutoff"
+  },
+  {
+   "path": "membership/d_rsolf4whou3hhskx.jsonl",
+   "line": 1,
+   "reason": "not signed by the owner"
+  }
+ ],
+ "format": 3,
+ "state": {
+  "settings": {
+   "name": "py-written",
+   "ntfy_server": "https://ntfy.sh",
+   "ntfy_topic": "4cgnncsf64zge5ecyttr3cd27i",
+   "epoch": "e_egqngnc35yvchjahr4cf7qckthsqyydb"
+  },
+  "tasks": {
+   "T-OWNER": {
+    "labels": [],
+    "notes": "",
+    "due": null,
+    "parent": null,
+    "title": "From the new owner",
+    "done": false,
+    "order": "T-OWNER",
+    "deleted": false,
+    "priority": 0
+   },
+   "T-MOW": {
+    "title": "Mow the lawn",
+    "order": "T-MOW",
+    "labels": [],
+    "parent": null,
+    "priority": 0,
+    "notes": "",
+    "due": "2027-04-01",
+    "deleted": false,
+    "done": true
+   },
+   "T-BULB": {
+    "done": false,
+    "title": "Buy light bulbs 💡",
+    "parent": null,
+    "priority": 0,
+    "order": "T-BULB",
+    "due": null,
+    "deleted": true,
+    "notes": "",
+    "labels": [
+     "groceries",
+     "home"
+    ]
+   },
+   "T-LEAK": {
+    "order": "T-LEAK",
+    "title": "Fix the leak",
+    "done": false,
+    "due": null,
+    "notes": "",
+    "labels": [
+     "roof"
+    ],
+    "priority": 3,
+    "deleted": false,
+    "parent": null
+   },
+   "01MAABE51ZB81RRYW1XHYGNHQG": {
+    "order": "01MAABE51ZB81RRYW1XHYGNHQG",
+    "deleted": false,
+    "parent": null,
+    "priority": 0,
+    "done": false,
+    "notes": "",
+    "labels": [],
+    "due": null,
+    "title": "from carol, after her removal (no rotation)"
+   },
+   "T-AFTER": {
+    "notes": "",
+    "title": "After the merge (Python)",
+    "priority": 0,
+    "parent": "T-LEAK",
+    "order": "T-AFTER",
+    "deleted": false,
+    "done": false,
+    "labels": [],
+    "due": null
+   }
+  }
+ }
+}
