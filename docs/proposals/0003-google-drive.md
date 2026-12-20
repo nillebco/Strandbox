@@ -25,7 +25,7 @@ The first real web client runs on <https://strandbox.app> and stores lists in Go
 Not documented, therefore **to verify** with two real accounts (procedure in [TESTING-google-drive.md](../TESTING-google-drive.md)):
 
 1. whether `lastModifyingUser.permissionId` / `emailAddress` are visible to another collaborator of the folder;
-2. whether `drive.file` + selecting the folder in the Picker gives access to the files *other* accounts created in it;
+2. whether `drive.file` + selecting the folder in the Picker gives access to the files *other* accounts created in it — **verified ✔ in both directions** (owner and invitee picking the folder, TESTING-google-drive.md V6/V6b, [proposal 0008](0008-drive-file-scope.md));
 3. who owns a file created by a collaborator inside someone else's folder (the Drive Help pages say the creator; the API docs do not), and whether a folder ownership transfer moves the files inside;
 4. whether a `writer` can list and delete permissions of the folder (needed by `listAccess`, and by `unshare` before the Drive ownership has moved to the protocol owner);
 5. the exact set of origins the Picker needs in the Content Security Policy.
@@ -85,6 +85,7 @@ Why a duplicate gives an attacker nothing new: any collaborator with write acces
 
   > Amendment (2026-12-20, [proposal 0005](0005-persistent-session.md)): when the Worker holds the OAuth client secret, the web app uses the GIS **code model**; the Worker exchanges the code and refreshes access tokens, and the refresh token is kept sealed on the device. The token model stays as the fallback without the Worker.
 - **Scope decision: `https://www.googleapis.com/auth/drive` (full Drive) for now**, plus `drive.appdata` for the encrypted identity backup. Whether `drive.file` plus a Picker selection of the folder grants access to files created by the other account is undocumented (item 2). The app is in OAuth "Testing" mode (fewer than 100 test users, re-consent every 7 days), where the full scope needs no verification. The scope is configurable (`VITE_GOOGLE_SCOPES`); [TESTING-google-drive.md](../TESTING-google-drive.md) contains the two-account experiment that decides whether `drive.file` is enough before the app leaves Testing mode.
+  > Amendment (2026-12-20, [proposal 0008](0008-drive-file-scope.md)): V6 and V6b showed on real Drive that picking a list folder in the Picker under `drive.file` gives access to every file in it, whoever created it. **The web app now requests `drive.file` + `drive.appdata` only**; shared lists are opened through the Picker (also when a link is pasted), known lists Drive no longer serves offer **Grant access to this list**, and a periodic full sync backs up `changes.list` under a narrowed token. The Python agent's dedicated mode keeps `drive`.
 - No token, key or decrypted content is logged. Request URLs logged in errors never include the token (it travels in the `Authorization` header).
 
 ### 7. Folder name
@@ -108,7 +109,7 @@ The approved design is unchanged: one protocol owner, removal by unshare, explic
 - **Admission by fingerprint** until attestation is verified: one extra out-of-band step (six words) per invitee.
 - ~~If attestation is turned on and `lastModifyingUser` is missing for a member document, admission of that member fails~~ — since proposal 0007 § 7 the kernel falls back to the fingerprint for that file (both languages).
 - Polling, not push: a change shows up within about 5 s while the page is visible, and at the next focus otherwise.
-- The full `drive` scope is broader than needed; acceptable only while the app is in Testing mode.
+- ~~The full `drive` scope is broader than needed; acceptable only while the app is in Testing mode.~~ — replaced by `drive.file` (proposal 0008).
 
 ## Alternatives rejected
 
