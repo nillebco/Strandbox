@@ -34,7 +34,8 @@ async function addTasks(page: Page, titles: string[]) {
 test("screens", async ({ browser }) => {
   const drive = new FakeDrive();
   drive.addAccount("alice.martin@example.com");
-  drive.addAccount("bob@example.com");
+  // Bob hides his address from other users: Alice admits him with the six words (the screenshot of that step)
+  drive.addAccount("bob@example.com", { emailVisible: false });
   const ctxA = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const ctxB = await browser.newContext();
   await mockGoogle(ctxA, drive, "token-1");

@@ -215,7 +215,20 @@ type Act = (fn: (doc: ListSession["doc"]) => void) => Promise<void>;
 function Tasks({ session }: { session: ListSession }) {
   const [title, setTitle] = useState("");
   const [open, setOpen] = useState<string | null>(null);
-  const [showDone, setShowDone] = useState(true);
+  // completed tasks are hidden unless this device chose to show them for this list
+  const [showDone, setShowDone] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void session.showCompleted().then((v) => live && setShowDone(v));
+    return () => {
+      live = false;
+    };
+  }, [session]);
+  const toggleDone = () => {
+    const v = !showDone;
+    setShowDone(v);
+    void session.setShowCompleted(v);
+  };
   const tasks: Task[] = listTasks(session.doc);
   // applied locally at once, uploaded in the background (proposal 0004)
   const act: Act = (fn) => session.write(fn).catch(() => undefined);
@@ -303,13 +316,13 @@ function Tasks({ session }: { session: ListSession }) {
           {todo.length === 0 && <p className="all-done">All done. Nice work.</p>}
           <ul className="tasks">{todo.map(row)}</ul>
           {done.length > 0 && (
-            <details className="completed" open={showDone} onToggle={(e) => setShowDone(e.currentTarget.open)}>
-              <summary>
+            <div className="completed">
+              <button type="button" className="completed-toggle" aria-expanded={showDone} onClick={toggleDone}>
                 <IconChevronDown size={18} />
-                Completed ({done.length})
-              </summary>
-              <ul className="tasks">{done.map(row)}</ul>
-            </details>
+                {showDone ? "Hide completed" : `Show completed (${done.length})`}
+              </button>
+              {showDone && <ul className="tasks">{done.map(row)}</ul>}
+            </div>
           )}
         </>
       )}

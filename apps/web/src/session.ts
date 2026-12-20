@@ -181,6 +181,22 @@ export class ListSession {
   get online(): boolean {
     return this.env.online() && !this.netDown;
   }
+  /** Whether this device shows the list's completed tasks (a per-viewer convenience, sealed in the vault; default hidden). */
+  async showCompleted(): Promise<boolean> {
+    try {
+      return (await this.vault.get<boolean>(`ui/${this.engine.folder.id}/show-completed`)) === true;
+    } catch {
+      return false;
+    }
+  }
+  async setShowCompleted(show: boolean): Promise<void> {
+    try {
+      await this.vault.put(`ui/${this.engine.folder.id}/show-completed`, show);
+    } catch {
+      // a convenience: not remembering it is harmless
+    }
+  }
+
   /** A valid Google session is available (no popup needed). */
   get signedIn(): boolean {
     return this.env.canSync();
