@@ -35,7 +35,7 @@ from strandbox.ydoc import set_settings
 from .api import TaskList
 from .doc import TASKS_APP
 
-app = typer.Typer(help="Strandbox — task lists (format v1), offline POC", no_args_is_help=True)
+app = typer.Typer(help="Strandbox — task lists (format v2), offline POC", no_args_is_help=True)
 
 HomeOpt = Annotated[Path, typer.Option("--home", envvar="STRANDBOX_HOME", help="Agent home directory")]
 RecOpt = Annotated[
