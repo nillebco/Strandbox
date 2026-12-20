@@ -1,9 +1,11 @@
 import {
   type AccountRef,
   type AppDataStore,
+  type Capabilities,
   type FileMeta,
   type FileRef,
   type FolderRef,
+  FULL_CAPABILITIES,
   StorageAccessError,
   type StorageAdapter,
   StorageConflictError,
@@ -44,9 +46,10 @@ export class MemoryCloud {
   private revCounter = 0;
   private folderCounter = 0;
 
-  addAccount(a: MemoryAccount): MemoryAdapter {
+  /** `capabilities` lets tests exercise the kernel rules of a weaker storage (e.g. no attestation). */
+  addAccount(a: MemoryAccount, capabilities: Capabilities = FULL_CAPABILITIES): MemoryAdapter {
     this.accounts.set(a.accountId, a);
-    return new MemoryAdapter(this, a);
+    return new MemoryAdapter(this, a, capabilities);
   }
   accountByEmail(email: string): MemoryAccount | undefined {
     return [...this.accounts.values()].find((a) => a.email.toLowerCase() === email.toLowerCase());
@@ -153,6 +156,7 @@ export class MemoryAdapter implements StorageAdapter {
   constructor(
     private readonly cloud: MemoryCloud,
     readonly acct: MemoryAccount,
+    readonly capabilities: Capabilities = FULL_CAPABILITIES,
   ) {}
 
   async account() {
@@ -174,7 +178,12 @@ export class MemoryAdapter implements StorageAdapter {
     return [...f.files]
       .filter(([p]) => p.startsWith(prefix))
       .sort(([a], [b]) => (a < b ? -1 : 1))
-      .map(([p, s]) => ({ path: p, rev: s.rev, size: s.data.length, modifiedBy: { ...s.modifiedBy } }));
+      .map(([p, s]) => ({
+        path: p,
+        rev: s.rev,
+        size: s.data.length,
+        ...(this.capabilities.attestation ? { modifiedBy: { ...s.modifiedBy } } : {}),
+      }));
   }
   async read(file: FileRef): Promise<Uint8Array> {
     const f = this.cloud.folderFor(file.folder, this.acct.accountId);

@@ -27,6 +27,7 @@ from .keys import (
     unwrap_epoch_key,
     wrap_epoch_key,
 )
+from .keys import fingerprint as member_fingerprint
 from .log import (
     Heads,
     ValidLine,
@@ -99,6 +100,7 @@ class PendingMember:
     member_id: str
     admissible: bool
     reason: str
+    email: str = ""  # as declared by the member for this provider; not verified on a storage without attestation
 
 
 @dataclass
@@ -109,7 +111,7 @@ class SyncReport:
     active: list[str]
     issues: list[Issue]
     pending: list[PendingMember]
-    access_without_key: list[dict[str, str]]
+    access_without_key: list[dict[str, str]] | None  # None: access list unavailable for this storage
     repaired: list[str]
 
 
@@ -154,7 +156,7 @@ class ListEngine:
         self._fetch_issues: list[Issue] = []
         self._issues: list[Issue] = []
         self._repaired: list[str] = []
-        self._access_warnings: list[dict[str, str]] = []
+        self._access_warnings: list[dict[str, str]] | None = [] if adapter.capabilities.access_list else None
 
     # ------------------------------------------------------------ properties
     @property
@@ -261,6 +263,9 @@ class ListEngine:
         local = [k[4:] for k in self.store.keys("raw/")]
         self._fetch_issues = []
         self._repaired = []
+        # § 10.4: conflict copies left by a sync client are reported and otherwise ignored
+        for path in sorted(getattr(self.adapter, "conflict_copies", lambda _f: [])(self.folder)):
+            self._fetch_issues.append(Issue(path, "conflict copy"))
         for path in sorted({p for p in by_path if RE_FILE.match(p)} | set(local)):
             meta = by_path.get(path)
             r: bytes | None = None
@@ -469,12 +474,17 @@ class ListEngine:
                 continue  # the wrapper may be admitted by entries not read yet
             self._keys.setdefault(epoch, {})[kid] = key
 
+    def _declared_email(self, member_id: str) -> str:
+        m = self._members.get(member_id)
+        acct = next((a for a in m[0]["accounts"] if a["provider"] == self.adapter.provider), None) if m else None
+        return acct["email"] if acct else ""
+
     def report(self) -> SyncReport:
         pending = []
         for mid in sorted(self._members):
             if mid not in self.ms.members and mid not in self.ms.gone:
                 why = self._admissibility(mid)
-                pending.append(PendingMember(mid, why is None, why or "ok"))
+                pending.append(PendingMember(mid, why is None, why or "ok", self._declared_email(mid)))
         return SyncReport(
             epoch=self.ms.current,
             heads=list(self.ms.heads),
@@ -486,7 +496,11 @@ class ListEngine:
             repaired=list(self._repaired),
         )
 
-    def check_access(self) -> list[dict[str, str]]:
+    def check_access(self) -> list[dict[str, str]] | None:
+        """Accounts with access that are not members, or None when the storage has no access list."""
+        if not self.adapter.capabilities.access_list:
+            self._access_warnings = None
+            return None
         known = {
             a["account_id"]
             for mid in self.ms.members
@@ -573,8 +587,8 @@ class ListEngine:
                     self._publish_key(epoch, key, self.ms.members)
 
     # ------------------------------------------------------------ admission / members
-    def _admissibility(self, member_id: str) -> str | None:
-        """None if admissible, otherwise the reason for refusal."""
+    def _admissibility(self, member_id: str, fingerprint: str | None = None) -> str | None:
+        """None if admissible, otherwise the reason for refusal (FORMAT.md § 8.5)."""
         m = self._members.get(member_id)
         if m is None:
             return "document missing"
@@ -584,16 +598,22 @@ class ListEngine:
         acct = next((a for a in doc["accounts"] if a["provider"] == self.adapter.provider), None)
         if acct is None:
             return "no account declared for this provider"
-        mb = meta.modified_by
-        if not mb or mb.get("accountId") != acct["account_id"]:
-            return "modifiedBy ≠ declared account"
-        if mb.get("email") is not None and mb["email"].lower() != acct["email"].lower():
-            return "modifiedBy.email ≠ declared email"
         if not any(
             i["provider"] == self.adapter.provider and i["email"].lower() == acct["email"].lower()
             for i in self.ms.invites
         ):
             return "no valid invitation for this email"
+        if not self.adapter.capabilities.attestation:
+            # no provider attestation: the admitting member vouches for the identity, out of band
+            if fingerprint is None:
+                return "fingerprint confirmation required"
+            expected = member_fingerprint(from_b64(doc["ed25519_pub"]), doc["age_recipient"])
+            return None if fingerprint.lower().split() == expected else "fingerprint mismatch"
+        mb = meta.modified_by
+        if not mb or mb.get("accountId") != acct["account_id"]:
+            return "modifiedBy ≠ declared account"
+        if mb.get("email") is not None and mb["email"].lower() != acct["email"].lower():
+            return "modifiedBy.email ≠ declared email"
         return None
 
     def _require_current(self) -> EpochNode:
@@ -626,12 +646,16 @@ class ListEngine:
         devices = [d["device_id"] for d in m[0]["devices"]] if m else []
         return {d: heads[d] for d in devices if d in heads and d != skip}
 
-    def admit_pending(self) -> list[str]:
-        """Admits consistent invitees: wraps every key held, of every epoch, then writes an admit entry."""
+    def admit_pending(self, fingerprints: dict[str, str] | None = None) -> list[str]:
+        """Admits consistent invitees: wraps every key held, of every epoch, then writes an admit entry.
+
+        On a storage without attestation nobody is admitted automatically: `fingerprints` maps a member id
+        to the six words the admitting member obtained from the invitee out of band.
+        """
         cur = self._require_current()
         done: list[str] = []
         for mid in sorted(self._members):
-            if mid in self.ms.members or self._admissibility(mid) is not None:
+            if mid in self.ms.members or self._admissibility(mid, (fingerprints or {}).get(mid)) is not None:
                 continue
             for epoch, ks in list(self._keys.items()):
                 for key in list(ks.values()):
@@ -639,6 +663,16 @@ class ListEngine:
             self._append_membership(cur.id, {"op": "admit", "member": mid})
             done.append(mid)
         return done
+
+    def admit(self, member_id: str, fingerprint: str | None = None) -> None:
+        """Admits one pending member, or raises with the reason (wrong fingerprint, no invitation, ...)."""
+        self._require_current()
+        if member_id in self.ms.members:
+            raise ValueError("already a member")
+        why = self._admissibility(member_id, fingerprint)
+        if why is not None:
+            raise ValueError(f"cannot admit: {why}")
+        self.admit_pending({member_id: fingerprint} if fingerprint is not None else None)
 
     def invite(self, email: str) -> None:
         cur = self._require_current()

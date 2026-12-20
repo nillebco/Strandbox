@@ -156,8 +156,7 @@ def validate_chain(data: bytes, start: ChainCursor, check: Callable[[dict[str, A
         cursor = ChainCursor(nl + 1, line["seq"], h)
         valid.append(ValidLine(index, raw, h, line, nl + 1))
         pos = nl + 1
-    if pos < len(data):
-        return ChainResult(valid, cursor, (index + 1, "incomplete last line"))
+    # A trailing remainder without a newline is not read yet: neither accepted nor an anomaly (§ 9.2).
     return ChainResult(valid, cursor)
 
 

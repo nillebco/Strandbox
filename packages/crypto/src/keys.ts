@@ -225,7 +225,7 @@ export async function unwrapListKey(
 
 // ---------------------------------------------------------------- empreinte
 
-/** Empreinte courte : 6 mots BIP39 = 66 premiers bits de SHA-256("strandbox/v1/fingerprint\n" + ed25519_pub(b64) + "\n" + age_recipient). */
+/** Fingerprint: 6 BIP39 words = first 66 bits of SHA-256("strandbox/v1/fingerprint\n" + ed25519_pub (b64) + "\n" + age_recipient). */
 export function fingerprint(edPub: Uint8Array, ageRecipient: string): string[] {
   const h = sha256(utf8(`strandbox/v1/fingerprint\n${b64(edPub)}\n${ageRecipient}`));
   let bits = 0n;

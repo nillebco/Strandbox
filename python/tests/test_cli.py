@@ -19,6 +19,8 @@ def test_cli_end_to_end(tmp_path, monkeypatch):
     rec = tmp_path / "recovery.txt"
     out = run(
         "init",
+        "--storage",
+        "simulated",
         "--home",
         home,
         "--account-id",
@@ -63,6 +65,10 @@ def test_cli_owner_commands(tmp_path, monkeypatch):
         home, rec = tmp_path / f"home-{name}", tmp_path / f"rec-{name}.txt"
         run(
             "init",
+            "--storage",
+            "simulated",
+            "--storage",
+            "simulated",
             "--home",
             home,
             "--account-id",

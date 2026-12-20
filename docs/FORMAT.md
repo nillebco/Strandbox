@@ -293,7 +293,7 @@ A storage adapter declares what the storage guarantees; the kernel chooses its r
 **Reading a storage that delivers files loosely** (a folder kept in sync by a desktop client):
 
 - only the paths of § 3 are format files; every other file is ignored (temporary files, OS metadata, placeholders);
-- a non-format file located in a format directory whose name starts with the name of a format file up to its extension — a conflict copy such as `d_abc (conflicted copy).jsonl` or `<member-id> (1).json` — is reported as the sync issue `conflict copy` (with its path) and otherwise ignored;
+- a non-format file located in a format directory and named `<stem><anything><extension>`, where `<stem>` and `<extension>` are those of a format file of that directory (`list` + `.json`, a member id + `.json` or `.age`, a device id + `.jsonl`) — a conflict copy such as `d_… (conflicted copy).jsonl` or `<member-id> (1).json` — is reported as the sync issue `conflict copy` (with its path) and otherwise ignored;
 - a file shorter than the local copy is reported as `file truncated` (§ 10.2) even though it may only be late; the client keeps serving its copy, and the issue disappears when the file is complete.
 
 ### 10.5 Fingerprint

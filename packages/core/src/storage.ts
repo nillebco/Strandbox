@@ -1,5 +1,5 @@
 /** Storage interface (spec § Storage adapters). The sync engine knows no provider. */
-export type Provider = "dropbox" | "gdrive" | "proton" | "memory" | "local";
+export type Provider = "dropbox" | "gdrive" | "proton" | "memory" | "local" | "synced";
 
 /** Stable reference to a list folder: a provider id, never a path. */
 export interface FolderRef {
@@ -49,8 +49,22 @@ export class MemoryStore implements LocalStore {
   }
 }
 
+/** What a storage guarantees (FORMAT.md § 10.4). The kernel picks its rules from these, not from a provider name. */
+export interface Capabilities {
+  /** The storage tells which account last wrote a file (`modifiedBy`). */
+  readonly attestation: boolean;
+  /** The storage can list who has access, and share / unshare by email. */
+  readonly accessList: boolean;
+  /** Create-only writes and revision checks are enforced by the storage itself. */
+  readonly createOnly: boolean;
+}
+export const FULL_CAPABILITIES: Capabilities = { attestation: true, accessList: true, createOnly: true };
+
 export interface StorageAdapter {
   readonly provider: Provider;
+  readonly capabilities: Capabilities;
+  /** Optional: non-format files that look like conflict copies of format files (reported as `conflict copy`). */
+  conflictCopies?(folder: FolderRef): Promise<string[]>;
   account(): Promise<{ accountId: string; email: string }>;
   pickFolder(): Promise<FolderRef>;
   createFolder(name: string): Promise<FolderRef>;

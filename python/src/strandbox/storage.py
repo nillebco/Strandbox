@@ -1,4 +1,8 @@
-"""Storage interface (mirror of StorageAdapter) and a "local directory" adapter for the POC.
+"""Storage interface (mirror of StorageAdapter) and two directory adapters.
+
+- `LocalDirAdapter`: a simulated provider, the test double (attestation, ACL, conditional writes).
+- `SyncedDirAdapter`: a real directory kept in sync by a desktop client (Proton Drive, Dropbox, Google Drive):
+  no attestation, no access list, conditional writes only local. See docs/proposals/0002.
 
 The local directory mimics a provider: list files + metadata under `.meta/`:
 - `.meta/acl.json`      : {"owner": accountId, "access": [{"accountId", "email"}]}
@@ -11,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -32,6 +37,15 @@ class FileMeta:
     modified_by: dict[str, str] | None = None
 
 
+@dataclass(frozen=True)
+class Capabilities:
+    """What a storage guarantees (FORMAT.md § 10.4). The kernel picks its rules from these, not from a name."""
+
+    attestation: bool  # the storage tells which account last wrote a file (modified_by)
+    access_list: bool  # the storage can list who has access, and share / unshare by email
+    create_only: bool  # create-only writes and revision checks are enforced by the storage itself
+
+
 class StorageConflictError(Exception):
     pass
 
@@ -50,6 +64,7 @@ class StorageAccessError(Exception):
 
 class StorageAdapter(Protocol):
     provider: str
+    capabilities: Capabilities
 
     def account(self) -> dict[str, str]: ...
     def pick_folder(self) -> FolderRef: ...
@@ -68,6 +83,8 @@ def _rev(data: bytes) -> str:
 
 class LocalDirAdapter:
     """One list = one local directory. `folder.id` = absolute path of the directory."""
+
+    capabilities = Capabilities(attestation=True, access_list=True, create_only=True)
 
     def __init__(self, provider: str, account_id: str, email: str, base: Path | None = None):
         self.provider = provider
@@ -256,3 +273,153 @@ class FileStore:
             return []
         out = [p.relative_to(self._root).as_posix() for p in self._root.rglob("*") if p.is_file()]
         return sorted(k for k in out if k.startswith(prefix) and not k.endswith(".tmp"))
+
+
+# ------------------------------------------------------------------ a folder kept in sync by a desktop client
+
+FORMAT_PATHS = [
+    re.compile(r"^list\.json$"),
+    re.compile(r"^members/[a-z2-7]{24}\.json$"),
+    re.compile(r"^keys/e_[a-z2-7]{32}/k_[a-z2-7]{16}/[a-z2-7]{24}\.age$"),
+    re.compile(r"^(log|membership)/d_[a-z2-7]{16}\.jsonl$"),
+]
+# (directory, name): a non-format file there named <stem><anything><extension> is a conflict copy
+_CONFLICT_SPOTS = [
+    (re.compile(r"^$"), re.compile(r"^list.+\.json$")),
+    (re.compile(r"^members$"), re.compile(r"^[a-z2-7]{24}.+\.json$")),
+    (re.compile(r"^keys/e_[a-z2-7]{32}/k_[a-z2-7]{16}$"), re.compile(r"^[a-z2-7]{24}.+\.age$")),
+    (re.compile(r"^(log|membership)$"), re.compile(r"^d_[a-z2-7]{16}.+\.jsonl$")),
+]
+TMP_MARK = ".sb-tmp-"
+
+
+def is_format_path(path: str) -> bool:
+    """Is `path` one of the file paths of FORMAT.md § 3?"""
+    return any(r.match(path) for r in FORMAT_PATHS)
+
+
+def is_conflict_copy(path: str) -> bool:
+    """A non-format file sitting where a format file would be, named <stem><anything><extension> (§ 10.4)."""
+    if is_format_path(path):
+        return False
+    directory, _, name = path.rpartition("/")
+    if name.startswith(".") or TMP_MARK in name:
+        return False
+    return any(d.match(directory) and n.match(name) for d, n in _CONFLICT_SPOTS)
+
+
+class SyncedDirAdapter:
+    """A list directory that a desktop sync client keeps in sync between machines and accounts.
+
+    Nothing here is written by more than one device and there is no shared metadata. Sharing the folder is
+    done by the user in the provider's own app: `share` and `unshare` do nothing. `account_id` and `email`
+    are self-declared labels: nothing checks them.
+    """
+
+    provider = "synced"
+    capabilities = Capabilities(attestation=False, access_list=False, create_only=False)
+
+    def __init__(self, account_id: str, email: str, base: Path | None = None):
+        self._acct = {"accountId": account_id, "email": email}
+        self._base = base
+
+    def account(self) -> dict[str, str]:
+        return dict(self._acct)
+
+    def folder(self, path: Path | str) -> FolderRef:
+        return FolderRef(self.provider, str(Path(path).resolve()))
+
+    def pick_folder(self) -> FolderRef:
+        raise StorageNotFoundError("pick_folder: pass the folder explicitly on the CLI")
+
+    def create_folder(self, name: str) -> FolderRef:
+        """The directory may already exist (a folder shared beforehand) but must not hold a list yet."""
+        if self._base is None:
+            raise StorageNotFoundError("no base directory")
+        root = (self._base / name).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        if (root / "list.json").exists():
+            raise StorageExistsError("list.json")
+        return FolderRef(self.provider, str(root))
+
+    @staticmethod
+    def _root(folder: FolderRef) -> Path:
+        root = Path(folder.id)
+        if not root.is_dir():
+            raise StorageNotFoundError(folder.id)
+        return root
+
+    @staticmethod
+    def _walk(root: Path) -> list[str]:
+        return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+
+    def list(self, folder: FolderRef, path: str) -> list[FileMeta]:
+        """Only format files: everything else a sync client or an OS leaves around is ignored."""
+        root = self._root(folder)
+        prefix = "" if path == "" else path.rstrip("/") + "/"
+        out: list[FileMeta] = []
+        for rel in self._walk(root):
+            if not rel.startswith(prefix) or not is_format_path(rel):
+                continue
+            try:
+                data = (root / rel).read_bytes()
+            except OSError:
+                continue  # vanished or not readable yet (placeholder, download in progress)
+            out.append(FileMeta(rel, _rev(data), len(data), None))
+        return out
+
+    def conflict_copies(self, folder: FolderRef) -> list[str]:
+        return [rel for rel in self._walk(self._root(folder)) if is_conflict_copy(rel)]
+
+    def read(self, folder: FolderRef, path: str) -> bytes:
+        p = self._root(folder) / path
+        if not is_format_path(path) or not p.is_file():
+            raise StorageNotFoundError(path)
+        return p.read_bytes()
+
+    def write(
+        self, folder: FolderRef, path: str, data: bytes, if_rev: str | None = None, create_only: bool = False
+    ) -> FileMeta:
+        """Atomic on the local disk (temporary file + rename, or an exclusive hard link for create-only).
+
+        The conditions only hold locally: another machine can still create the same path, and the sync
+        client then keeps one file and renames the other (reported as a conflict copy).
+        """
+        if not is_format_path(path):
+            raise StorageAccessError(f"path outside the folder: {path}")
+        p = self._root(folder) / path
+        cur = _rev(p.read_bytes()) if p.is_file() else None
+        if create_only or if_rev is None:
+            if cur is not None:
+                raise StorageExistsError(path)
+        elif cur != if_rev:
+            raise StorageConflictError(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f".{p.name}{TMP_MARK}{os.urandom(6).hex()}")
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            if cur is None:
+                try:
+                    os.link(tmp, p)  # fails if the path appeared meanwhile
+                except FileExistsError as e:
+                    raise StorageExistsError(path) from e
+                except OSError:
+                    os.replace(tmp, p)  # file system without hard links
+            else:
+                os.replace(tmp, p)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+        return FileMeta(path, _rev(data), len(data), None)
+
+    def share(self, folder: FolderRef, email: str) -> None:
+        """Nothing to do here: the user shares the folder in the provider's own app."""
+
+    def unshare(self, folder: FolderRef, email: str) -> None:
+        """Nothing to do here: the user stops sharing the folder in the provider's own app."""
+
+    def list_access(self, folder: FolderRef) -> list[dict[str, str]]:
+        raise StorageAccessError("access list unavailable for this storage")

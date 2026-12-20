@@ -1,7 +1,7 @@
 """strandbox-tasks: minimal agent CLI operating on a list stored in a local directory.
 
 The agent "home" directory contains:
-- config.json   : {"provider", "account_id", "email"} (simulated storage account)
+- config.json   : {"storage", "provider", "account_id", "email"}
 - identity.enc  : encrypted identity bundle (unlocked with the recovery key, no passkey on the CLI)
 - device.key    : Ed25519 seed of the dedicated device key (base64, mode 0600)
 The recovery phrase is read from $STRANDBOX_RECOVERY_PHRASE or from the --recovery-file file.
@@ -29,7 +29,7 @@ from strandbox.keys import (
     recovery_key_to_phrase,
     seal_identity,
 )
-from strandbox.storage import FileStore, LocalDirAdapter
+from strandbox.storage import FileStore, LocalDirAdapter, SyncedDirAdapter
 from strandbox.ydoc import set_settings
 
 from .api import TaskList
@@ -62,8 +62,17 @@ def _load(home: Path, recovery_file: Path | None) -> tuple[LocalDirAdapter, Me]:
         json.loads((home / "identity.enc").read_text()), recovery_key_from_phrase(phrase)
     )
     device = device_from_seed(from_b64((home / "device.key").read_text().strip()))
-    adapter = LocalDirAdapter(cfg["provider"], cfg["account_id"], cfg["email"], base=Path.cwd())
+    adapter: LocalDirAdapter | SyncedDirAdapter
+    if cfg.get("storage", "simulated") == "synced":
+        adapter = SyncedDirAdapter(cfg["account_id"], cfg["email"], base=Path.cwd())
+    else:
+        adapter = LocalDirAdapter(cfg["provider"], cfg["account_id"], cfg["email"], base=Path.cwd())
     return adapter, Me(identity_from_bundle(bundle), device)
+
+
+def _manual(adapter: LocalDirAdapter | SyncedDirAdapter) -> bool:
+    """Is sharing done by hand in the provider's app (no access list on this storage)?"""
+    return not adapter.capabilities.access_list
 
 
 def _store(home: Path, lst: Path) -> FileStore:
@@ -84,12 +93,21 @@ def _print(obj: Any) -> None:
 @app.command()
 def init(
     home: HomeOpt,
-    account_id: Annotated[str, typer.Option()],
-    email: Annotated[str, typer.Option()],
-    provider: Annotated[str, typer.Option()] = "local",
+    email: Annotated[str, typer.Option(help="Your email: a label the others will see. Nothing verifies it.")],
+    account_id: Annotated[str | None, typer.Option(help="Account label (default: the email)")] = None,
+    storage: Annotated[
+        str,
+        typer.Option(
+            help="synced: a folder kept in sync by a desktop client (Proton Drive, Dropbox, Google Drive). "
+            "simulated: the provider simulation used by the tests."
+        ),
+    ] = "synced",
+    provider: Annotated[str, typer.Option(help="Provider name, simulated storage only")] = "local",
     recovery_out: Annotated[Path | None, typer.Option(help="Write the phrase here (0600)")] = None,
 ) -> None:
     """Generates the identity, the dedicated device key and the recovery key."""
+    if storage not in ("synced", "simulated"):
+        raise typer.BadParameter("storage must be 'synced' or 'simulated'")
     home.mkdir(parents=True, exist_ok=True)
     if (home / "identity.enc").exists():
         raise typer.BadParameter("identity already exists")
@@ -97,7 +115,13 @@ def init(
     rk = generate_recovery_key()
     (home / "identity.enc").write_text(json.dumps(seal_identity(bundle_of(ident), [], rk)))
     _write_secret(home / "device.key", b64(generate_device().seed))
-    (home / "config.json").write_text(json.dumps({"provider": provider, "account_id": account_id, "email": email}))
+    cfg = {
+        "storage": storage,
+        "provider": SyncedDirAdapter.provider if storage == "synced" else provider,
+        "account_id": account_id or email,
+        "email": email,
+    }
+    (home / "config.json").write_text(json.dumps(cfg))
     phrase = recovery_key_to_phrase(rk)
     if recovery_out:
         _write_secret(recovery_out, phrase)
@@ -118,7 +142,10 @@ def whoami(home: HomeOpt, recovery_file: RecOpt = None) -> None:
 
 @app.command()
 def create(home: HomeOpt, lst: ListArg, name: Annotated[str, typer.Option()], recovery_file: RecOpt = None) -> None:
-    """Creates a new list in the given directory (which must not exist)."""
+    """Creates a new list in the given directory.
+
+    Synced storage: the directory may already exist (the folder you shared), but must not hold a list.
+    """
     adapter, me = _load(home, recovery_file)
     adapter._base = lst.resolve().parent
     list_store = FileStore(home / "store" / "pending")
@@ -134,6 +161,11 @@ def join(home: HomeOpt, lst: ListArg, recovery_file: RecOpt = None) -> None:
     """Opens a shared list: writes members/<me>.json (pending admission)."""
     e = _open(home, recovery_file, lst)
     typer.echo("active member" if e.has_key() else "pending admission")
+    if not e.has_key() and not e.adapter.capabilities.attestation:
+        me = e.me.identity
+        typer.echo(f"member id: {me.member_id}")
+        typer.echo("fingerprint: " + " ".join(fingerprint(me.ed_pub, me.age_recipient)))
+        typer.echo("Give your member id and these six words to a member over another channel (call, in person).")
 
 
 @app.command()
@@ -161,7 +193,9 @@ def sync(
             "issues": [i.as_dict() for i in r.issues],
             "repaired": repaired,
             "pending": [p.__dict__ for p in r.pending],
-            "access_without_key": r.access_without_key,
+            "access_without_key": r.access_without_key
+            if r.access_without_key is not None
+            else "access list unavailable for this storage",
         }
     )
 
@@ -250,14 +284,33 @@ def delete(home: HomeOpt, lst: ListArg, task_id: str, recovery_file: RecOpt = No
 
 @app.command()
 def invite(home: HomeOpt, lst: ListArg, email: str, recovery_file: RecOpt = None) -> None:
-    """Shares the folder and writes a signed invite entry."""
-    _open(home, recovery_file, lst).invite(email)
+    """Writes a signed invite entry (and shares the folder when the storage can)."""
+    e = _open(home, recovery_file, lst)
+    e.invite(email)
+    if _manual(e.adapter):
+        typer.echo(f"Invitation recorded. Now share this folder with {email} in your storage provider's app.")
 
 
 @app.command()
-def admit(home: HomeOpt, lst: ListArg, recovery_file: RecOpt = None) -> None:
-    """Admits consistent invitees (modifiedBy, invitation, signature)."""
-    for m in _open(home, recovery_file, lst).admit_pending():
+def admit(
+    home: HomeOpt,
+    lst: ListArg,
+    member: Annotated[str | None, typer.Option(help="Member id to admit (required on synced storage)")] = None,
+    fingerprint_words: Annotated[
+        str | None,
+        typer.Option("--fingerprint", help="The six words the invitee read to you over another channel"),
+    ] = None,
+    recovery_file: RecOpt = None,
+) -> None:
+    """Admits invitees. Synced storage: one member at a time, with the fingerprint they gave you out of band."""
+    e = _open(home, recovery_file, lst)
+    if member is not None:
+        e.admit(member, fingerprint_words)
+        typer.echo(member)
+        return
+    if not e.adapter.capabilities.attestation:
+        raise typer.BadParameter('this storage has no attestation: use --member ID --fingerprint "six words"')
+    for m in e.admit_pending():
         typer.echo(m)
 
 
@@ -270,9 +323,17 @@ def remove(
     recovery_file: RecOpt = None,
 ) -> None:
     """Owner only. Removes a member: unshare + signed entry. Without --rotate the key does not change."""
-    epoch = _open(home, recovery_file, lst).remove(member_id, rotate=rotate)
+    e = _open(home, recovery_file, lst)
+    email = e._declared_email(member_id)
+    epoch = e.remove(member_id, rotate=rotate)
     if epoch:
         typer.echo(epoch)
+    if _manual(e.adapter):
+        typer.echo(
+            f"Removal recorded. Now stop sharing this folder with {email} in your storage provider's app.", err=True
+        )
+        if not epoch:
+            typer.echo("Until you do (or rotate), they can still read and write the list.", err=True)
 
 
 @app.command()
@@ -290,7 +351,10 @@ def transfer(home: HomeOpt, lst: ListArg, member_id: str, recovery_file: RecOpt 
 @app.command()
 def leave(home: HomeOpt, lst: ListArg, recovery_file: RecOpt = None) -> None:
     """Leaves the list (any member except the owner, who must transfer ownership first)."""
-    _open(home, recovery_file, lst).leave()
+    e = _open(home, recovery_file, lst)
+    e.leave()
+    if _manual(e.adapter):
+        typer.echo("You left the list. You can now remove the folder from your storage provider's app.")
 
 
 if __name__ == "__main__":
