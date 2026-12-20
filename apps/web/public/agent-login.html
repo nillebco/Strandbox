@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Strandbox agent sign-in</title>
+    <meta name="robots" content="noindex" />
+    <meta name="referrer" content="no-referrer" />
+    <link rel="stylesheet" href="/agent-login.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Strandbox agent sign-in</h1>
+      <p>
+        This page connects the <strong>Google account of a Strandbox agent</strong> (the Python CLI or MCP server) and shows its Google
+        refresh token <strong>once</strong>, for you to store in your password manager. It is meant to be opened by
+        <code>strandbox login</code>.
+      </p>
+      <p class="muted">
+        Use the agent's own Google account (a dedicated account, not yours): the agent gets full Google Drive access to that account. The
+        token is shown here and nowhere else: this page stores nothing, and the Strandbox server keeps nothing. See
+        <a href="https://github.com/nillebco/Strandbox/blob/main/docs/proposals/0007-python-agent.md">proposal 0007</a>.
+      </p>
+      <button id="signin" type="button" disabled>Sign in with the agent's Google account</button>
+      <p id="status" class="muted" role="status"></p>
+      <p id="error" class="error" role="alert"></p>
+      <section id="result" class="card" hidden>
+        <h2>Refresh token</h2>
+        <p>Connected Google account: <strong id="account"></strong></p>
+        <p>
+          Store it now (for example paste it at the <code>strandbox login</code> prompt, or into a Proton Pass note), then close this tab.
+          Anyone with this token can use the agent's Google Drive until you revoke Strandbox at
+          <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.
+        </p>
+        <label for="token">Refresh token (<code>STRANDBOX_GOOGLE_REFRESH</code>)</label>
+        <textarea id="token" readonly spellcheck="false" autocomplete="off"></textarea>
+        <button id="copy" type="button" class="secondary">Copy</button>
+        <button id="clear" type="button" class="secondary">Clear from this page</button>
+      </section>
+      <p class="muted"><a href="/">Back to Strandbox</a></p>
+    </main>
+    <script src="/agent-login.js" type="module"></script>
+  </body>
+</html>

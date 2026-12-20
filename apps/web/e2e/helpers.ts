@@ -32,7 +32,8 @@ export async function mockApi(context: BrowserContext, opts: { token: string; ex
     calls.push({ route: name, body });
     if (req.method() !== "POST" || req.headers()["x-requested-with"] !== "XmlHttpRequest")
       return route.fulfill({ status: 403, json: { error: "missing_header" } });
-    if (name === "status") return route.fulfill({ json: { available: state.available } });
+    if (name === "status")
+      return route.fulfill({ json: { available: state.available, client_id: "test-client.apps.googleusercontent.com" } });
     if (name === "token")
       return route.fulfill({
         json: { access_token: opts.token, expires_in: state.expiresIn, refresh_token: `refresh-for-${String(body.code)}`, scope: "drive" },
