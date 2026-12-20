@@ -13,7 +13,7 @@ export function passkeyUnlockError(e: unknown): Error {
   if (e instanceof Error && /invalid tag/i.test(e.message))
     return new Error(
       "This passkey did not unlock your identity. Some password managers return a different secret on each device or browser " +
-        "for the same passkey. Unlock with your 24-word recovery phrase instead.",
+        "for the same passkey. Unlock with your 24-word recovery phrase instead, then add a passkey for this device.",
     );
   return e as Error;
 }

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type AppSpec, UnsupportedAppError, ListEngine as V2Engine, v1 } from "@strandbox/core";
 import {
+  addPrfWrap,
   aeadSeal,
   b64,
   canonicalize,
@@ -21,8 +22,10 @@ import {
   PRF_SALT,
   recoveryKeyFromPhrase,
   recoveryKeyToPhrase,
+  removeWrap,
   signObject,
   ulid,
+  unsealIdentityWithRecovery,
   utf8,
 } from "@strandbox/crypto";
 import { MemoryCloud } from "@strandbox/storage-memory";
@@ -97,6 +100,20 @@ describe("v1 primitive vectors (identical TS ↔ Python)", () => {
     const d = new age.Decrypter();
     d.addIdentity(a.identity);
     expect(b64(await d.decrypt(fromB64(a.ciphertext_b64)))).toBe(a.plaintext_b64);
+  });
+  it("identity.enc vector: a passkey added later opens it, the existing wraps still do", async () => {
+    const v = P.identity_enc;
+    const file = v.file as IdentityFile;
+    const { dek } = unsealIdentityWithRecovery(file, fromHex(v.recovery_hex));
+    const more = addPrfWrap(file, dek, { credentialId: "added-later", prfOutput: new Uint8Array(32).fill(0x5a) });
+    expect(more.ct).toBe(file.ct);
+    for (const b of [
+      openIdentityWithPrf(more, "added-later", new Uint8Array(32).fill(0x5a)),
+      openIdentityWithPrf(more, v.prf.credential_id, fromHex(v.prf.prf_hex)),
+      openIdentityWithRecovery(more, fromHex(v.recovery_hex)),
+      openIdentityWithRecovery(removeWrap(more, v.prf.credential_id), fromHex(v.recovery_hex)),
+    ])
+      expect((await identityFromBundle(b)).memberId).toBe(v.member_id);
   });
 });
 

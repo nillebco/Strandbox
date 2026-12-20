@@ -5,6 +5,7 @@ from strandbox.ids import member_id_from_pub, ulid
 from strandbox.jcs import canonicalize
 from strandbox.keys import (
     PRF_SALT,
+    add_prf_wrap,
     bundle_of,
     device_from_seed,
     fingerprint,
@@ -19,7 +20,10 @@ from strandbox.keys import (
     open_identity_with_recovery,
     recovery_key_from_phrase,
     recovery_key_to_phrase,
+    remove_wrap,
     seal_identity,
+    unseal_identity_with_prf,
+    unseal_identity_with_recovery,
     unwrap_list_key,
     wrap_list_key,
 )
@@ -107,6 +111,49 @@ def test_identity_file():
     with pytest.raises(Exception):  # noqa: B017
         open_identity_with_recovery(f, generate_recovery_key())
     assert "AGE-SECRET" not in repr(ident)
+
+
+def _ids(f):
+    return [w.get("credential_id") or w["kind"] for w in f["wraps"]]
+
+
+def test_identity_file_add_replace_remove_passkey_wrap():
+    ident = generate_identity()
+    rk = generate_recovery_key()
+    f = seal_identity(bundle_of(ident), [("cred-A", fake_prf(7))], rk)
+    bundle, dek = unseal_identity_with_recovery(f, rk)
+    assert bundle["age_identity"] == ident.age_identity
+    assert unseal_identity_with_prf(f, "cred-A", fake_prf(7))[1] == dek
+
+    added = add_prf_wrap(f, dek, "cred-B", fake_prf(9))
+    assert (added["nonce"], added["ct"]) == (f["nonce"], f["ct"])
+    assert _ids(added) == ["cred-A", "cred-B", "recovery"]
+    assert added["wraps"][0] == f["wraps"][0] and added["wraps"][2] == f["wraps"][1]
+    assert len(f["wraps"]) == 2
+    for cred, prf in (("cred-A", fake_prf(7)), ("cred-B", fake_prf(9))):
+        assert open_identity_with_prf(added, cred, prf)["age_identity"] == ident.age_identity
+    assert open_identity_with_recovery(added, rk)["age_identity"] == ident.age_identity
+
+    replaced = add_prf_wrap(added, dek, "cred-A", fake_prf(10))
+    assert _ids(replaced) == ["cred-A", "cred-B", "recovery"]
+    assert open_identity_with_prf(replaced, "cred-A", fake_prf(10))["age_identity"] == ident.age_identity
+    with pytest.raises(Exception):  # noqa: B017
+        open_identity_with_prf(replaced, "cred-A", fake_prf(7))
+    assert open_identity_with_prf(replaced, "cred-B", fake_prf(9))["age_identity"] == ident.age_identity
+
+    removed = remove_wrap(replaced, "cred-A")
+    assert _ids(removed) == ["cred-B", "recovery"]
+    with pytest.raises(ValueError, match="no wrap for this passkey"):
+        open_identity_with_prf(removed, "cred-A", fake_prf(10))
+    with pytest.raises(ValueError, match="no wrap for this passkey"):
+        remove_wrap(removed, "cred-A")
+    assert open_identity_with_recovery(remove_wrap(removed, "cred-B"), rk)["age_identity"] == ident.age_identity
+
+    other = seal_identity(bundle_of(generate_identity()), [], generate_recovery_key())
+    with pytest.raises(ValueError, match="this key does not open this identity file"):
+        add_prf_wrap(other, dek, "cred-C", fake_prf(1))
+    with pytest.raises(ValueError, match="a passkey wrap needs a credential id"):
+        add_prf_wrap(f, dek, "", fake_prf(1))
 
 
 def test_list_key_wrap():

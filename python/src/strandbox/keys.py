@@ -147,7 +147,8 @@ def _open_with_dek(f: dict[str, Any], dek: bytes) -> dict[str, Any]:
     return b
 
 
-def open_identity_with_recovery(f: dict[str, Any], recovery_key: bytes) -> dict[str, Any]:
+def unseal_identity_with_recovery(f: dict[str, Any], recovery_key: bytes) -> tuple[dict[str, Any], bytes]:
+    """Returns (bundle, dek). The DEK is secret: keep it in memory only, to add a passkey wrap."""
     if f.get("v") != 1:
         raise ValueError("identity.enc: unknown version")
     w = next((x for x in f["wraps"] if x["kind"] == "recovery"), None)
@@ -155,10 +156,11 @@ def open_identity_with_recovery(f: dict[str, Any], recovery_key: bytes) -> dict[
         raise ValueError("no recovery wrap")
     kek = kek_from_recovery(recovery_key)
     dek = aead_open(kek, from_b64(w["nonce"]), from_b64(w["ct"]), _wrap_aad("recovery"))
-    return _open_with_dek(f, dek)
+    return _open_with_dek(f, dek), dek
 
 
-def open_identity_with_prf(f: dict[str, Any], credential_id: str, prf_output: bytes) -> dict[str, Any]:
+def unseal_identity_with_prf(f: dict[str, Any], credential_id: str, prf_output: bytes) -> tuple[dict[str, Any], bytes]:
+    """Returns (bundle, dek). The DEK is secret: keep it in memory only, to add a passkey wrap."""
     if f.get("v") != 1:
         raise ValueError("identity.enc: unknown version")
     w = next(
@@ -169,7 +171,60 @@ def open_identity_with_prf(f: dict[str, Any], credential_id: str, prf_output: by
         raise ValueError("no wrap for this passkey")
     kek = kek_from_prf(prf_output)
     dek = aead_open(kek, from_b64(w["nonce"]), from_b64(w["ct"]), _wrap_aad("prf", credential_id))
-    return _open_with_dek(f, dek)
+    return _open_with_dek(f, dek), dek
+
+
+def open_identity_with_recovery(f: dict[str, Any], recovery_key: bytes) -> dict[str, Any]:
+    return unseal_identity_with_recovery(f, recovery_key)[0]
+
+
+def open_identity_with_prf(f: dict[str, Any], credential_id: str, prf_output: bytes) -> dict[str, Any]:
+    return unseal_identity_with_prf(f, credential_id, prf_output)[0]
+
+
+def add_prf_wrap(f: dict[str, Any], dek: bytes, credential_id: str, prf_output: bytes) -> dict[str, Any]:
+    """Copy of the file with a passkey wrap of `dek`; the bundle and the other wraps are kept as they are.
+
+    A wrap of the same credential is replaced in place (one passkey can give another PRF output on another client).
+    """
+    if f.get("v") != 1:
+        raise ValueError("identity.enc: unknown version")
+    if not credential_id:
+        raise ValueError("a passkey wrap needs a credential id")
+    try:
+        _open_with_dek(f, dek)
+    except Exception:
+        raise ValueError("this key does not open this identity file") from None
+    n = random_bytes(XNONCE_LEN)
+    ct = aead_seal(kek_from_prf(prf_output), n, dek, _wrap_aad("prf", credential_id))
+    w = {"kind": "prf", "credential_id": credential_id, "nonce": b64(n), "ct": b64(ct)}
+    wraps = [dict(x) for x in f["wraps"]]
+    same = next(
+        (i for i, x in enumerate(wraps) if x["kind"] == "prf" and x.get("credential_id") == credential_id),
+        None,
+    )
+    if same is not None:
+        wraps[same] = w
+    else:
+        rec = next((i for i, x in enumerate(wraps) if x["kind"] != "prf"), len(wraps))
+        wraps.insert(rec, w)
+    return {**f, "wraps": wraps}
+
+
+def remove_wrap(f: dict[str, Any], credential_id: str) -> dict[str, Any]:
+    """Copy of the file without the passkey wrap of `credential_id`. The recovery wrap cannot be removed."""
+    if f.get("v") != 1:
+        raise ValueError("identity.enc: unknown version")
+
+    def match(x: dict[str, Any]) -> bool:
+        return x["kind"] == "prf" and x.get("credential_id") == credential_id
+
+    if not any(match(x) for x in f["wraps"]):
+        raise ValueError("no wrap for this passkey")
+    wraps = [dict(x) for x in f["wraps"] if not match(x)]
+    if not wraps:
+        raise ValueError("cannot remove the last way to unlock this identity")
+    return {**f, "wraps": wraps}
 
 
 def identity_from_bundle(b: dict[str, Any]) -> MemberIdentity:

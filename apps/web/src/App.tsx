@@ -1,17 +1,19 @@
-import type { IdentityFile } from "@strandbox/crypto";
+import type { IdentityFile, PrfCredential } from "@strandbox/crypto";
 import { GDriveAdapter } from "@strandbox/storage-gdrive";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { DifferentIdentityError, IDENTITY_BACKUP, syncIdentityBackup } from "./backup.js";
 import { readConfig, rpIdFor } from "./config.js";
+import { isNetworkError } from "./errors.js";
 import { GoogleAuth, pickFolder } from "./google.js";
 import { kv } from "./idb.js";
-import { saveIdentityFile, type Unlocked } from "./identity.js";
+import { addPasskey, removePasskey, reRegisterPasskey, saveIdentityFile, type Unlocked } from "./identity.js";
 import { Lists } from "./screens/Lists.js";
 import { ListView } from "./screens/ListView.js";
+import { PasskeyOffer, Passkeys } from "./screens/Passkeys.js";
 import { Unlock } from "./screens/Unlock.js";
 import { Vault } from "./sealed.js";
 import { ListSession, type SessionEnv } from "./session.js";
 
-const IDENTITY_BACKUP = "identity.enc";
 // visible to Google and to collaborators, so people can tell their lists apart in Drive (proposal 0003 § amendment)
 const driveFolderName = (listName: string) => `Strandbox – ${listName.trim().slice(0, 100) || "list"}`;
 const cfg = readConfig(import.meta.env as Record<string, string | undefined>);
@@ -99,6 +101,12 @@ export function App() {
   const [email, setEmail] = useState<string | null>(null);
   const [session, setSession] = useState<ListSession | null>(null);
   const backedUp = useRef(false);
+  /** The passkey that opened nothing before a recovery unlock: offered for re-registration, in memory only. */
+  const [mismatch, setMismatch] = useState<PrfCredential | null>(null);
+  const [backupError, setBackupError] = useState<string | null>(null);
+  /** Passkeys removed during this unlock: the merge with the remote backup must not bring them back. */
+  const removed = useRef(new Set<string>());
+  const syncChain = useRef<Promise<void>>(Promise.resolve());
   const lock = useDeviceLock(me?.device.deviceId ?? null);
   const online = useOnline();
   const vault = useMemo(() => (me ? new Vault(me.identity, kv) : null), [me]);
@@ -108,7 +116,6 @@ export function App() {
     auth.onChange = setSignedIn;
   }, [auth]);
 
-  // once signed in and unlocked: account email, and an encrypted backup of the identity in the app data folder
   useEffect(() => {
     if (!signedIn) return;
     adapter.account().then(
@@ -118,17 +125,31 @@ export function App() {
       },
       () => undefined,
     );
-    if (identityFile && !backedUp.current) {
-      backedUp.current = true;
-      const store = adapter.appData();
-      void store
-        .read(IDENTITY_BACKUP)
-        .then((cur) => (cur ? undefined : store.write(IDENTITY_BACKUP, new TextEncoder().encode(JSON.stringify(identityFile)))))
-        .catch(() => {
-          backedUp.current = false;
-        });
-    }
-  }, [signedIn, identityFile, adapter, auth]);
+  }, [signedIn, adapter, auth]);
+
+  // once signed in and unlocked, and after every passkey change: merge identity.enc with its encrypted backup in the
+  // app data folder (backup.ts), write back what differs, keep the merged copy locally. One sync at a time.
+  useEffect(() => {
+    if (!signedIn || !identityFile || !me) return;
+    const file = identityFile;
+    syncChain.current = syncChain.current.then(async () => {
+      try {
+        const merged = await syncIdentityBackup(adapter.appData(), file, me.dek, removed.current);
+        backedUp.current = true;
+        setBackupError(null);
+        if (merged !== file) {
+          await saveIdentityFile(merged, me.identity.memberId);
+          setIdentityFile((cur) => (cur === file ? merged : cur));
+        }
+      } catch (e) {
+        // offline or Drive unreachable: retried at the next unlock, sign-in or passkey change
+        if (e instanceof DifferentIdentityError) setBackupError(e.message);
+        else if (!isNetworkError(e)) setBackupError(`The identity backup on Google Drive could not be updated: ${(e as Error).message}`);
+      }
+    });
+  }, [signedIn, identityFile, me, adapter]);
+
+  const changeIdentityFile = useCallback((file: IdentityFile) => setIdentityFile(file), []);
 
   useEffect(() => () => session?.stop(), [session]);
 
@@ -159,8 +180,11 @@ export function App() {
       <Unlock
         rpId={rpId}
         rpError={rpError}
-        onUnlocked={(u, file) => {
+        onUnlocked={(u, file, failed) => {
           void saveIdentityFile(file, u.identity.memberId);
+          removed.current = new Set();
+          setBackupError(null);
+          setMismatch(failed && file.wraps.some((w) => w.kind === "prf" && w.credential_id === failed.credentialId) ? failed : null);
           setIdentityFile(file);
           setMe(u);
         }}
@@ -204,23 +228,56 @@ export function App() {
     );
   else
     body = (
-      <Lists
-        vault={vault}
-        online={online}
-        signedIn={signedIn}
-        email={email}
-        canPick={Boolean(cfg.apiKey || cfg.appId)}
-        onSignIn={() => auth.signIn(backedUp.current ? "" : "consent")}
-        onSignOut={() => auth.signOut()}
-        onCreate={async (name) => {
-          needsDrive("Creating a list");
-          const { me, vault } = unlocked();
-          const s = await ListSession.create(adapter, me, vault, env, name);
-          open(s);
-        }}
-        onOpen={openList}
-        onPick={async () => pickFolder(cfg, await auth.getAccessToken())}
-      />
+      <>
+        {mismatch && identityFile && (
+          <PasskeyOffer
+            credentialId={mismatch.credentialId}
+            canCreate={Boolean(rpId)}
+            onReRegister={async () => {
+              changeIdentityFile(await reRegisterPasskey(identityFile, unlocked().me, mismatch));
+              setMismatch(null);
+            }}
+            onAdd={async () => {
+              changeIdentityFile((await addPasskey(rpId as string, identityFile, unlocked().me)).file);
+              setMismatch(null);
+            }}
+            onDismiss={() => setMismatch(null)}
+          />
+        )}
+        <Lists
+          vault={vault}
+          online={online}
+          signedIn={signedIn}
+          email={email}
+          canPick={Boolean(cfg.apiKey || cfg.appId)}
+          onSignIn={() => auth.signIn(backedUp.current ? "" : "consent")}
+          onSignOut={() => auth.signOut()}
+          onCreate={async (name) => {
+            needsDrive("Creating a list");
+            const { me, vault } = unlocked();
+            const s = await ListSession.create(adapter, me, vault, env, name);
+            open(s);
+          }}
+          onOpen={openList}
+          onPick={async () => pickFolder(cfg, await auth.getAccessToken())}
+        />
+        {identityFile && (
+          <Passkeys
+            file={identityFile}
+            canCreate={Boolean(rpId)}
+            backupError={backupError}
+            onAdd={async () => {
+              const { file, credentialId } = await addPasskey(rpId as string, identityFile, unlocked().me);
+              removed.current.delete(credentialId);
+              changeIdentityFile(file);
+            }}
+            onRemove={async (credentialId) => {
+              removed.current.add(credentialId);
+              changeIdentityFile(await removePasskey(identityFile, unlocked().me, credentialId));
+            }}
+          />
+        )}
+      </>
     );
 
   return (
@@ -234,6 +291,7 @@ export function App() {
             onClick={() => {
               session?.stop();
               setSession(null);
+              setMismatch(null);
               setMe(null);
             }}
           >
