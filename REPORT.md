@@ -1,13 +1,13 @@
 # Strandbox POC report — milestones J0 and J1 (offline)
 
-Last updated: 2026-12-20 (format v2). Scope: J0 and J1, entirely offline. Dropbox, Drive, ntfy, the React UI and the MCP server are out of scope.
+Last updated: 2026-12-21 (format v2, owner role). Scope: J0 and J1, entirely offline. Dropbox, Drive, ntfy, the React UI and the MCP server are out of scope.
 
 ## Summary
 
 | | Result |
 |---|---|
-| `pnpm test` | **86 Vitest tests green** (crypto 10, core 28, tasks 5, storage-memory 1, simulation 42 including the simulations with the Python agent) |
-| `cd python && uv run pytest` | **71 tests green** (including Hypothesis and the shared-vector tests, v1 and v2) |
+| `pnpm test` | **88 Vitest tests green** (crypto 10, core 27, tasks 5, storage-memory 1, simulation 45 including the simulations with the Python agent) |
+| `cd python && uv run pytest` | **77 tests green** (including Hypothesis and the shared-vector tests, v1 and v2) |
 | `pnpm typecheck`, `pnpm lint` (Biome), `ruff check`, `ruff format --check` | green |
 | TS ↔ Python interoperability | primitives and signed documents are **identical byte for byte**; lists written by one side are read by the other with an identical state, for two different domains; both sides reject tampered lines the same way |
 | File format | **v2** since the membership-hardening work (§ 3); v1 lists stay readable through a frozen read-only reader |
@@ -81,37 +81,36 @@ J1 acceptance criteria:
 - **Language and license.** Docs, code comments, test names, error messages and CLI help are in English. MIT license (`LICENSE`, `"license": "MIT"` in every `package.json`, `license = "MIT"` in `pyproject.toml`).
 - **Not done:** snapshot hooks. Snapshots are still a v2 item; the kernel has no extension point for them yet.
 
-## 3. Format v2 — membership hardening (2026-12-20)
+## 3. Format v2 — membership hardening (2026-12-20, reworked around an owner role)
 
-Proposal: `docs/proposals/0001-membership-hardening.md`. Normative text: `docs/FORMAT.md` (v2). The list stays **one shared folder**; per-member folders and MLS over a relay remain possible later format versions.
+Proposal: `docs/proposals/0001-membership-hardening.md`. Normative text: `docs/FORMAT.md` (v2). The list stays **one shared folder**. Format v2 was reworked once before release: the first draft let any member remove and settled conflicts by seniority; the final design has an owner.
 
-What changed, per issue of the previous report:
+**Rules.**
 
-1. **Concurrent removals** — closed.
-   - Epochs are content-addressed (`e_…` = hash of the epoch's cause). A removal creates `hash(parent, removal entry)`; a merge epoch is `hash(sorted parents)` and therefore the same epoch for everyone who merges the same heads.
-   - Key files are write-once at `keys/<epoch-id>/<key-id>/<member-id>.age`, written with the new create-only mode of `StorageAdapter.write`. An epoch can have several candidate keys; lines name their key and writers use the lowest key id.
-   - Any client that sees several heads declares their merge before writing. Members of the merge = intersection of the parents' members = union of the removals.
-   - Convergence is argued in FORMAT.md § 8.4 and tested: unit tests and property tests on the membership function (state independent of reading order, 300 random histories; merging the heads leaves one head), TS+TS and TS+Python simulations where two members remove concurrently and both merge concurrently.
-2. **Writes after removal** — closed for log lines and for membership entries, with one residual case (seniority, below).
-   - A `remove` entry carries a `cutoff` (last accepted `seq` + hash for each device of the removed member) and `seen` (the membership heads the author had accepted). Lines beyond the cutoff are rejected whatever epoch they claim; the removed member's late `admit` entries do not enter later epochs; its late `remove` entries are void.
-   - Old-epoch lines of remaining members are accepted unless the author's own checkpoint shows it had seen the epoch superseded (`stale epoch`). Devices must checkpoint when their membership view changes, which makes "had not seen the removal" verifiable.
-   - A removal can reject lines a client had already applied; the engine then rebuilds the document (`engine.doc` is replaced).
-3. **Truncated / deleted logs** — detected and repaired, not prevented (inherent to one shared folder).
-   - Each client keeps the raw signed lines it accepted (`LocalStore`; in memory by default, a directory for the CLI) and reports `file truncated`, `chain diverged` or `file missing` while still serving its copy.
-   - Signed checkpoints carry the heads seen for every file, so a new client can prove a truncation it never witnessed.
-   - The owning device rewrites its own file automatically at its next sync. Another member can republish the verbatim signed lines only as an explicit action (`restoreFile` / `strandbox-tasks restore`) and only when the remote file is a strict prefix of its copy. Automatic republication by non-owners was rejected: it would make every file multi-writer, and a whole-file rewrite racing with the returning owner can drop the owner's newer lines.
+- **Owner.** One owner per list: the creator, then by `transfer`. Any member invites, admits and may `leave`. Only the owner removes others, rotates and transfers; such an entry signed by anyone else is ignored by every client and reported as `not signed by the owner`. The owner cannot leave without transferring (`the owner cannot leave`).
+- **Default removal = unshare.** `remove` is the provider unshare plus a signed entry. No key changes, no cutoff on the removed member's log lines. Later confidentiality against that member rests on the provider's share permissions (stated in FORMAT.md § 8.3 and covered by a test).
+- **Rotation is an explicit owner action** (`rotate`, or `remove` with rotation). It creates a content-addressed epoch, publishes a write-once key to the current members, and carries the cutoff for every member that is gone: their lines beyond it are rejected whatever epoch they claim (`beyond rotation cutoff`).
+- **Concurrent rotations** can only come from two devices of the owner. They give sibling epochs; any member that sees several heads declares the merge epoch (`hash(sorted parents)`, so concurrent merges coincide) and publishes a candidate key; writers use the lowest key id. Convergence argument: FORMAT.md § 8.4. "Lowest epoch id wins" was rejected because it can discard the rotation that excluded someone.
+- **Lines.** A chain-valid line is accepted unless it is beyond a rotation cutoff. Old-epoch lines of current members are accepted; writers use the newest epoch they know.
+- **Membership entries of a gone member** stop counting at what the owner (or the leaver) declared in `seen`. This is the one limit that default removal keeps: without it a removed member's late `admit` would let a puppet receive the next rotated key.
+- **Checkpoints** now have a single purpose: proving truncation or divergence to clients that never saw the missing lines.
+- **Truncation / deletion**: unchanged from the first draft — local copies, `file truncated` / `chain diverged` / `file missing`, automatic repair by the owning device, explicit prefix-extending restore by others.
 
-**Decision that goes beyond the brief — seniority.** The v1 rule "in a mutual removal both apply" turned out to be unsafe once removals carry `seen`/`cutoff`: the retaliating side chooses its own declarations and could use them to drop every other member, or every line its remover ever wrote. One side has to win and the loser must not be able to choose, so v2 settles a mutual removal by seniority (admission depth from the creator, then member id). Consequences: a removed member cannot answer a senior's removal; **a senior member can always answer a junior's removal with one that wins, so the creator cannot be removed by protocol alone**; a concurrent third-party removal by a member who is being removed at the same time is dropped. This is a rights-model choice the product owner should confirm; an explicit owner role would be the cleaner long-term answer.
+**Removed with the rework:** removal by ordinary members, the seniority order and the void-resolution algorithm, per-epoch member sets (membership is now one global set), the `seen`-based acceptance of old-epoch lines (`stale epoch`), the mandatory checkpoint on membership change, the cutoff on every removal. **Kept:** hash epoch ids, create-only key files with several candidates per epoch, the merge epoch, the rotation cutoff, local copies, checkpoints, owner repair and explicit restore, the frozen v1 reader, the `app` field. **Added:** `leave`, `rotate`, `transfer` entries, the `gen` field, the two reported issues. Net size is about the same: the kernel grew by roughly 60 lines per language (four new operations) and FORMAT.md § 8–9 by about 7 %.
 
-**v1 readability.** Kept, as a frozen copy rather than a dual-version engine: `packages/core/src/v1/` and `python/src/strandbox/v1/` are the previous kernel files with every write path disabled (about 900 lines per language, no new logic). The v1 vectors moved to `test-vectors/v1/` byte-for-byte and are still read by both languages (55 of the tests above). A v1 list cannot be written or upgraded in place; the v2 engine refuses it with an explicit message.
+**Tests.** Unit and property tests of the membership function in both languages (state independent of reading order with random admits, removals, rotations, transfers, leaves, merges and forged owner entries; the owner is always a member; merging leaves one head). Engine scenarios in TS and in Python: removal without rotation (not listed, unshared, cannot read or write, no key written); the known limit (a removed member who regains access decrypts later lines and its lines are accepted; after remove-and-rotate it holds no key and its lines are cut); non-owner `remove`/`rotate` refused by the client and ignored and reported when forged; transfer then removal by the new owner, the old owner's later entries ignored; leave; two devices of the owner rotating concurrently converging to one epoch and key; old-epoch lines accepted. TS + Python simulation: owner-only removal, transfer to the Python agent, remove-and-rotate and rotate from the CLI, cutoff, leave, truncation repaired by the agent.
+
+**v1 readability.** Kept as a frozen read-only copy (`packages/core/src/v1/`, `python/src/strandbox/v1/`, about 900 lines per language, writes disabled). The v1 vectors are in `test-vectors/v1/`, byte-identical, and still read by both languages. The v2 vectors were regenerated for the final design.
 
 **Not done / limits.**
 
-- Snapshots (and snapshot hooks) are still not implemented; new members therefore still receive every key of every epoch (FORMAT.md decision 26).
-- Member documents (`members/<id>.json`) are not covered by the local copy or by checkpoints: another member can delete one or roll it back to an older signed version. A deleted document makes its owner's files unverifiable until it is rewritten.
-- Every sync recomputes membership and acceptance from all entries (no incremental path), and the Python engine re-applies all accepted updates because of the pycrdt defect (§ 6). Fine for small lists, not measured beyond the tests.
-- Create-only is enforced by the test adapters; on real providers it has to be mapped to the provider's conditional write (to verify in J2).
-- The periodic checkpoint cadence (every 16 operation lines) is arbitrary.
+- Provider-side ownership transfer is not mapped (to verify per provider); `leave` does not remove the leaver's own provider access.
+- A list whose owner is gone without transferring can no longer remove or rotate.
+- A gone member cannot be re-admitted under the same identity.
+- Snapshots are still not implemented; new members still receive every key of every epoch.
+- Member documents (`members/<id>.json`) are not covered by the local copy or by checkpoints.
+- Every sync recomputes membership and acceptance from all entries; the Python engine re-applies all accepted updates because of the pycrdt defect (§ 6).
+- Create-only is enforced by the test adapters; the mapping to real providers is to verify in J2.
 
 ## 4. Results of the "to verify" items
 
@@ -125,7 +124,7 @@ What changed, per issue of the previous report:
 
 ## 5. Deviations from the spec
 
-Details are in `docs/FORMAT-v1.md` § 13 and `docs/FORMAT.md` § 13. The list below is the v1 state; items 6, 8 and the "cross-removals both apply" rule were replaced by format v2 (§ 3). They are additions the spec did not specify, except no. 7, which is a real choice to validate:
+Details are in `docs/FORMAT-v1.md` § 13 and `docs/FORMAT.md` § 13. The list below is the v1 state; items 6, 8 and the "any member can remove / cross-removals both apply" rule were replaced by format v2 (§ 3). They are additions the spec did not specify, except no. 7, which is a real choice to validate:
 
 1. **Domain separation** of signatures (`strandbox/v1/<kind>\n` + JCS).
 2. **AAD** of line encryption: list, device, epoch, seq.
@@ -166,19 +165,23 @@ With pycrdt 0.14.13, if the updates `u3` (delete T1) and `u2` (create T2) are ap
 
 Closed by format v2 (§ 3):
 
-- ~~Concurrent removals writing the same key file~~ — sibling epochs, merge epoch, write-once key files.
-- ~~Back-dated lines from a removed member~~ — removal cutoff, per-epoch membership, void late removals.
-- ~~Deletion or truncation going unnoticed~~ — local copies, checkpoints, owner repair, explicit restore. Still **detected, not prevented**: if nobody online holds the lines, they are gone.
+- ~~Concurrent removals writing the same key file~~ — only the owner removes; rotations by its own devices merge deterministically; key files are write-once.
+- ~~Rights model (who may remove whom)~~ — owner role.
+- ~~Deletion or truncation going unnoticed~~ — local copies, checkpoints, repair by the owning device, explicit restore. Still **detected, not prevented**.
+- ~~Back-dated membership entries from a removed member~~ — `seen` limit; and its log lines once the owner rotates.
+
+Accepted trade-offs (decided, not open): default removal does not change the key; a removed member keeps what it had.
 
 Still open:
 
-- **Rights model.** Seniority settles mutual removals (§ 3) and gives the creator a de facto veto; whether to make this an explicit owner role is a product decision.
-- **A remover's declarations are trusted.** A stale or malicious (still active) remover can, through `seen` and `cutoff`, drop members it had not seen admitted (they are re-admitted by the normal check) and lines of the removed member it had not read.
-- **A remaining member can hide its view.** The stale-epoch rule relies on the author's own checkpoints; a modified client that never checkpoints can keep writing at an old epoch, whose key the removed member knows.
-- **Member documents** can be deleted or rolled back by another member (see § 3, limits).
-- **Plaintext metadata**: `membership/` (invited emails, admission graph, epoch DAG), `members/` (emails, accounts) and checkpoints (who had seen what) are readable by the provider. To be written up in `THREAT_MODEL.md`.
-- **Scaling**: every member reads every other member's log, checkpoints grow with the number of devices, and admission wraps one key file per member per epoch key; the design targets small groups. Beyond that, MLS with a relay is the direction (proposal 0001).
-- Spec open questions still open: compaction/snapshots, revoking a device without removing the member, the agent's rights (it holds the list key: read-only can only be a convention).
+- **No cutoff on default removal** (proposal 0001, "Open question"). If a removed member regains write access before any rotation, its new lines are accepted by everyone. Recommended if this is not wanted: let every `remove` carry the log cutoff.
+- **Owner availability.** A lost owner blocks removals and rotations; there is no recovery path (a second owner or a quorum would be a format change).
+- **The owner's declarations are trusted** (`seen`, `cutoff`, the choice between two concurrent transfers).
+- **Provider mapping of ownership transfer and of create-only writes**: to verify (J2).
+- **Member documents** can be deleted or rolled back by another member.
+- **Plaintext metadata**: `membership/` (invited emails, who admitted whom, removals, epoch DAG), `members/` and checkpoints are readable by the provider. To be written up in `THREAT_MODEL.md`.
+- **Scaling**: every member reads every other member's log, checkpoints grow with the number of devices, and each key is wrapped once per member; the design targets small groups. Beyond that, MLS with a relay is the direction (proposal 0001).
+- Spec open questions still open: compaction/snapshots, revoking a single device without rotating for everyone, the agent's rights.
 - POC: the `rev` of `LocalDirAdapter` is a content hash, and the export/import with the in-memory cloud rewrites the whole folder.
 
 ## 8. Suggested next steps (J2 — Dropbox MVP)
@@ -189,7 +192,7 @@ Still open:
    - `sharing/add_folder_member`, `sharing_info.modified_by` (presence and format of the `account_id`), `files/list_folder/longpoll`, `rev` in `update` mode, and `mode: add` with `autorename: false` for create-only writes;
    - stability of `shared_folder_id` from one member to another.
 2. `packages/storage-dropbox`: OAuth 2 PKCE with refresh token and multiple accounts; `FolderRef` = `shared_folder_id`; `listAccess` through `sharing/list_folder_members`; `watch` through longpoll. Add integration tests behind an environment variable.
-3. Confirm or replace the seniority rule (§ 3), and decide on deviation 11 (Python HKDF); record the decisions in FORMAT.md.
+3. Decide the open question on the default-removal cutoff (§ 7) and deviation 11 (Python HKDF); record the decisions in FORMAT.md.
 4. Minimal `apps/web` (React + Vite): PRF passkey through `@strandbox/crypto/webauthn` (explicit refusal without PRF), IndexedDB cache (Yjs state + cursors), 500 ms debounce, display of issues and of access without a key.
 5. Playwright E2E with the virtual authenticator (`hasPrf: true`), starting from `scripts/browser-check/`. J2 criteria to automate: "a task shows up in under 10 s" and "no plaintext title in the folder" (already checked on `storage-memory` and on the local directory).
 6. Report the pycrdt defect upstream. Write `docs/THREAT_MODEL.md` (§ 7).

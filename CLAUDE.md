@@ -15,6 +15,7 @@
 - The kernel (`packages/crypto`, `packages/core`, Python `strandbox`) must never reference a domain concept such as "task". It is generic over a Y.Doc described by an `AppSpec` (`id`, `schema`, `roots`) and only reserves the `settings` root.
 - A domain (`packages/tasks`, Python `strandbox_tasks`) contains a schema, its operations and its views — no crypto, no storage, no sync.
 - Any kernel change must keep the test-only `kvnotes` domain passing in both languages.
+- Authorization lives in the membership function, not in the UI: a list has one owner; only owner-signed `remove`, `rotate` and `transfer` entries have effect, and clients report the others.
 
 ## Conventions
 

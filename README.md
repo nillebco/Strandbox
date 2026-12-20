@@ -22,12 +22,12 @@ packages/
                    KEK = HKDF(WebAuthn PRF), identity.enc, per-epoch list key wrapped with age,
                    XChaCha20-Poly1305, JCS, fingerprint, thin WebAuthn PRF browser wrapper (untested in CI)
   core/            @strandbox/core — the kernel: StorageAdapter interface (with create-only writes), list.json / members /
-                   membership / log formats and validation, content-addressed epochs and the membership state,
+                   membership / log formats and validation, owner role, content-addressed epochs, membership state,
                    AppSpec, generic Y.Doc helpers, ListEngine (sync engine), local copy of signed lines;
                    src/v1/ is the frozen read-only reader for format v1
   tasks/           @strandbox/tasks — tasks domain: Y.Doc schema, create/set/done/delete, materialized view
   storage-memory/  @strandbox/storage-memory — in-memory adapter (rev, attested modifiedBy, sharing, listAccess)
-  simulation/      multi-client simulations (incl. concurrent removals, cutoff, truncation/repair), interop tests,
+  simulation/      multi-client simulations (incl. owner role, rotation, truncation/repair), interop tests,
                    test-vector generator, test-only "kvnotes" domain
 python/            uv project "strandbox": kernel package `strandbox` (pycrdt, pyrage, PyNaCl) and domain
                    package `strandbox_tasks` (operations API + `strandbox-tasks` CLI)
@@ -62,7 +62,7 @@ cd python && uv run ruff check . && uv run ruff format --check .
 node scripts/browser-check/run.mjs    # optional, needs Chrome (CHROME=/path/to/chrome)
 ```
 
-At the time of the last report: **86 Vitest tests** and **71 pytest tests**, all green.
+At the time of the last report: **88 Vitest tests** and **77 pytest tests**, all green.
 
 ## Using the kernel
 
@@ -79,17 +79,19 @@ await list.transact((doc) => setDone(doc, id));
 await list.invite("bob@example.com");      // share the folder + signed invite entry
 await list.sync();                         // validate, decrypt, merge everyone's strands
 await list.admitPending();                 // checks the provider's modifiedBy attestation, wraps the keys
+await list.remove(bobId);                  // owner only: unshare + signed entry (add { rotate: true } to change the key)
 console.log(listTasks(list.doc));
 ```
 
 Opening a list with the wrong `AppSpec` (unknown `app.id` or `app.schema` in `list.json`) throws `UnsupportedAppError` before anything is written.
 
-What the kernel guarantees since format v2 (details and limits in [`docs/FORMAT.md`](docs/FORMAT.md) § 7–10):
+How membership works since format v2 (details and limits in [`docs/FORMAT.md`](docs/FORMAT.md) § 7–10):
 
-- **Concurrent removals converge.** Epochs are identified by a hash of their cause; two concurrent removals give two sibling epochs, and the first writer declares their merge epoch (same id for everyone). Key files are write-once (`keys/<epoch-id>/<key-id>/<member-id>.age`).
-- **A removed member cannot keep writing.** A removal records a cutoff for each of its devices; anything beyond is rejected whatever epoch it claims, and its late membership entries have no effect. `report.issues` says `beyond removal cutoff`.
+- **One owner.** The creator owns the list until it transfers ownership (`list.transfer(memberId)`). Any member can invite, admit and `leave()`; only the owner can `remove(memberId)`, `rotate()` and transfer. A removal or rotation signed by anyone else is ignored by every client and reported (`not signed by the owner`).
+- **Removing is unsharing.** `remove` = provider unshare + a signed entry: the member is no longer listed, but **no key changes**. It keeps the key and what it had; later data is protected from it only by the provider's share permissions.
+- **Rotation is explicit.** `remove(memberId, { rotate: true })` or `rotate()` starts a new epoch with a fresh key for the current members; members who are gone are cut off (`beyond rotation cutoff`). Epochs are identified by a hash and key files are write-once (`keys/<epoch-id>/<key-id>/<member-id>.age`). Two devices of the owner rotating at once give sibling epochs that any member merges deterministically.
 - **Truncation is detected and repaired.** Clients keep the signed lines they accepted (pass a `store` to keep them across restarts) and write signed checkpoints. A shrunken, diverged or deleted log gives a `file truncated` / `chain diverged` / `file missing` issue, the client keeps serving its copy, and the owning device rewrites its file at its next sync (`report.repaired`).
-- `list.sync()` only reads (and repairs own files). `list.maintain()` — called by every write — merges sibling epochs and tops up key files. `list.epoch` is `null` while a merge is pending.
+- `list.sync()` only reads (and repairs own files). `list.maintain()` — called by every write — merges sibling epochs and tops up key files. `list.epoch` is `null` while a merge is pending; `list.owner` is the owner's member id.
 - A list in format v1 is opened read-only with `v1.ListEngine` (`import { v1 } from "@strandbox/core"`).
 
 ## The `strandbox-tasks` CLI (Python)
@@ -112,7 +114,7 @@ uv run strandbox-tasks done /tmp/home-list "$ID"
 uv run strandbox-tasks list /tmp/home-list            # or --json, --all (includes deleted tasks)
 uv run strandbox-tasks delete /tmp/home-list "$ID"
 
-# 3. sync and checks: epoch, issues, repaired files, pending invitees, accounts with access but no key
+# 3. sync and checks: epoch, owner, issues, repaired files, pending invitees, accounts with access but no key
 uv run strandbox-tasks sync /tmp/home-list            # --maintain also merges sibling epochs and tops up keys
 uv run strandbox-tasks checkpoint /tmp/home-list      # sign the heads seen so far (makes truncation provable)
 uv run strandbox-tasks restore /tmp/home-list log/<device-id>.jsonl   # explicit restore of someone else's truncated file
@@ -122,7 +124,11 @@ uv run strandbox-tasks state /tmp/home-list           # canonical state (JCS), u
 uv run strandbox-tasks invite /tmp/home-list bob@example.com
 uv run strandbox-tasks join  /tmp/home-list           # invitee side: writes members/<id>.json
 uv run strandbox-tasks admit /tmp/home-list           # checks modifiedBy + invitation + signature, wraps the key
-uv run strandbox-tasks remove /tmp/home-list <member-id>   # new epoch (prints its id), new key for the remaining members
+uv run strandbox-tasks remove /tmp/home-list <member-id>            # owner only: unshare + signed entry, same key
+uv run strandbox-tasks remove /tmp/home-list <member-id> --rotate   # ... and a new epoch with a new key (prints its id)
+uv run strandbox-tasks rotate /tmp/home-list                        # owner only: new key, e.g. after losing a device
+uv run strandbox-tasks transfer /tmp/home-list <member-id>          # owner only: hand the list over
+uv run strandbox-tasks leave /tmp/home-list                         # any member but the owner
 uv run strandbox-tasks whoami                         # member-id, device-id, fingerprint (6 words)
 ```
 

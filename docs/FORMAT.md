@@ -157,7 +157,7 @@ The state is a pure function of the set of chain-valid entries; it does not depe
 
 **Limits.** A member is *gone* once it is the target of a valid `remove` or the author of a valid `leave`. An entry of a gone member still counts iff it is within at least one of those entries. A gone member is never admitted again (it would need a new identity).
 
-**Admitted.** Least fixed point: the creator is admitted; `m` is admitted if an `admit` of `m` exists whose author is admitted and whose entry counts under the limits.
+**Admitted.** Least fixed point: every owner (the creator and each transfer target) is admitted; `m` is admitted if an `admit` of `m` exists whose author is admitted and whose entry counts under the limits.
 
 **Members** = admitted members that are not gone. The owner is always a member.
 
