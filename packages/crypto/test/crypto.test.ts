@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  addPrfWrap,
   aeadOpen,
   aeadSeal,
   b32,
@@ -21,10 +22,13 @@ import {
   PRF_SALT,
   recoveryKeyFromPhrase,
   recoveryKeyToPhrase,
+  removeWrap,
   sealIdentity,
   sha256,
   signObject,
   ulid,
+  unsealIdentityWithPrf,
+  unsealIdentityWithRecovery,
   unwrapListKey,
   utf8,
   verifyObject,
@@ -112,6 +116,59 @@ describe("recovery key and KEK", () => {
     expect(() => openIdentityWithPrf(file, "cred-A", fakePrf(8))).toThrow();
     expect(() => openIdentityWithPrf(file, "cred-X", fakePrf(7))).toThrow();
     expect(() => openIdentityWithRecovery(file, generateRecoveryKey())).toThrow();
+  });
+
+  it("identity.enc: add, replace and remove a passkey wrap without re-encrypting the bundle", async () => {
+    const id = await generateIdentity();
+    const rk = generateRecoveryKey();
+    const file = sealIdentity(bundleOf(id), [{ credentialId: "cred-A", prfOutput: fakePrf(7) }], rk);
+    const { bundle, dek } = unsealIdentityWithRecovery(file, rk);
+    expect(bundle.age_identity).toBe(id.ageIdentity);
+    expect(hex(unsealIdentityWithPrf(file, "cred-A", fakePrf(7)).dek)).toBe(hex(dek));
+
+    // add a second passkey: the bundle and the other wraps are untouched
+    const added = addPrfWrap(file, dek, { credentialId: "cred-B", prfOutput: fakePrf(9) });
+    expect(added.nonce).toBe(file.nonce);
+    expect(added.ct).toBe(file.ct);
+    expect(added.wraps.map((w) => w.credential_id ?? w.kind)).toEqual(["cred-A", "cred-B", "recovery"]);
+    expect(added.wraps[0]).toEqual(file.wraps[0]);
+    expect(added.wraps[2]).toEqual(file.wraps[1]);
+    expect(file.wraps).toHaveLength(2); // the input is not modified
+    expect(openIdentityWithPrf(added, "cred-B", fakePrf(9)).age_identity).toBe(id.ageIdentity);
+    expect(openIdentityWithPrf(added, "cred-A", fakePrf(7)).age_identity).toBe(id.ageIdentity);
+    expect(openIdentityWithRecovery(added, rk).age_identity).toBe(id.ageIdentity);
+
+    // same credential, another PRF output (one passkey, another client): the wrap is replaced in place
+    const replaced = addPrfWrap(added, dek, { credentialId: "cred-A", prfOutput: fakePrf(10) });
+    expect(replaced.wraps.map((w) => w.credential_id ?? w.kind)).toEqual(["cred-A", "cred-B", "recovery"]);
+    expect(openIdentityWithPrf(replaced, "cred-A", fakePrf(10)).age_identity).toBe(id.ageIdentity);
+    expect(() => openIdentityWithPrf(replaced, "cred-A", fakePrf(7))).toThrow();
+    expect(openIdentityWithPrf(replaced, "cred-B", fakePrf(9)).age_identity).toBe(id.ageIdentity);
+    expect(openIdentityWithRecovery(replaced, rk).age_identity).toBe(id.ageIdentity);
+
+    // remove: the others still open; the recovery wrap stays
+    const removed = removeWrap(replaced, "cred-A");
+    expect(removed.wraps.map((w) => w.credential_id ?? w.kind)).toEqual(["cred-B", "recovery"]);
+    expect(() => openIdentityWithPrf(removed, "cred-A", fakePrf(10))).toThrow("no wrap for this passkey");
+    expect(openIdentityWithPrf(removed, "cred-B", fakePrf(9)).age_identity).toBe(id.ageIdentity);
+    expect(openIdentityWithRecovery(removeWrap(removed, "cred-B"), rk).age_identity).toBe(id.ageIdentity);
+    expect(() => removeWrap(removed, "cred-A")).toThrow("no wrap for this passkey");
+
+    // a wrap is only added with the key of this file, and needs a credential id
+    const other = sealIdentity(bundleOf(await generateIdentity()), [], generateRecoveryKey());
+    expect(() => addPrfWrap(other, dek, { credentialId: "cred-C", prfOutput: fakePrf(1) })).toThrow(
+      "this key does not open this identity file",
+    );
+    expect(() => addPrfWrap(file, dek, { credentialId: "", prfOutput: fakePrf(1) })).toThrow("a passkey wrap needs a credential id");
+  });
+
+  it("identity.enc: a passkey added to a recovery-only identity opens it", async () => {
+    const id = await generateIdentity();
+    const rk = generateRecoveryKey();
+    const file = sealIdentity(bundleOf(id), [], rk);
+    const withKey = addPrfWrap(file, unsealIdentityWithRecovery(file, rk).dek, { credentialId: "cred-A", prfOutput: fakePrf(3) });
+    expect(withKey.wraps.map((w) => w.kind)).toEqual(["prf", "recovery"]);
+    expect(openIdentityWithPrf(withKey, "cred-A", fakePrf(3)).age_identity).toBe(id.ageIdentity);
   });
 });
 

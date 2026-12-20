@@ -149,20 +149,75 @@ function openWithDek(file: IdentityFile, dek: Uint8Array): IdentityBundle {
   return b;
 }
 
-export function openIdentityWithPrf(file: IdentityFile, credentialId: string, prfOutput: Uint8Array): IdentityBundle {
+/**
+ * An opened identity file: the bundle and the DEK that encrypts it. The DEK is secret: keep it in memory only, to add
+ * or replace a passkey wrap (`addPrfWrap`) without re-encrypting the bundle.
+ */
+export interface UnsealedIdentity {
+  bundle: IdentityBundle;
+  dek: Uint8Array;
+}
+
+export function unsealIdentityWithPrf(file: IdentityFile, credentialId: string, prfOutput: Uint8Array): UnsealedIdentity {
   if (file.v !== 1) throw new Error("identity.enc: unknown version");
   const w = file.wraps.find((x) => x.kind === "prf" && x.credential_id === credentialId);
   if (!w) throw new Error("no wrap for this passkey");
   const dek = aeadOpen(kekFromPrf(prfOutput), fromB64(w.nonce), fromB64(w.ct), wrapAad("prf", credentialId));
-  return openWithDek(file, dek);
+  return { bundle: openWithDek(file, dek), dek };
 }
 
-export function openIdentityWithRecovery(file: IdentityFile, recoveryKey: Uint8Array): IdentityBundle {
+export function unsealIdentityWithRecovery(file: IdentityFile, recoveryKey: Uint8Array): UnsealedIdentity {
   if (file.v !== 1) throw new Error("identity.enc: unknown version");
   const w = file.wraps.find((x) => x.kind === "recovery");
   if (!w) throw new Error("no recovery wrap");
   const dek = aeadOpen(kekFromRecovery(recoveryKey), fromB64(w.nonce), fromB64(w.ct), wrapAad("recovery"));
-  return openWithDek(file, dek);
+  return { bundle: openWithDek(file, dek), dek };
+}
+
+export const openIdentityWithPrf = (file: IdentityFile, credentialId: string, prfOutput: Uint8Array): IdentityBundle =>
+  unsealIdentityWithPrf(file, credentialId, prfOutput).bundle;
+
+export const openIdentityWithRecovery = (file: IdentityFile, recoveryKey: Uint8Array): IdentityBundle =>
+  unsealIdentityWithRecovery(file, recoveryKey).bundle;
+
+/**
+ * Returns a copy of the file with a passkey wrap of `dek` for `prf.credentialId`. The bundle (`nonce`, `ct`) and the
+ * other wraps are kept as they are. A wrap of the same credential is replaced in place: some passkey providers return
+ * a different PRF output for the same credential on each client. Throws if `dek` does not open this file.
+ */
+export function addPrfWrap(file: IdentityFile, dek: Uint8Array, prf: PrfCredential): IdentityFile {
+  if (file.v !== 1) throw new Error("identity.enc: unknown version");
+  if (!prf.credentialId) throw new Error("a passkey wrap needs a credential id");
+  try {
+    openWithDek(file, dek);
+  } catch {
+    throw new Error("this key does not open this identity file");
+  }
+  const n = randomBytes(XNONCE_LEN);
+  const w: IdentityWrap = {
+    kind: "prf",
+    credential_id: prf.credentialId,
+    nonce: b64(n),
+    ct: b64(aeadSeal(kekFromPrf(prf.prfOutput), n, dek, wrapAad("prf", prf.credentialId))),
+  };
+  const wraps = file.wraps.map((x) => ({ ...x }));
+  const same = wraps.findIndex((x) => x.kind === "prf" && x.credential_id === prf.credentialId);
+  if (same >= 0) wraps[same] = w;
+  else {
+    // passkeys first, then the recovery wrap, as sealIdentity writes them
+    const rec = wraps.findIndex((x) => x.kind !== "prf");
+    wraps.splice(rec < 0 ? wraps.length : rec, 0, w);
+  }
+  return { ...file, wraps };
+}
+
+/** Returns a copy of the file without the passkey wrap of `credentialId`. The recovery wrap cannot be removed. */
+export function removeWrap(file: IdentityFile, credentialId: string): IdentityFile {
+  if (file.v !== 1) throw new Error("identity.enc: unknown version");
+  if (!file.wraps.some((x) => x.kind === "prf" && x.credential_id === credentialId)) throw new Error("no wrap for this passkey");
+  const wraps = file.wraps.filter((x) => !(x.kind === "prf" && x.credential_id === credentialId)).map((x) => ({ ...x }));
+  if (!wraps.length) throw new Error("cannot remove the last way to unlock this identity");
+  return { ...file, wraps };
 }
 
 export const identityFromBundle = (b: IdentityBundle): Promise<MemberIdentity> =>

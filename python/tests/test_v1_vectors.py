@@ -15,6 +15,7 @@ from strandbox.ids import member_id_from_pub, ulid
 from strandbox.jcs import canonicalize
 from strandbox.keys import (
     PRF_SALT,
+    add_prf_wrap,
     device_from_seed,
     fingerprint,
     identity_from_bundle,
@@ -25,6 +26,8 @@ from strandbox.keys import (
     open_identity_with_recovery,
     recovery_key_from_phrase,
     recovery_key_to_phrase,
+    remove_wrap,
+    unseal_identity_with_recovery,
 )
 from strandbox.members import UnsupportedAppError
 from strandbox.primitives import aead_open, aead_seal, sign_object
@@ -119,6 +122,19 @@ def test_identity_enc_written_by_ts():
     b1 = open_identity_with_recovery(v["file"], H(v["recovery_hex"]))
     b2 = open_identity_with_prf(v["file"], v["prf"]["credential_id"], H(v["prf"]["prf_hex"]))
     assert identity_from_bundle(b1).member_id == identity_from_bundle(b2).member_id == v["member_id"]
+
+
+def test_identity_enc_vector_with_a_passkey_added_later():
+    v = P["identity_enc"]
+    _, dek = unseal_identity_with_recovery(v["file"], H(v["recovery_hex"]))
+    more = add_prf_wrap(v["file"], dek, "added-later", bytes([0x5A]) * 32)
+    assert more["ct"] == v["file"]["ct"]
+    for b in (
+        open_identity_with_prf(more, "added-later", bytes([0x5A]) * 32),
+        open_identity_with_prf(more, v["prf"]["credential_id"], H(v["prf"]["prf_hex"])),
+        open_identity_with_recovery(remove_wrap(more, v["prf"]["credential_id"]), H(v["recovery_hex"])),
+    ):
+        assert identity_from_bundle(b).member_id == v["member_id"]
 
 
 def test_age_written_by_ts():
