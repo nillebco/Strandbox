@@ -26,6 +26,8 @@ type Fetch = (input: string, init: RequestInit) => Promise<Response>;
 export const TOKEN_URL = "https://oauth2.googleapis.com/token";
 export const REVOKE_URL = "https://oauth2.googleapis.com/revoke";
 export const MAX_BODY = 4096;
+/** The web app's redirect-UX return path (apps/web/src/google.ts REDIRECT_PATH). */
+export const REDIRECT_PATH = "/auth/google";
 const MAX_FIELD = 2048;
 
 const SECURITY_HEADERS = {
@@ -142,8 +144,9 @@ export async function handleApi(request: Request, env: Env, doFetch: Fetch = (i,
     const code = str(body.code);
     const redirect = str(body.redirect_uri, 256);
     if (!code || !redirect) return fail(400, "invalid_request");
-    // the popup code flow exchanges with "postmessage"; an origin is accepted too (redirect URIs registered by hand)
-    if (redirect !== "postmessage" && !origins(env).includes(redirect)) return fail(400, "invalid_redirect_uri");
+    // popup UX exchanges with "postmessage" (or an origin, if registered by hand); redirect UX with <origin>/auth/google
+    const allowed = ["postmessage", ...origins(env), ...origins(env).map((o) => `${o}${REDIRECT_PATH}`)];
+    if (!allowed.includes(redirect)) return fail(400, "invalid_redirect_uri");
     const form: Record<string, string> = {
       client_id: clientId,
       client_secret: secret,

@@ -3,8 +3,8 @@ import { GDriveAdapter } from "@strandbox/storage-gdrive";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DifferentIdentityError, IDENTITY_BACKUP, syncIdentityBackup } from "./backup.js";
 import { readConfig, rpIdFor } from "./config.js";
-import { isNetworkError } from "./errors.js";
-import { GoogleAuth, pickFolder, type SavedToken } from "./google.js";
+import { describeError, isNetworkError } from "./errors.js";
+import { GoogleAuth, pickFolder, REDIRECT_PATH, type SavedToken } from "./google.js";
 import { kv } from "./idb.js";
 import { addPasskey, remembered, removePasskey, reRegisterPasskey, saveIdentityFile, type Unlocked, unlockRemembered } from "./identity.js";
 import { Lists } from "./screens/Lists.js";
@@ -115,12 +115,31 @@ export function App() {
   const vault = useMemo(() => (me ? new Vault(me.identity, kv) : null), [me]);
   const env: SessionEnv = useMemo(() => ({ canSync: () => auth.signedIn, online: () => navigator.onLine }), [auth]);
 
+  /** A Google sign-in that failed, shown until dismissed (a sign-in never fails silently). */
+  const [authError, setAuthError] = useState<string | null>(null);
+
   useEffect(() => {
     auth.onChange = setSignedIn;
   }, [auth]);
 
-  // the Google token lives about an hour; keep it sealed in the vault so a reload or a passkey unlock within that
-  // hour needs no new Google sign-in, and keep the account so the next sign-in popup preselects it
+  // back from Google in redirect UX (installed iOS web app, or a popup that could not open): take the code out of the
+  // address bar at once, exchange it, and continue where the user was
+  useEffect(() => {
+    if (location.pathname !== REDIRECT_PATH) return;
+    const params = new URLSearchParams(location.search);
+    history.replaceState(null, "", "/");
+    auth.completeRedirect(params).then(
+      (back) => {
+        setAuthError(null);
+        if (back !== "/") history.replaceState(null, "", back);
+      },
+      (e) => setAuthError(describeError(e)),
+    );
+  }, [auth]);
+
+  // Google access kept sealed in the vault: the access token for the rest of its hour, the refresh token (code mode,
+  // proposal 0005) and the account to preselect. On a remembered device the vault opens at load, so Drive works with
+  // no prompt at all; otherwise right after the passkey unlock.
   useEffect(() => {
     if (!vault) {
       auth.onToken = () => {};
@@ -128,14 +147,15 @@ export function App() {
     }
     let live = true;
     void vault.get<SavedToken>(GOOGLE_TOKEN).then((t) => {
-      if (live && t && !auth.signedIn) auth.restore(t);
+      if (!live) return;
+      // a redirect sign-in may have completed before the unlock: keep what it brought
+      const now = auth.signedIn ? auth.snapshot() : null;
+      if (now) void vault.put(GOOGLE_TOKEN, now);
+      else if (t) auth.restore(t);
     });
     auth.onToken = (t) => {
       if (t) void vault.put(GOOGLE_TOKEN, t);
-      else
-        void vault
-          .get<SavedToken>(GOOGLE_TOKEN)
-          .then((old) => vault.put(GOOGLE_TOKEN, { token: "", expiresAt: 0, ...(old?.hint ? { hint: old.hint } : {}) }));
+      else void vault.del(GOOGLE_TOKEN);
     };
     return () => {
       live = false;
@@ -251,7 +271,8 @@ export function App() {
           unlockedWith(u, file, failed);
         }}
         restoreFromDrive={async () => {
-          await auth.signIn("select_account");
+          // after a redirect sign-in (installed web app) Google access is already there: do not go round again
+          if (!auth.signedIn) await auth.signIn("select_account");
           const b = await adapter.appData().read(IDENTITY_BACKUP);
           return b ? (JSON.parse(new TextDecoder().decode(b)) as IdentityFile) : null;
         }}
@@ -271,13 +292,16 @@ export function App() {
       <>
         {!signedIn && online && (
           <p className="warn" role="status">
-            Your Google session expired (Google tokens last about an hour).{" "}
+            Your Google session ended.{" "}
             <button
               type="button"
               onClick={() =>
                 void auth.signIn("").then(
-                  () => session.sync(),
-                  () => undefined,
+                  () => {
+                    setAuthError(null);
+                    return session.sync();
+                  },
+                  (e) => setAuthError(describeError(e)),
                 )
               }
             >
@@ -365,7 +389,17 @@ export function App() {
           </button>
         )}
       </header>
-      <main>{body}</main>
+      <main>
+        {authError && (
+          <p className="error" role="alert" data-testid="auth-error">
+            {authError}{" "}
+            <button type="button" className="link" onClick={() => setAuthError(null)}>
+              dismiss
+            </button>
+          </p>
+        )}
+        {body}
+      </main>
       <footer className="muted small">
         End-to-end encrypted · proof of concept, not audited ·{" "}
         <a href="https://github.com/nillebco/Strandbox" target="_blank" rel="noreferrer">

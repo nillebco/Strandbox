@@ -76,10 +76,12 @@ describe("Worker /api/google (proposal 0005)", () => {
   it("accepts only postmessage or an allowed origin as redirect_uri", async () => {
     const g = fakeGoogle(() => ({ status: 200, body: okToken }));
     expect((await handleApi(req("/api/google/token", { code: "c", redirect_uri: ORIGIN }), env, g.f)).status).toBe(200);
+    expect((await handleApi(req("/api/google/token", { code: "c", redirect_uri: `${ORIGIN}/auth/google` }), env, g.f)).status).toBe(200);
+    expect(g.calls[1]?.form.get("redirect_uri")).toBe(`${ORIGIN}/auth/google`);
     const res = await handleApi(req("/api/google/token", { code: "c", redirect_uri: "https://evil.example" }), env, g.f);
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "invalid_redirect_uri" });
-    expect(g.calls).toHaveLength(1);
+    expect(g.calls).toHaveLength(2);
   });
 
   it("refreshes an access token", async () => {
