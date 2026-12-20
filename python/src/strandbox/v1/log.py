@@ -5,11 +5,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
-from .encoding import b64, from_b64, utf8
-from .ids import genesis_prev_input
-from .jcs import canonical_bytes, canonicalize
-from .keys import DeviceKey
-from .primitives import (
+from ..encoding import b64, from_b64, utf8
+from ..ids import genesis_prev_input
+from ..jcs import canonical_bytes, canonicalize
+from ..keys import DeviceKey
+from ..primitives import (
     XNONCE_LEN,
     aead_open,
     aead_seal,
@@ -119,9 +119,7 @@ def parse_canonical(raw: str) -> dict[str, Any]:
     return o
 
 
-def validate_chain(
-    data: bytes, start: ChainCursor, check: Callable[[dict[str, Any]], dict[str, Any]]
-) -> ChainResult:
+def validate_chain(data: bytes, start: ChainCursor, check: Callable[[dict[str, Any]], dict[str, Any]]) -> ChainResult:
     cursor = start
     valid: list[ValidLine] = []
     if len(data) < start.offset:
@@ -144,9 +142,7 @@ def validate_chain(
             return ChainResult(valid, cursor, (index, "prev mismatch"))
         if line["epoch"] < cursor.last_epoch:
             return ChainResult(valid, cursor, (index, "decreasing epoch"))
-        cursor = replace(
-            cursor, offset=nl + 1, last_seq=line["seq"], prev=hash_line(raw), last_epoch=line["epoch"]
-        )
+        cursor = replace(cursor, offset=nl + 1, last_seq=line["seq"], prev=hash_line(raw), last_epoch=line["epoch"])
         valid.append(ValidLine(index, raw, line, cursor))
         pos = nl + 1
     if pos < len(data):

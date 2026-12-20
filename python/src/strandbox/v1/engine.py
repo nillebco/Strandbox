@@ -10,16 +10,18 @@ from typing import Any
 
 import pycrdt
 
-from .encoding import from_b64, utf8
-from .ids import new_list_id, new_ntfy_topic
-from .jcs import canonicalize
-from .keys import (
+from ..encoding import from_b64, utf8
+from ..ids import new_list_id, new_ntfy_topic
+from ..jcs import canonicalize
+from ..keys import (
     DeviceKey,
     MemberIdentity,
     generate_list_key,
     unwrap_list_key,
     wrap_list_key,
 )
+from ..storage import FileMeta, FolderRef, StorageAdapter
+from ..ydoc import AppSpec, apply_updates, capture_update, doc_state, doc_state_json, new_doc, set_settings
 from .log import (
     ChainCursor,
     build_log_line,
@@ -43,8 +45,12 @@ from .membership import (
     compute_membership,
     validate_membership_file,
 )
-from .storage import FileMeta, FolderRef, StorageAdapter
-from .ydoc import AppSpec, apply_updates, capture_update, doc_state, doc_state_json, new_doc, set_settings
+
+
+def _refuse_write() -> None:
+    """Format v1 is frozen: this engine only reads."""
+    raise PermissionError("format v1 is read-only")
+
 
 DEFAULT_NTFY = "https://ntfy.sh"
 RE_MEMBER = re.compile(r"^members/([a-z2-7]+)\.json$")
@@ -160,6 +166,7 @@ class ListEngine:
     def create(
         cls, adapter: StorageAdapter, me: Me, app: AppSpec, name: str, now: Callable[[], str] = iso_now
     ) -> "ListEngine":
+        _refuse_write()
         folder = adapter.create_folder(name)
         e = cls(adapter, folder, me, app, now)
         list_id = new_list_id()
@@ -197,26 +204,21 @@ class ListEngine:
         assert_app_supported(e.manifest, app.id, app.schema)
         e._init_own()
         e.sync()
-        mine = e._members.get(me.identity.member_id)
-        if mine is None or not any(d["device_id"] == me.device.device_id for d in mine[0]["devices"]):
-            e._write_own_member_doc()
-            e.sync()
         return e
 
     def _write_own_member_doc(self) -> None:
+        _refuse_write()
         mid = self.me.identity.member_id
         acct = self.adapter.account()
         existing = self._members.get(mid)
-        accounts = [
-            {"provider": self.adapter.provider, "account_id": acct["accountId"], "email": acct["email"]}
-        ] + [a for a in self.me.extra_accounts if a["provider"] != self.adapter.provider]
+        accounts = [{"provider": self.adapter.provider, "account_id": acct["accountId"], "email": acct["email"]}] + [
+            a for a in self.me.extra_accounts if a["provider"] != self.adapter.provider
+        ]
         devices = list(existing[0]["devices"]) if existing else []
         if not any(d["device_id"] == self.me.device.device_id for d in devices):
             devices.append(device_entry(self.me.device, self.now()))
         doc = build_member_doc(self.me.identity, accounts, devices)
-        self.adapter.write(
-            self.folder, f"members/{mid}.json", _enc(doc), existing[1].rev if existing else None
-        )
+        self.adapter.write(self.folder, f"members/{mid}.json", _enc(doc), existing[1].rev if existing else None)
 
     # ------------------------------------------------------------ sync
     def sync(self) -> SyncReport:
@@ -379,9 +381,7 @@ class ListEngine:
             if mid not in self.ms.admitted:
                 why = self._admissibility(mid)
                 pending.append(PendingMember(mid, why is None, why or "ok"))
-        return SyncReport(
-            self.ms.current_epoch, sorted(self.ms.active), issues, pending, self._access_warnings
-        )
+        return SyncReport(self.ms.current_epoch, sorted(self.ms.active), issues, pending, self._access_warnings)
 
     def check_access(self) -> list[dict[str, str]]:
         known = {
@@ -390,9 +390,7 @@ class ListEngine:
             for a in (self._members[mid][0]["accounts"] if mid in self._members else [])
             if a["provider"] == self.adapter.provider
         }
-        self._access_warnings = [
-            a for a in self.adapter.list_access(self.folder) if a["accountId"] not in known
-        ]
+        self._access_warnings = [a for a in self.adapter.list_access(self.folder) if a["accountId"] not in known]
         return self._access_warnings
 
     # ------------------------------------------------------------ admission / members
@@ -423,6 +421,7 @@ class ListEngine:
             raise PermissionError("you are not an active member of this list")
 
     def admit_pending(self) -> list[str]:
+        _refuse_write()
         self._require_active()
         done: list[str] = []
         paths = {m.path for m in self._listing}
@@ -442,11 +441,13 @@ class ListEngine:
         return done
 
     def invite(self, email: str) -> None:
+        _refuse_write()
         self._require_active()
         self.adapter.share(self.folder, email)
         self._append_membership({"op": "invite", "provider": self.adapter.provider, "email": email})
 
     def remove(self, member_id: str) -> int:
+        _refuse_write()
         self._require_active()
         if member_id not in self.ms.active:
             raise ValueError("unknown or already removed member")
@@ -469,6 +470,7 @@ class ListEngine:
         return new_epoch
 
     def _append_membership(self, op: dict[str, Any]) -> None:
+        _refuse_write()
         c = self._own_membership.cursor
         entry = build_membership_entry(
             self.me.identity,
@@ -485,6 +487,7 @@ class ListEngine:
 
     # ------------------------------------------------------------ write
     def transact(self, fn: Callable[[pycrdt.Doc], Any]) -> bool:
+        _refuse_write()
         payload = capture_update(self.doc, fn)
         if payload is None:
             return False

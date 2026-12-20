@@ -12,6 +12,8 @@ import {
   wrapListKey,
 } from "@strandbox/crypto";
 import * as Y from "yjs";
+import type { AccountRef, FileMeta, FolderRef, StorageAdapter } from "../storage.js";
+import { type AppSpec, captureUpdate, checkAppSpec, docState, REMOTE, setSettings } from "../ydoc.js";
 import { buildLogLine, type ChainCursor, decryptLogLine, initialCursor, validateLogFile } from "./log.js";
 import {
   assertAppSupported,
@@ -34,8 +36,12 @@ import {
   type MembershipState,
   validateMembershipFile,
 } from "./membership.js";
-import type { AccountRef, FileMeta, FolderRef, StorageAdapter } from "./storage.js";
-import { type AppSpec, captureUpdate, checkAppSpec, docState, REMOTE, setSettings } from "./ydoc.js";
+
+/** Format v1 is frozen: this engine only reads. */
+const READ_ONLY: boolean = true;
+const refuseWrite = () => {
+  if (READ_ONLY) throw new Error("format v1 is read-only");
+};
 
 export const DEFAULT_NTFY = "https://ntfy.sh";
 
@@ -124,6 +130,7 @@ export class ListEngine {
   // ------------------------------------------------------------------ create / open
 
   static async create(adapter: StorageAdapter, me: Me, app: AppSpec, name: string, opts: { now?: () => string } = {}): Promise<ListEngine> {
+    refuseWrite();
     checkAppSpec(app);
     const folder = await adapter.createFolder(name);
     const e = new ListEngine(adapter, folder, me, app, opts.now ?? isoNow);
@@ -156,11 +163,6 @@ export class ListEngine {
     assertAppSupported(e.manifest, app);
     e.initOwnFiles();
     await e.sync();
-    const mine = e.members.get(me.identity.memberId);
-    if (!mine?.doc.devices.some((d) => d.device_id === me.device.deviceId)) {
-      await e.writeOwnMemberDoc();
-      await e.sync();
-    }
     return e;
   }
 
@@ -170,6 +172,7 @@ export class ListEngine {
   }
 
   private async writeOwnMemberDoc(): Promise<void> {
+    refuseWrite();
     const path = `members/${this.me.identity.memberId}.json`;
     const acct = await this.adapter.account();
     const existing = this.members.get(this.me.identity.memberId);
@@ -370,6 +373,7 @@ export class ListEngine {
 
   /** Admits consistent invitees: wraps the keys (every epoch held) and writes an admit entry. */
   async admitPending(): Promise<string[]> {
+    refuseWrite();
     this.requireActive();
     const done: string[] = [];
     for (const [id, m] of this.members) {
@@ -391,6 +395,7 @@ export class ListEngine {
   }
 
   async invite(email: string): Promise<void> {
+    refuseWrite();
     this.requireActive();
     await this.adapter.share(this.folder, email);
     await this.appendMembership({ op: "invite", provider: this.adapter.provider, email });
@@ -398,6 +403,7 @@ export class ListEngine {
 
   /** Removal: unshare, new key wrapped for the remaining members, remove entry, new ntfy topic. */
   async remove(memberId: string): Promise<number> {
+    refuseWrite();
     this.requireActive();
     if (!this.ms.active.has(memberId)) throw new Error("unknown or already removed member");
     const target = this.members.get(memberId);
@@ -426,6 +432,7 @@ export class ListEngine {
   }
 
   private async appendMembership(op: MembershipOp) {
+    refuseWrite();
     const c = this.ownMembership.cursor;
     const entry = buildMembershipEntry(
       this.me.identity,
@@ -443,6 +450,7 @@ export class ListEngine {
 
   /** Applies `fn` to the document; writes a log line if the transaction is not empty. */
   async transact(fn: (doc: Y.Doc) => void): Promise<boolean> {
+    refuseWrite();
     const payload = captureUpdate(this.doc, fn);
     if (!payload) return false;
     const epoch = this.ms.currentEpoch;

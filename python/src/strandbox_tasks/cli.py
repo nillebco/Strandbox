@@ -29,7 +29,7 @@ from strandbox.keys import (
     recovery_key_to_phrase,
     seal_identity,
 )
-from strandbox.storage import LocalDirAdapter
+from strandbox.storage import FileStore, LocalDirAdapter
 from strandbox.ydoc import set_settings
 
 from .api import TaskList
@@ -66,9 +66,15 @@ def _load(home: Path, recovery_file: Path | None) -> tuple[LocalDirAdapter, Me]:
     return adapter, Me(identity_from_bundle(bundle), device)
 
 
+def _store(home: Path, lst: Path) -> FileStore:
+    """Local copy of the raw signed lines, kept in the agent home (FORMAT.md § 10.2)."""
+    list_id = json.loads((lst / "list.json").read_text())["list_id"]
+    return FileStore(home / "store" / list_id)
+
+
 def _open(home: Path, recovery_file: Path | None, lst: Path) -> ListEngine:
     adapter, me = _load(home, recovery_file)
-    return ListEngine.open(adapter, adapter.folder(lst), me, TASKS_APP)
+    return ListEngine.open(adapter, adapter.folder(lst), me, TASKS_APP, store=_store(home, lst))
 
 
 def _print(obj: Any) -> None:
@@ -91,9 +97,7 @@ def init(
     rk = generate_recovery_key()
     (home / "identity.enc").write_text(json.dumps(seal_identity(bundle_of(ident), [], rk)))
     _write_secret(home / "device.key", b64(generate_device().seed))
-    (home / "config.json").write_text(
-        json.dumps({"provider": provider, "account_id": account_id, "email": email})
-    )
+    (home / "config.json").write_text(json.dumps({"provider": provider, "account_id": account_id, "email": email}))
     phrase = recovery_key_to_phrase(rk)
     if recovery_out:
         _write_secret(recovery_out, phrase)
@@ -113,13 +117,13 @@ def whoami(home: HomeOpt, recovery_file: RecOpt = None) -> None:
 
 
 @app.command()
-def create(
-    home: HomeOpt, lst: ListArg, name: Annotated[str, typer.Option()], recovery_file: RecOpt = None
-) -> None:
+def create(home: HomeOpt, lst: ListArg, name: Annotated[str, typer.Option()], recovery_file: RecOpt = None) -> None:
     """Creates a new list in the given directory (which must not exist)."""
     adapter, me = _load(home, recovery_file)
     adapter._base = lst.resolve().parent
-    e = ListEngine.create(adapter, me, TASKS_APP, lst.name)
+    list_store = FileStore(home / "store" / "pending")
+    e = ListEngine.create(adapter, me, TASKS_APP, lst.name, store=list_store)
+    list_store.move(home / "store" / e.list_id)
     if name != lst.name:
         e.transact(lambda d: set_settings(d, {"name": name}))
     typer.echo(e.list_id)
@@ -129,24 +133,48 @@ def create(
 def join(home: HomeOpt, lst: ListArg, recovery_file: RecOpt = None) -> None:
     """Opens a shared list: writes members/<me>.json (pending admission)."""
     e = _open(home, recovery_file, lst)
-    typer.echo("active member" if e.has_key(e.epoch) else "pending admission")
+    typer.echo("active member" if e.has_key() else "pending admission")
 
 
 @app.command()
-def sync(home: HomeOpt, lst: ListArg, recovery_file: RecOpt = None) -> None:
-    """Syncs and prints the report (anomalies, pending invitees, access without a key)."""
+def sync(
+    home: HomeOpt,
+    lst: ListArg,
+    maintain: Annotated[bool, typer.Option("--maintain", help="Also merge sibling epochs and top up keys")] = False,
+    recovery_file: RecOpt = None,
+) -> None:
+    """Syncs and prints the report (epoch, issues, repaired files, pending invitees, access without a key)."""
     e = _open(home, recovery_file, lst)
+    r = e.report()
+    repaired = r.repaired
+    if maintain:
+        e.maintain()
+        e.sync()
     e.check_access()
     r = e.report()
     _print(
         {
             "epoch": r.epoch,
+            "heads": r.heads,
             "active": r.active,
-            "issues": [i.__dict__ for i in r.issues],
+            "issues": [i.as_dict() for i in r.issues],
+            "repaired": repaired,
             "pending": [p.__dict__ for p in r.pending],
             "access_without_key": r.access_without_key,
         }
     )
+
+
+@app.command()
+def checkpoint(home: HomeOpt, lst: ListArg, recovery_file: RecOpt = None) -> None:
+    """Writes a checkpoint: the heads this device has seen for every file (makes truncation provable)."""
+    _open(home, recovery_file, lst).checkpoint()
+
+
+@app.command()
+def restore(home: HomeOpt, lst: ListArg, path: str, recovery_file: RecOpt = None) -> None:
+    """Restores another device's truncated or missing file from the local copy (explicit, prefix-extending only)."""
+    _open(home, recovery_file, lst).restore_file(path)
 
 
 @app.command("list")
@@ -190,9 +218,7 @@ def add(
 
 
 @app.command("set")
-def set_cmd(
-    home: HomeOpt, lst: ListArg, task_id: str, field: str, value: str, recovery_file: RecOpt = None
-) -> None:
+def set_cmd(home: HomeOpt, lst: ListArg, task_id: str, field: str, value: str, recovery_file: RecOpt = None) -> None:
     """Changes a field (set operation). VALUE is parsed as JSON when possible (e.g. 2, true, null, ["a"])."""
     try:
         v: Any = json.loads(value)
@@ -236,7 +262,7 @@ def admit(home: HomeOpt, lst: ListArg, recovery_file: RecOpt = None) -> None:
 
 @app.command()
 def remove(home: HomeOpt, lst: ListArg, member_id: str, recovery_file: RecOpt = None) -> None:
-    """Removes a member: new epoch, new key for the remaining members."""
+    """Removes a member: new epoch (prints its id), new key for the remaining members."""
     typer.echo(_open(home, recovery_file, lst).remove(member_id))
 
 

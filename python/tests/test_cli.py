@@ -46,6 +46,9 @@ def test_cli_end_to_end(tmp_path, monkeypatch):
     state = json.loads(run("state", *common, lst))
     assert state["settings"]["name"] == "Home"
     report = json.loads(run("sync", *common, lst))
-    assert report["issues"] == [] and report["epoch"] == 1
+    assert report["issues"] == [] and report["epoch"].startswith("e_") and report["heads"] == [report["epoch"]]
+    assert sorted(p.name for p in (home / "store").iterdir()) == [
+        json.loads((lst / "list.json").read_text())["list_id"]
+    ]
     who = json.loads(run("whoami", *common))
     assert len(who["fingerprint"]) == 6

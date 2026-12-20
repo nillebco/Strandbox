@@ -4,9 +4,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from .keys import MemberIdentity
+from ..keys import MemberIdentity
+from ..primitives import sign_object, verify_object
 from .log import FORMAT_VERSION, ChainCursor, ChainResult, is_hex64, is_int, validate_chain
-from .primitives import sign_object, verify_object
 
 BASE = {"v", "seq", "prev", "ts", "epoch", "by", "op", "sig"}
 EXTRA = {"invite": {"provider", "email"}, "admit": {"member"}, "remove": {"member", "new_epoch"}}
@@ -57,9 +57,7 @@ def check_membership_entry(o: dict[str, Any], device_id: str, resolve: AuthorRes
     return o
 
 
-def validate_membership_file(
-    data: bytes, start: ChainCursor, device_id: str, resolve: AuthorResolver
-) -> ChainResult:
+def validate_membership_file(data: bytes, start: ChainCursor, device_id: str, resolve: AuthorResolver) -> ChainResult:
     return validate_chain(data, start, lambda o: check_membership_entry(o, device_id, resolve))
 
 

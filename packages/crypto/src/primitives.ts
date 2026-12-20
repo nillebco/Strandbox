@@ -36,23 +36,28 @@ export const ed25519PublicKey = (seed: Uint8Array): Uint8Array => ed25519.getPub
 export type SigKind = "log" | "membership" | "member" | "list" | "listkey";
 
 /** Signed message = "strandbox/v1/<kind>\n" || JCS(object without "sig"). */
-export function signingMessage(kind: SigKind, obj: Record<string, unknown>): Uint8Array {
+export function signingMessage(kind: SigKind, obj: Record<string, unknown>, ver: 1 | 2 = 1): Uint8Array {
   const { sig: _ignored, ...rest } = obj;
-  return concat(utf8(`strandbox/v1/${kind}\n`), canonicalBytes(rest));
+  return concat(utf8(`strandbox/v${ver}/${kind}\n`), canonicalBytes(rest));
 }
 
-export function signObject<T extends Record<string, unknown>>(kind: SigKind, obj: T, seed: Uint8Array): T & { sig: string } {
-  const sig = ed25519.sign(signingMessage(kind, obj), seed);
+export function signObject<T extends Record<string, unknown>>(
+  kind: SigKind,
+  obj: T,
+  seed: Uint8Array,
+  ver: 1 | 2 = 1,
+): T & { sig: string } {
+  const sig = ed25519.sign(signingMessage(kind, obj, ver), seed);
   return { ...obj, sig: b64(sig) };
 }
 
-export function verifyObject(kind: SigKind, obj: Record<string, unknown>, pub: Uint8Array): boolean {
+export function verifyObject(kind: SigKind, obj: Record<string, unknown>, pub: Uint8Array, ver: 1 | 2 = 1): boolean {
   const sig = obj.sig;
   if (typeof sig !== "string") return false;
   try {
     const s = fromB64(sig);
     if (s.length !== 64) return false;
-    return ed25519.verify(s, signingMessage(kind, obj), pub);
+    return ed25519.verify(s, signingMessage(kind, obj, ver), pub);
   } catch {
     return false;
   }

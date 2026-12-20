@@ -1,4 +1,4 @@
-"""Test vectors shared by TS and Python (test-vectors/)."""
+"""Frozen format v1 vectors (test-vectors/v1/), read with the read-only v1 reader."""
 
 import json
 import shutil
@@ -9,7 +9,8 @@ import pytest
 from kvnotes import KV_APP
 
 from strandbox.encoding import b64, from_b64, utf8
-from strandbox.engine import ListEngine, Me
+from strandbox.engine import ListEngine as V2Engine
+from strandbox.engine import Me
 from strandbox.ids import member_id_from_pub, ulid
 from strandbox.jcs import canonicalize
 from strandbox.keys import (
@@ -25,21 +26,17 @@ from strandbox.keys import (
     recovery_key_from_phrase,
     recovery_key_to_phrase,
 )
-from strandbox.log import build_log_line, genesis_prev, initial_cursor, validate_log_file
-from strandbox.members import (
-    UnsupportedAppError,
-    build_member_doc,
-    decrypt_list_name,
-    parse_manifest,
-    verify_manifest,
-)
-from strandbox.membership import build_membership_entry
+from strandbox.members import UnsupportedAppError
 from strandbox.primitives import aead_open, aead_seal, sign_object
 from strandbox.storage import LocalDirAdapter
+from strandbox.v1.engine import ListEngine
+from strandbox.v1.log import build_log_line, genesis_prev, initial_cursor, validate_log_file
+from strandbox.v1.members import build_member_doc, decrypt_list_name, parse_manifest, verify_manifest
+from strandbox.v1.membership import build_membership_entry
 from strandbox.ydoc import AppSpec
 from strandbox_tasks import doc as ops
 
-VEC = Path(__file__).resolve().parents[2] / "test-vectors"
+VEC = Path(__file__).resolve().parents[2] / "test-vectors" / "v1"
 P = json.loads((VEC / "primitives.json").read_text())
 H = bytes.fromhex
 
@@ -109,9 +106,7 @@ def test_log_lines_byte_identical():
 def test_membership_and_member_doc_byte_identical():
     for c in P["membership_entry"]:
         ident = identity_from_secrets(c["age_identity"], H(c["ed_seed_hex"]))
-        e = build_membership_entry(
-            ident, seq=c["seq"], prev=c["prev"], ts=c["ts"], epoch=c["epoch"], op=c["op"]
-        )
+        e = build_membership_entry(ident, seq=c["seq"], prev=c["prev"], ts=c["ts"], epoch=c["epoch"], op=c["op"])
         assert canonicalize(e) == c["raw"]
     m = P["member_doc"]
     ident = identity_from_secrets(m["age_identity"], H(m["ed_seed_hex"]))
@@ -192,3 +187,12 @@ def test_manifest_vector_app_is_signed():
     assert decrypt_list_name(m, H(v["key_hex"])) == v["name"]
     assert not verify_manifest({**m, "app": {"id": "kvnotes", "schema": 1}}, pub)
     assert not verify_manifest({**m, "app": {"id": "tasks", "schema": 2}}, pub)
+
+
+def test_v1_reader_never_writes_and_v2_engine_refuses_v1(tmp_path):
+    e = read_list("ts-written", "alice", tmp_path)
+    for write in (lambda: e.transact(lambda d: None), lambda: e.invite("x@example.com"), lambda: e.remove("x")):
+        with pytest.raises(PermissionError, match="read-only"):
+            write()
+    with pytest.raises(ValueError, match="read-only, open it with the v1 reader"):
+        V2Engine.open(e.adapter, e.folder, e.me, ops.TASKS_APP)

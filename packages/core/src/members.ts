@@ -6,6 +6,7 @@ import {
   deviceIdFromPub,
   fromB64,
   fromUtf8,
+  keyId,
   type MemberIdentity,
   memberIdFromPub,
   randomBytes,
@@ -66,56 +67,67 @@ export function validateMemberDoc(o: unknown, expectedId: string): MemberDoc {
   return d as unknown as MemberDoc;
 }
 
-// ---------------------------------------------------------------- list.json
+// ---------------------------------------------------------------- list.json (format v2)
 
 export interface ManifestApp {
   id: string;
   schema: number;
 }
 export interface ListManifest {
-  v: 1;
+  v: 2;
   format: "strandbox";
   app: ManifestApp;
   list_id: string;
   creator: string;
   created: string;
-  name: { epoch: number; nonce: string; ct: string };
+  name: { kid: string; nonce: string; ct: string };
   sig: string;
 }
-const nameAad = (listId: string) => utf8(`strandbox/v1/list-name\n${listId}`);
+const nameAad = (listId: string) => utf8(`strandbox/v2/list-name\n${listId}`);
 
+/** `key` is a key of the genesis epoch. */
 export function buildManifest(
   creator: MemberIdentity,
   listId: string,
   created: string,
   name: string,
-  key1: Uint8Array,
+  key: Uint8Array,
   app: ManifestApp,
+  nonce: Uint8Array = randomBytes(XNONCE_LEN),
 ): ListManifest {
-  const nonce = randomBytes(XNONCE_LEN);
   return signObject(
     "list",
     {
-      v: 1 as const,
+      v: 2 as const,
       format: "strandbox" as const,
       app: { id: app.id, schema: app.schema },
       list_id: listId,
       creator: creator.memberId,
       created,
-      name: { epoch: 1, nonce: b64(nonce), ct: b64(aeadSeal(key1, nonce, utf8(name), nameAad(listId))) },
+      name: { kid: keyId(key), nonce: b64(nonce), ct: b64(aeadSeal(key, nonce, utf8(name), nameAad(listId))) },
     },
     creator.edSeed,
+    2,
   );
 }
 
-/** Checks shape and version (refuses an unknown version). The signature is verified separately. */
+/** Format version of a list.json, or an error if it is not a Strandbox manifest. */
+export function manifestVersion(o: unknown): number {
+  const m = o as Record<string, unknown> | null;
+  if (typeof m !== "object" || m === null || m.format !== "strandbox") throw new Error("list.json: unknown format");
+  if (m.v !== 1 && m.v !== 2) throw new Error(`list.json: unsupported format version (${String(m.v)})`);
+  return m.v;
+}
+
+/** Checks shape and version (v2 only; v1 lists go through the read-only v1 reader). The signature is verified separately. */
 export function parseManifest(o: unknown): ListManifest {
+  const v = manifestVersion(o);
+  if (v !== 2) throw new Error(`list.json: format version ${v} is read-only, open it with the v1 reader`);
   const m = o as Record<string, unknown>;
-  if (m?.format !== "strandbox") throw new Error("list.json: unknown format");
-  if (m.v !== 1) throw new Error(`list.json: unsupported format version (${String(m.v)})`);
   const n = m.name as Record<string, unknown> | undefined;
   const a = m.app as Record<string, unknown> | undefined;
-  if (typeof m.list_id !== "string" || typeof m.creator !== "string" || !n || !isInt(n.epoch, 1)) throw new Error("invalid list.json");
+  if (typeof m.list_id !== "string" || typeof m.creator !== "string" || !n || typeof n.kid !== "string")
+    throw new Error("invalid list.json");
   if (!a || typeof a.id !== "string" || !isInt(a.schema, 1)) throw new Error("list.json: invalid app field");
   return m as unknown as ListManifest;
 }
@@ -128,16 +140,16 @@ export class UnsupportedAppError extends Error {
     super(
       found.id !== expected.id
         ? `unknown application: the list is of type "${found.id}", this client handles "${expected.id}"`
-        : `unsupported schema for "${found.id}" : the list uses schema ${found.schema}, this client handles schema ${expected.schema}`,
+        : `unsupported schema for "${found.id}": the list uses schema ${found.schema}, this client handles schema ${expected.schema}`,
     );
     this.name = "UnsupportedAppError";
   }
 }
 /** Kernel check: refuses a list whose application or schema version is not the client's. */
-export function assertAppSupported(m: ListManifest, expected: ManifestApp): void {
+export function assertAppSupported(m: { app: ManifestApp }, expected: ManifestApp): void {
   if (m.app.id !== expected.id || m.app.schema !== expected.schema) throw new UnsupportedAppError(m.app, expected);
 }
 export const verifyManifest = (m: ListManifest, creatorPub: Uint8Array): boolean =>
-  verifyObject("list", m as unknown as Record<string, unknown>, creatorPub);
+  verifyObject("list", m as unknown as Record<string, unknown>, creatorPub, 2);
 export const decryptListName = (m: ListManifest, key: Uint8Array): string =>
   fromUtf8(aeadOpen(key, fromB64(m.name.nonce), fromB64(m.name.ct), nameAad(m.list_id)));

@@ -7,8 +7,10 @@ import {
   StorageAccessError,
   type StorageAdapter,
   StorageConflictError,
+  StorageExistsError,
   StorageNotFoundError,
   type Unsubscribe,
+  type WriteCondition,
 } from "@strandbox/core";
 
 export interface MemoryAccount {
@@ -99,6 +101,10 @@ export class MemoryCloud {
     const prev = files.get(path);
     files.set(path, { data, rev: this.nextRev(), modifiedBy: modifiedBy ?? prev?.modifiedBy ?? { accountId: "unknown" } });
   }
+  /** Deletes a file bypassing every check (simulates a deletion by anyone with write access). */
+  deleteFile(folderId: string, path: string): void {
+    this.rawFiles(folderId).delete(path);
+  }
   /** Exports a folder (files + modifiedBy + ACL), for interop with the Python agent. */
   exportFolder(folderId: string): { access: AccountRef[]; files: { path: string; data: Uint8Array; modifiedBy: AccountRef }[] } {
     const f = this.folders.get(folderId);
@@ -115,19 +121,25 @@ export class MemoryCloud {
     this.importFolder(f.id, snap);
     return { provider: "memory", id: f.id };
   }
-  /** Import: replaces changed files (new rev when the content differs) and the ACL. */
+  /**
+   * Import: takes the files that differ (new rev) and the ACL from a snapshot. `only` restricts the import to some
+   * paths (e.g. the files one client owns, when two clients worked on two copies concurrently); `intersectAccess`
+   * keeps only the accounts present on both sides (two concurrent unshares).
+   */
   importFolder(
     folderId: string,
     snap: { access: AccountRef[]; files: { path: string; data: Uint8Array; modifiedBy: AccountRef }[] },
+    opts: { only?: (path: string, exists: boolean) => boolean; intersectAccess?: boolean } = {},
   ): void {
     const f = this.folders.get(folderId);
     if (!f) throw new StorageNotFoundError(folderId);
     for (const a of snap.access)
       if (!this.accounts.has(a.accountId)) this.accounts.set(a.accountId, { accountId: a.accountId, email: a.email ?? "" });
-    f.access = new Set(snap.access.map((a) => a.accountId));
+    const incoming = snap.access.map((a) => a.accountId);
+    f.access = new Set(opts.intersectAccess ? incoming.filter((a) => f.access.has(a)) : incoming);
     for (const x of snap.files) {
       const cur = f.files.get(x.path);
-      if (cur && sameBytes(cur.data, x.data)) continue;
+      if ((cur && sameBytes(cur.data, x.data)) || (opts.only && !opts.only(x.path, cur !== undefined))) continue;
       f.files.set(x.path, { data: x.data, rev: this.nextRev(), modifiedBy: x.modifiedBy });
     }
     for (const w of f.watchers) w();
@@ -170,10 +182,13 @@ export class MemoryAdapter implements StorageAdapter {
     if (!s) throw new StorageNotFoundError(file.path);
     return s.data.slice();
   }
-  async write(folder: FolderRef, path: string, data: Uint8Array, ifRev?: string): Promise<FileMeta> {
+  async write(folder: FolderRef, path: string, data: Uint8Array, cond?: string | WriteCondition): Promise<FileMeta> {
     const f = this.cloud.folderFor(folder, this.acct.accountId);
     const cur = f.files.get(path);
-    if ((cur && cur.rev !== ifRev) || (!cur && ifRev !== undefined)) throw new StorageConflictError(path);
+    const ifRev = typeof cond === "string" ? cond : cond && "ifRev" in cond ? cond.ifRev : undefined;
+    if (ifRev === undefined) {
+      if (cur) throw new StorageExistsError(path);
+    } else if (!cur || cur.rev !== ifRev) throw new StorageConflictError(path);
     const s: StoredFile = {
       data: data.slice(),
       rev: this.cloud.nextRev(),

@@ -1,18 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import {
-  type AppSpec,
-  buildLogLine,
-  buildMemberDoc,
-  buildMembershipEntry,
-  decryptListName,
-  genesisPrev,
-  ListEngine,
-  type MembershipOp,
-  parseManifest,
-  UnsupportedAppError,
-  verifyManifest,
-} from "@strandbox/core";
+import { type AppSpec, UnsupportedAppError, ListEngine as V2Engine, v1 } from "@strandbox/core";
 import {
   aeadSeal,
   b64,
@@ -44,11 +32,13 @@ import { describe, expect, it } from "vitest";
 import { readDirSnapshot } from "../src/fsbridge.js";
 import { KV_APP } from "../src/kv.js";
 
-const VEC = join(import.meta.dirname, "..", "..", "..", "test-vectors");
+const { buildLogLine, buildMemberDoc, buildMembershipEntry, decryptListName, genesisPrev, ListEngine, parseManifest, verifyManifest } = v1;
+type MembershipOp = v1.MembershipOp;
+const VEC = join(import.meta.dirname, "..", "..", "..", "test-vectors", "v1");
 // biome-ignore lint/suspicious/noExplicitAny: JSON vectors
 const P: any = JSON.parse(readFileSync(join(VEC, "primitives.json"), "utf8"));
 
-describe("primitive vectors (identical TS ↔ Python)", () => {
+describe("v1 primitive vectors (identical TS ↔ Python)", () => {
   it("JCS, KDF, recovery phrase", () => {
     for (const c of P.jcs) expect(canonicalize(c.input)).toBe(c.output);
     expect(hex(PRF_SALT)).toBe(P.prf_salt_hex);
@@ -128,7 +118,7 @@ async function readList(name: string, reader: string, app?: AppSpec) {
 }
 const expected = (name: string) => readFileSync(join(VEC, "lists", `${name}.expected-state.json`), "utf8").trim();
 
-describe("kernel application check", () => {
+describe("v1 reader: application check", () => {
   it("refuses a list whose app id is unknown, before writing anything", async () => {
     await expect(readList("kv-py-written", "alice", TASKS_APP)).rejects.toBeInstanceOf(UnsupportedAppError);
     await expect(readList("ts-written", "alice", KV_APP)).rejects.toThrow(/unknown application/);
@@ -147,7 +137,7 @@ describe("kernel application check", () => {
   });
 });
 
-describe("frozen lists (interoperability)", () => {
+describe("v1 frozen lists stay readable (read-only reader)", () => {
   for (const name of ["ts-written", "py-written", "kv-ts-written", "kv-py-written"])
     for (const reader of ["alice", "bob"])
       it(`${name} read by ${reader}`, async () => {
@@ -158,6 +148,20 @@ describe("frozen lists (interoperability)", () => {
         expect(r.active).toHaveLength(2);
         expect(canonicalize(e.state())).toBe(expected(name));
       });
+  it("the v1 reader never writes, and the v2 engine refuses a v1 list", async () => {
+    const e = await readList("ts-written", "alice");
+    await expect(e.transact(() => {})).rejects.toThrow(/read-only/);
+    await expect(e.invite("x@example.com")).rejects.toThrow(/read-only/);
+    const secrets = JSON.parse(readFileSync(join(VEC, "lists", "ts-written.secrets.json"), "utf8")).members.alice;
+    const cloud = new MemoryCloud();
+    const adapter = cloud.addAccount({ accountId: secrets.accountId, email: secrets.email });
+    const folder = cloud.loadFolder("x", readDirSnapshot(join(VEC, "lists", "ts-written")));
+    const me = {
+      identity: await identityFromSecrets(secrets.age_identity, fromB64(secrets.ed25519_seed)),
+      device: deviceFromSeed(fromB64(secrets.device_seed)),
+    };
+    await expect(V2Engine.open(adapter, folder, me, TASKS_APP)).rejects.toThrow(/read-only, open it with the v1 reader/);
+  });
   it("tampered list: line rejected, same state and same issues as Python", async () => {
     const e = await readList("tampered", "alice");
     const r = await e.sync();

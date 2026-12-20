@@ -8,7 +8,7 @@ from typing import Any
 import pyrage
 from mnemonic import Mnemonic
 
-from .encoding import b64, from_b64, utf8
+from .encoding import b32, b64, from_b64, utf8
 from .ids import device_id_from_pub, member_id_from_pub
 from .jcs import canonical_bytes
 from .primitives import (
@@ -125,9 +125,7 @@ def bundle_of(ident: MemberIdentity, lists: list[dict[str, str]] | None = None) 
     }
 
 
-def seal_identity(
-    bundle: dict[str, Any], prfs: list[tuple[str, bytes]], recovery_key: bytes
-) -> dict[str, Any]:
+def seal_identity(bundle: dict[str, Any], prfs: list[tuple[str, bytes]], recovery_key: bytes) -> dict[str, Any]:
     dek = random_bytes(KEY_LEN)
     nonce = random_bytes(XNONCE_LEN)
     wraps: list[dict[str, Any]] = []
@@ -237,3 +235,86 @@ def fingerprint(ed_pub: bytes, age_recipient: str) -> list[str]:
     h = sha256(utf8(f"strandbox/v1/fingerprint\n{b64(ed_pub)}\n{age_recipient}"))
     bits = int.from_bytes(h[:9], "big") >> 6
     return [_BIP39.wordlist[(bits >> (11 * i)) & 2047] for i in range(5, -1, -1)]
+
+
+# ------------------------------------------------------------------ format v2: tagged hashes, epoch ids, keys
+
+
+def h2(tag: str, obj: Any) -> bytes:
+    """H2(tag, obj) = SHA-256("strandbox/v2/<tag>\\n" || JCS(obj))."""
+    return sha256(utf8(f"strandbox/v2/{tag}\n") + canonical_bytes(obj))
+
+
+def key_id(key: bytes) -> str:
+    return "k_" + b32(sha256(utf8("strandbox/v2/key-id\n") + key)[:10])
+
+
+def _epoch_id(desc: dict[str, Any]) -> str:
+    return "e_" + b32(h2("epoch", desc)[:20])
+
+
+def genesis_epoch_id(list_id: str) -> str:
+    return _epoch_id({"kind": "genesis", "list_id": list_id})
+
+
+def remove_epoch_id(list_id: str, parent: str, entry: str) -> str:
+    """Epoch created by a remove entry: `entry` is the line hash of the entry."""
+    return _epoch_id({"entry": entry, "kind": "remove", "list_id": list_id, "parent": parent})
+
+
+def merge_epoch_id(list_id: str, parents: list[str]) -> str:
+    """Merge epoch: depends only on the sorted parents."""
+    return _epoch_id({"kind": "merge", "list_id": list_id, "parents": sorted(parents)})
+
+
+def genesis_prev_v2(kind: str, list_id: str, device_id: str) -> str:
+    return sha256(utf8(f"strandbox/v2/{kind}\n{list_id}\n{device_id}")).hex()
+
+
+def wrap_epoch_key(
+    wrapper: MemberIdentity, recipient_member_id: str, recipient_age: str, list_id: str, epoch: str, key: bytes
+) -> bytes:
+    env = sign_object(
+        "listkey",
+        {
+            "v": 2,
+            "list_id": list_id,
+            "epoch": epoch,
+            "kid": key_id(key),
+            "member": recipient_member_id,
+            "by": wrapper.member_id,
+            "key": b64(key),
+        },
+        wrapper.ed_seed,
+        2,
+    )
+    return pyrage.encrypt(canonical_bytes(env), [pyrage.x25519.Recipient.from_str(recipient_age)])
+
+
+def unwrap_epoch_key(
+    me: MemberIdentity,
+    data: bytes,
+    list_id: str,
+    epoch: str,
+    kid: str,
+    resolve_pub: Callable[[str], bytes | None],
+) -> tuple[bytes, str]:
+    """Decrypts and checks everything except the wrapper's membership (returned for the caller to check)."""
+    ident = pyrage.x25519.Identity.from_str(me.age_identity)
+    env = json.loads(pyrage.decrypt(data, [ident]))
+    if (
+        env.get("v") != 2
+        or env.get("list_id") != list_id
+        or env.get("epoch") != epoch
+        or env.get("kid") != kid
+        or env.get("member") != me.member_id
+    ):
+        raise ValueError("inconsistent list-key envelope")
+    by = env.get("by")
+    pub = resolve_pub(by) if isinstance(by, str) else None
+    if pub is None or not verify_object("listkey", env, pub, 2):
+        raise ValueError("invalid list-key envelope signature")
+    key = from_b64(env["key"])
+    if len(key) != KEY_LEN or key_id(key) != env["kid"]:
+        raise ValueError("list key: key id mismatch")
+    return key, by

@@ -1,5 +1,5 @@
 import { type MemberIdentity, signObject, verifyObject } from "@strandbox/crypto";
-import { hasExactKeys, isHex64, isInt } from "./jsonl.js";
+import { hasExactKeys, isHex64, isInt } from "../jsonl.js";
 import { type ChainCursor, type ChainResult, FORMAT_VERSION, validateChain } from "./log.js";
 
 interface Base {

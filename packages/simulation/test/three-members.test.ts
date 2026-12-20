@@ -31,13 +31,13 @@ describe("3-member simulation on storage-memory", () => {
     // --- inviting Bob
     await A.invite("bob@example.com");
     const B = await ListEngine.open(bob.adapter, await bob.adapter.pickFolder(), bob.me, TASKS_APP);
-    expect(B.hasKey(1)).toBe(false);
+    expect(B.hasKey()).toBe(false);
     expect(titles(B)).toEqual([]);
 
     // Mallory gets access outside the protocol (manual share) and tries two impersonations
     await alice.adapter.share(A.folder, "mallory@example.com");
     const M = await ListEngine.open(mallory.adapter, A.folder, mallory.me, TASKS_APP); // writes members/<mallory>.json
-    expect(M.hasKey(1)).toBe(false);
+    expect(M.hasKey()).toBe(false);
     // 2nd impersonation: a document declaring Carol's email, but written from Mallory's account
     const fakeId = await generateIdentity();
     const forged = buildMemberDoc(
@@ -61,7 +61,7 @@ describe("3-member simulation on storage-memory", () => {
     await alice.adapter.unshare(A.folder, "mallory@example.com");
 
     await B.sync();
-    expect(B.hasKey(1)).toBe(true);
+    expect(B.hasKey()).toBe(true);
     expect(titles(B)).toEqual(["Milk"]);
     expect(B.listName()).toBe("Groceries");
 
@@ -92,23 +92,23 @@ describe("3-member simulation on storage-memory", () => {
     // --- Alice removes Carol
     const topic1 = canonicalState(A.doc).settings.ntfy_topic;
     const epoch = await A.remove(carol.me.identity.memberId);
-    expect(epoch).toBe(2);
+    expect(epoch).toMatch(/^e_[a-z2-7]{32}$/);
     expect(canonicalState(A.doc).settings.ntfy_topic).not.toBe(topic1);
     await expect(C.sync()).rejects.toBeInstanceOf(StorageAccessError); // provider-side unshare
-    // Carol has no wrap for epoch 2
+    // Carol has no wrap for the new epoch
     const files = [...cloud.rawFiles(A.folder.id).keys()];
-    expect(files).not.toContain(`keys/2/${carol.me.identity.memberId}.age`);
-    expect(files).toContain(`keys/2/${bob.me.identity.memberId}.age`);
+    const wrapped = files.filter((f) => f.startsWith(`keys/${epoch}/`)).map((f) => f.split("/")[3]);
+    expect(wrapped.sort()).toEqual([`${alice.me.identity.memberId}.age`, `${bob.me.identity.memberId}.age`].sort());
 
     await B.sync();
-    expect(B.epoch).toBe(2);
+    expect(B.epoch).toBe(epoch);
     await B.transact((d) => {
       createTask(d, { title: "Secret after removal" });
     });
     await A.sync();
     expect(titles(A)).toContain("Secret after removal");
-    // Carol, even with a raw copy of the folder, cannot decrypt epoch 2
-    expect(C.hasKey(2)).toBe(false);
+    // Carol, even with a raw copy of the folder, cannot decrypt the new epoch
+    expect(C.hasKey(epoch)).toBe(false);
 
     // --- tampering
     const bobLog = `log/${bob.me.device.deviceId}.jsonl`;
@@ -122,7 +122,7 @@ describe("3-member simulation on storage-memory", () => {
     // Bob rewrites Alice's log (he has provider-side write access)
     const aliceLog = `log/${alice.me.device.deviceId}.jsonl`;
     const aliceRaw = cloud.rawFiles(A.folder.id).get(aliceLog);
-    await bob.adapter.write(A.folder, aliceLog, utf8('{"v":1}\n'), aliceRaw?.rev);
+    await bob.adapter.write(A.folder, aliceLog, utf8('{"v":2}\n'), aliceRaw?.rev);
 
     // A new device of Alice re-reads everything: tampered lines and what follows are rejected and reported
     const A2 = await ListEngine.open(alice.adapter, A.folder, { identity: alice.me.identity, device: generateDevice() }, TASKS_APP);
@@ -130,7 +130,7 @@ describe("3-member simulation on storage-memory", () => {
     const bad = r.issues.map((i) => `${i.path}:${i.line}:${i.reason}`);
     expect(bad).toContain(`${bobLog}:1:invalid signature`);
     expect(bad.some((b) => b.startsWith(`${aliceLog}:1:`))).toBe(true);
-    expect(titles(A2)).toEqual(["Bread"]); // only Carol's lines (epoch 1, before removal) remain valid
+    expect(titles(A2)).toEqual(["Bread"]); // only Carol's lines (genesis epoch, before the removal cutoff) remain valid
     expect(cloud.rawFiles(A.folder.id).get(aliceLog)?.modifiedBy.accountId).toBe("acct-bob");
   });
 });

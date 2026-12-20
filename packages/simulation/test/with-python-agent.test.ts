@@ -1,123 +1,160 @@
 /**
- * 3-member simulation including the Python agent (spec § Tests): Alice and Bob in TypeScript on storage-memory,
- * the agent through `strandbox-tasks`. The folder is exchanged by export/import in LocalDirAdapter format, modifiedBy included.
+ * Simulations including the Python agent (`strandbox-tasks`): Alice, Bob and Dave in TypeScript on storage-memory,
+ * the agent on a local directory. The folder is exchanged by export/import in LocalDirAdapter format, modifiedBy included.
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ListEngine, StorageAccessError } from "@strandbox/core";
-import { canonicalize, generateDevice, utf8 } from "@strandbox/crypto";
+import { canonicalize, utf8 } from "@strandbox/crypto";
 import { canonicalState, createTask, setTaskField, TASKS_APP } from "@strandbox/tasks";
 import { describe, expect, it } from "vitest";
+import { forge } from "../src/forge.js";
 import { exportToDir, importFromDir } from "../src/fsbridge.js";
 import { actor, MemoryCloud } from "../src/helpers.js";
 
-const AGENT = join(import.meta.dirname, "..", "..", "..", "python");
+const PY = join(import.meta.dirname, "..", "..", "..", "python");
 const hasUv = spawnSync("uv", ["--version"]).status === 0;
 
 describe.skipIf(!hasUv)("simulation with the Python agent", () => {
-  it("invite, cross admission, concurrent writes, removal by the agent, tampering", async () => {
+  it("cross admission, concurrent writes, concurrent removals (TS + Python) converging, cutoff, truncation repaired by the agent", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "strandbox-agent-"));
-    const home = join(tmp, "agent-home");
-    const rec = join(tmp, "recovery.txt");
     const dir = join(tmp, "list");
-    const env = { ...process.env, STRANDBOX_HOME: home, STRANDBOX_RECOVERY_FILE: rec };
+    const env = { ...process.env, STRANDBOX_HOME: join(tmp, "agent-home"), STRANDBOX_RECOVERY_FILE: join(tmp, "recovery.txt") };
     const cli = (...args: string[]) =>
-      execFileSync("uv", ["run", "--project", AGENT, "--frozen", "--quiet", "strandbox-tasks", ...args], {
+      execFileSync("uv", ["run", "--project", PY, "--frozen", "--quiet", "strandbox-tasks", ...args], {
         env,
         encoding: "utf8",
         cwd: tmp,
       }).trim();
 
     const cloud = new MemoryCloud();
-    const alice = await actor(cloud, "alice");
-    const bob = await actor(cloud, "bob");
+    const [alice, bob, dave] = await Promise.all(["alice", "bob", "dave"].map((n) => actor(cloud, n)));
+    if (!alice || !bob || !dave) throw new Error("setup");
     const agentAcct = { accountId: "acct-agent", email: "agent@example.com" };
     cloud.addAccount(agentAcct);
-    const accounts = [alice, bob].map((a) => ({ accountId: a.adapter.acct.accountId, email: a.adapter.acct.email })).concat([agentAcct]);
+    const accounts = [alice, bob, dave].map((a) => a.adapter.acct).concat([agentAcct]);
 
-    cli("init", "--account-id", agentAcct.accountId, "--email", agentAcct.email, "--provider", "memory", "--recovery-out", rec);
-    const agentId = JSON.parse(cli("whoami")).member_id as string;
+    cli(
+      "init",
+      "--account-id",
+      agentAcct.accountId,
+      "--email",
+      agentAcct.email,
+      "--provider",
+      "memory",
+      "--recovery-out",
+      env.STRANDBOX_RECOVERY_FILE,
+    );
+    const who = JSON.parse(cli("whoami")) as { member_id: string; device_id: string };
+    const agentLog = `log/${who.device_id}.jsonl`;
+    const agentOwns = (path: string, exists: boolean) =>
+      path.includes(who.device_id) || path === `members/${who.member_id}.json` || (path.startsWith("keys/") && !exists);
 
     const A = await ListEngine.create(alice.adapter, alice.me, TASKS_APP, "Home");
-    let ampoule = "";
+    let bulb = "";
     await A.transact((d) => {
-      ampoule = createTask(d, { title: "Change the light bulb" });
+      bulb = createTask(d, { title: "Change the light bulb" });
     });
-    await A.invite("agent@example.com");
-    await A.invite("bob@example.com");
+    for (const email of ["agent@example.com", "bob@example.com", "dave@example.com"]) await A.invite(email);
     const toDir = () => exportToDir(cloud, A.folder.id, dir, accounts);
     const fromDir = () => importFromDir(cloud, A.folder.id, dir);
 
-    // the agent joins: it writes members/<agent>.json from its own account
+    // the agent joins and is admitted by Alice; Bob joins and is admitted by the agent (modifiedBy check in Python)
     toDir();
     expect(cli("join", dir)).toBe("pending admission");
     fromDir();
-    const pend = (await A.sync()).pending.find((p) => p.memberId === agentId);
-    expect(pend?.admissible).toBe(true);
-    expect(await A.admitPending()).toEqual([agentId]);
-
-    // Bob joins; the Python agent admits him (modifiedBy check on the Python side)
+    await A.sync();
+    expect(await A.admitPending()).toEqual([who.member_id]);
     const B = await ListEngine.open(bob.adapter, A.folder, bob.me, TASKS_APP);
     toDir();
     expect(cli("admit", dir)).toBe(bob.me.identity.memberId);
     fromDir();
     await B.sync();
-    expect(B.hasKey(1)).toBe(true);
+    expect(B.hasKey()).toBe(true);
+    const D = await ListEngine.open(dave.adapter, A.folder, dave.me, TASKS_APP);
+    await A.sync();
+    expect(await A.admitPending()).toEqual([dave.me.identity.memberId]);
 
-    // concurrent writes: Alice and Bob (TS) and the agent (Python) with no sync in between
-    await A.transact((d) => setTaskField(d, ampoule, "priority", 2));
-    await B.transact((d) => {
-      createTask(d, { title: "Buy bread" });
-    });
+    // concurrent writes: TS, TS and Python with no sync in between
+    await A.transact((d) => setTaskField(d, bulb, "priority", 2));
+    await B.transact((d) => void createTask(d, { title: "Buy bread" }));
     toDir();
     const agentTask = cli("add", dir, "Reminder: electricity bill", "--label", "admin", "--priority", "3");
-    cli("done", dir, ampoule);
+    cli("done", dir, bulb);
     fromDir();
-    await A.sync();
-    await B.sync();
+    for (const e of [A, B, D]) await e.sync();
     toDir();
-    const pyState = cli("state", dir);
-    expect(canonicalize(canonicalState(A.doc))).toBe(pyState);
-    expect(canonicalize(canonicalState(B.doc))).toBe(pyState);
-    const st = canonicalState(A.doc).tasks;
-    expect(st[ampoule]).toMatchObject({ done: true, priority: 2 });
-    expect(st[agentTask]).toMatchObject({ title: "Reminder: electricity bill", labels: ["admin"], priority: 3 });
+    expect(cli("state", dir)).toBe(canonicalize(A.state()));
+    expect(canonicalState(A.doc).tasks[bulb]).toMatchObject({ done: true, priority: 2 });
+    expect(canonicalState(B.doc).tasks[agentTask]).toMatchObject({ title: "Reminder: electricity bill", labels: ["admin"] });
 
-    // the agent removes Bob: new epoch, key wrapped for Alice and the agent only, "provider"-side unshare
-    expect(cli("remove", dir, bob.me.identity.memberId)).toBe("2");
-    fromDir();
-    await A.sync();
-    expect(A.epoch).toBe(2);
-    expect(A.hasKey(2)).toBe(true);
+    // --- concurrent removals: the agent (Python) removes Dave on its copy while Alice (TS) removes Bob
+    const eAgent = cli("remove", dir, dave.me.identity.memberId);
+    const eAlice = await A.remove(bob.me.identity.memberId);
+    importFromDir(cloud, A.folder.id, dir, { only: agentOwns, intersectAccess: true });
+    let ra = await A.sync();
+    expect(ra.heads).toEqual([eAgent, eAlice].sort());
+    expect(ra.epoch).toBeNull();
     await expect(B.sync()).rejects.toBeInstanceOf(StorageAccessError);
-    await A.transact((d) => {
-      createTask(d, { title: "After Bob's removal" });
-    });
+    await expect(D.sync()).rejects.toBeInstanceOf(StorageAccessError);
+    // both merge before either sees the other's merge
     toDir();
-    expect(JSON.parse(cli("list", dir, "--json"))).toHaveProperty([
-      Object.keys(canonicalState(A.doc).tasks).find((k) => canonicalState(A.doc).tasks[k]?.title === "After Bob's removal") as string,
-    ]);
-    expect(cli("state", dir)).toBe(canonicalize(canonicalState(A.doc)));
-
-    // tampering with a line written by the agent: rejected by a new device of Alice
-    const report = JSON.parse(cli("sync", dir));
-    expect(report.issues).toEqual([]);
-    const agentDevice = JSON.parse(cli("whoami")).device_id as string;
-    const logPath = join(dir, "log", `${agentDevice}.jsonl`);
-    const lines = readFileSync(logPath, "utf8").trimEnd().split("\n");
-    const o = JSON.parse(lines[0] as string);
-    o.epoch = 2;
-    lines[0] = canonicalize(o);
-    writeFileSync(logPath, utf8(`${lines.join("\n")}\n`));
+    let rp = JSON.parse(cli("sync", dir, "--maintain"));
+    await A.maintain();
+    importFromDir(cloud, A.folder.id, dir, { only: agentOwns, intersectAccess: true });
+    ra = await A.sync();
+    toDir();
+    rp = JSON.parse(cli("sync", dir));
+    expect(ra.epoch).not.toBeNull();
+    expect(rp.epoch).toBe(ra.epoch);
+    expect(rp.heads).toEqual([ra.epoch]);
+    expect(ra.active).toEqual([alice.me.identity.memberId, who.member_id].sort());
+    expect(rp.active).toEqual(ra.active);
+    expect([ra.issues, rp.issues]).toEqual([[], []]);
+    const kids = new Set(
+      [...cloud.rawFiles(A.folder.id).keys()].filter((f) => f.startsWith(`keys/${ra.epoch}/`)).map((f) => f.split("/")[2]),
+    );
+    expect(kids.size).toBe(2); // one candidate key from each language
+    await A.transact((d) => void createTask(d, { title: "After the merge" }));
+    toDir();
+    cli("add", dir, "Agent after the merge");
     fromDir();
-    const A2 = await ListEngine.open(alice.adapter, A.folder, { identity: alice.me.identity, device: generateDevice() }, TASKS_APP);
-    const r = await A2.sync();
-    expect(r.issues.map((i) => [i.path, i.line, i.reason])).toContainEqual([`log/${agentDevice}.jsonl`, 1, "invalid signature"]);
-    expect(Object.keys(canonicalState(A2.doc).tasks)).not.toContain(agentTask);
-    // and the agent itself reports the same issue
-    const pyReport = JSON.parse(cli("sync", dir));
-    expect(pyReport.issues).toContainEqual({ path: `log/${agentDevice}.jsonl`, line: 1, reason: "invalid signature" });
-  }, 120_000);
+    await A.sync();
+    expect(cli("state", dir)).toBe(canonicalize(A.state()));
+    for (const path of [agentLog, `log/${alice.me.device.deviceId}.jsonl`]) {
+      const last = JSON.parse(new TextDecoder().decode(cloud.rawFiles(A.folder.id).get(path)?.data).trimEnd().split("\n").at(-1) as string);
+      expect(last).toMatchObject({ epoch: ra.epoch, kid: [...kids].sort()[0] });
+    }
+
+    // --- a removed member's line beyond the cutoff is rejected by both, with the same issue
+    await (await forge(cloud, A.folder.id, bob, A.listId)).op(eAgent, "from bob, after his removal");
+    ra = await A.sync();
+    toDir();
+    rp = JSON.parse(cli("sync", dir));
+    expect(ra.issues).toHaveLength(1);
+    expect(ra.issues[0]).toMatchObject({ path: `log/${bob.me.device.deviceId}.jsonl`, reason: "beyond removal cutoff" });
+    expect(rp.issues).toEqual(ra.issues);
+    expect(cli("state", dir)).toBe(canonicalize(A.state()));
+
+    // --- truncation: the agent detects Alice's truncated log, and repairs its own from its local copy
+    const aliceFile = join(dir, "log", `${alice.me.device.deviceId}.jsonl`);
+    const full = readFileSync(aliceFile, "utf8");
+    writeFileSync(aliceFile, utf8(`${full.trimEnd().split("\n").slice(0, -1).join("\n")}\n`));
+    const agentFile = join(dir, "log", `${who.device_id}.jsonl`);
+    const agentFull = readFileSync(agentFile, "utf8");
+    writeFileSync(agentFile, utf8(`${agentFull.trimEnd().split("\n").slice(0, -2).join("\n")}\n`));
+    rp = JSON.parse(cli("sync", dir));
+    expect(rp.issues).toContainEqual({ path: `log/${alice.me.device.deviceId}.jsonl`, reason: "file truncated" });
+    expect(rp.repaired).toEqual([agentLog]);
+    expect(readFileSync(agentFile, "utf8")).toBe(agentFull);
+    expect(cli("state", dir)).toBe(canonicalize(A.state())); // still serves the lines it has
+    // Alice sees her own file truncated in the folder and repairs it
+    fromDir();
+    expect((await A.sync()).repaired).toEqual([`log/${alice.me.device.deviceId}.jsonl`]);
+    toDir();
+    rp = JSON.parse(cli("sync", dir));
+    expect(rp.issues.filter((i: { reason: string }) => i.reason !== "beyond removal cutoff")).toEqual([]);
+  }, 180_000);
 });

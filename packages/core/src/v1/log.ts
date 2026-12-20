@@ -15,7 +15,7 @@ import {
   verifyObject,
   XNONCE_LEN,
 } from "@strandbox/crypto";
-import { hasExactKeys, hashLine, isB64, isHex64, isInt, type LineIssue, parseCanonical, splitLines } from "./jsonl.js";
+import { hasExactKeys, hashLine, isB64, isHex64, isInt, type LineIssue, parseCanonical, splitLines } from "../jsonl.js";
 
 export const FORMAT_VERSION = 1;
 
