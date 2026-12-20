@@ -4,9 +4,10 @@
  * a serial queue, and Drive's change feed is polled while the page is visible.
  */
 import { type AccountRef, type FolderRef, ListEngine, type Me, type SyncReport, UnsupportedAppError } from "@strandbox/core";
-import { DriveOfflineError, type GDriveAdapter } from "@strandbox/storage-gdrive";
+import type { GDriveAdapter } from "@strandbox/storage-gdrive";
 import { TASKS_APP } from "@strandbox/tasks";
 import type * as Y from "yjs";
+import { isNetworkError } from "./errors.js";
 import { kv } from "./idb.js";
 import type { SealedStore, Vault } from "./sealed.js";
 
@@ -44,7 +45,6 @@ async function importLegacyStore(folderId: string, to: SealedStore): Promise<voi
 
 export const POLL_MS = 5000;
 const listPrefix = (folderId: string) => `list/${folderId}/`;
-const isNetworkError = (e: unknown) => e instanceof DriveOfflineError || e instanceof TypeError;
 
 export interface SessionEnv {
   /** A valid Google token is available (never ask for one without a user gesture: it may open a popup). */
