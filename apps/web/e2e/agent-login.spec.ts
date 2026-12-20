@@ -42,8 +42,17 @@ test("agent sign-in, own account: drive.file only, then the Picker grants the ch
   await expect(page.locator("#folder-list li")).toHaveText(["folderAAAAAAAAAA", "folderBBBBBBBBBB"]);
   await expect(page.getByLabel(/Refresh token/)).toHaveValue("refresh-for-popup-code");
   const seen = await page.evaluate(() => {
-    const w = window as unknown as { __gisScope: string; __picker: { features: string[]; appId: string | null } };
-    return { scope: w.__gisScope, picker: w.__picker };
+    const w = window as unknown as {
+      __gisScope: string;
+      __gisIncludeGranted: boolean | undefined;
+      __picker: { features: string[]; appId: string | null };
+    };
+    return { scope: w.__gisScope, includeGranted: w.__gisIncludeGranted, picker: w.__picker };
   });
-  expect(seen).toEqual({ scope: "https://www.googleapis.com/auth/drive.file", picker: { features: ["multi"], appId: "123", fileIds: [] } });
+  // a full-Drive grant given earlier to the web app must not come back in the agent's limited token
+  expect(seen).toEqual({
+    scope: "https://www.googleapis.com/auth/drive.file",
+    includeGranted: false,
+    picker: { features: ["multi"], appId: "123", fileIds: [] },
+  });
 });

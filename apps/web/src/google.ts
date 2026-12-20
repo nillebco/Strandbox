@@ -60,6 +60,8 @@ interface GoogleNs {
         state?: string;
         login_hint?: string;
         select_account?: boolean;
+        /** Default true: Google adds back every scope granted earlier (https://developers.google.com/identity/oauth2/web/reference/js-reference#CodeClientConfig). */
+        include_granted_scopes?: boolean;
       }): CodeClient;
       revoke(token: string, done: () => void): void;
     };
@@ -298,6 +300,7 @@ export class GoogleAuth {
           .initCodeClient({
             client_id: this.cfg.clientId,
             scope: this.cfg.scopes.join(" "),
+            include_granted_scopes: false,
             ux_mode: "popup",
             callback: resolve,
             error_callback: (e) => reject(Object.assign(new Error(e.message ?? "Google sign-in was cancelled."), { gisType: e.type })),
@@ -325,6 +328,7 @@ export class GoogleAuth {
       .initCodeClient({
         client_id: this.cfg.clientId,
         scope: this.cfg.scopes.join(" "),
+        include_granted_scopes: false,
         ux_mode: "redirect",
         redirect_uri: this.origin + REDIRECT_PATH,
         state,
