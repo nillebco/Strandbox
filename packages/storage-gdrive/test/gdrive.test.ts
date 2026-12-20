@@ -1,4 +1,4 @@
-import { CREATE_ONLY, ListEngine, StorageConflictError, StorageExistsError, StorageNotFoundError } from "@strandbox/core";
+import { CREATE_ONLY, ListEngine, MemoryStore, StorageConflictError, StorageExistsError, StorageNotFoundError } from "@strandbox/core";
 import { fingerprint, generateDevice, generateIdentity, utf8 } from "@strandbox/crypto";
 import { createTask, listTasks, setDone, TASKS_APP } from "@strandbox/tasks";
 import { describe, expect, it } from "vitest";
@@ -392,6 +392,34 @@ describe("request budget (each Drive call costs a round trip in the browser)", (
       created: true,
       written: true,
       reopened: true,
+    });
+  });
+
+  it("offline-first: the list opens from the local store with no call, writes cost nothing until the flush", async () => {
+    const d = new FakeDrive();
+    const alice = d.addAccount("alice@example.com");
+    const me = { identity: await generateIdentity(), device: generateDevice() };
+    const opts = { store: new MemoryStore(), deferWrites: true };
+    const c0 = d.calls.length;
+    const L = await ListEngine.create(adapterFor(d, alice), me, TASKS_APP, "L", opts);
+    const created = d.calls.length - c0;
+    const c1 = d.calls.length;
+    await L.transact((doc) => {
+      createTask(doc, { title: "Milk" });
+    });
+    expect(d.calls.length).toBe(c1);
+    expect(await L.flush()).toBe(2); // the settings line written at creation, and the task
+    const flushed = d.calls.length - c1;
+    const c2 = d.calls.length;
+    const O = await ListEngine.openLocal(adapterFor(d, alice), L.folder, me, TASKS_APP, opts);
+    expect(d.calls.length).toBe(c2);
+    expect(O && listTasks(O.doc).map((t) => t.title)).toEqual(["Milk"]);
+    await O?.sync();
+    const synced = d.calls.length - c2;
+    expect({ created, flushed, synced }).toEqual({
+      created: Math.min(created, 18),
+      flushed: Math.min(flushed, 3),
+      synced: Math.min(synced, 6),
     });
   });
 });
