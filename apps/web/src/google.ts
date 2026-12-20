@@ -154,6 +154,12 @@ export class GoogleAuth {
 }
 
 /** Google Picker restricted to folders; resolves to the picked folder id, or null if cancelled. */
+/**
+ * Prefilled search, so list folders ("Strandbox – <name>", older "Strandbox list") come first; the user can clear it.
+ * https://developers.google.com/workspace/drive/picker/reference/picker.view.setquery
+ */
+const PICKER_QUERY = "Strandbox";
+
 export async function pickFolder(cfg: AppConfig, token: string): Promise<string | null> {
   await loadScript("https://apis.google.com/js/api.js");
   await new Promise<void>((resolve, reject) =>
@@ -165,12 +171,14 @@ export async function pickFolder(cfg: AppConfig, token: string): Promise<string 
     const mine = new p.DocsView(p.ViewId.FOLDERS)
       .setIncludeFolders(true)
       .setSelectFolderEnabled(true)
-      .setMimeTypes("application/vnd.google-apps.folder");
+      .setMimeTypes("application/vnd.google-apps.folder")
+      .setQuery(PICKER_QUERY);
     const shared = new p.DocsView(p.ViewId.FOLDERS)
       .setIncludeFolders(true)
       .setSelectFolderEnabled(true)
       .setOwnedByMe(false)
-      .setMimeTypes("application/vnd.google-apps.folder");
+      .setMimeTypes("application/vnd.google-apps.folder")
+      .setQuery(PICKER_QUERY);
     let b = new p.PickerBuilder()
       .setTitle("Choose a Strandbox list folder")
       .addView(shared)
