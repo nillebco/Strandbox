@@ -1,13 +1,29 @@
-// Cloudflare Worker with static assets only (no Worker script): serves apps/web/dist on strandbox.app.
-// https://developers.cloudflare.com/workers/static-assets/ — `_headers` in the assets directory is applied to asset
-// responses (https://developers.cloudflare.com/workers/static-assets/headers/). The custom domain is attached in the
-// dashboard. Build first: pnpm install --frozen-lockfile && pnpm --filter @strandbox/web build; deploy: npx wrangler deploy
+// Cloudflare Worker for strandbox.app: static assets (apps/web/dist) plus a small script for /api/* only
+// (docs/proposals/0005-persistent-session.md: stateless Google OAuth token exchange and refresh).
+// Static assets: https://developers.cloudflare.com/workers/static-assets/ — `_headers` in the assets directory is applied
+// to asset responses, not to the script's (https://developers.cloudflare.com/workers/static-assets/headers/).
+// Script + assets, `run_worker_first`: https://developers.cloudflare.com/workers/static-assets/routing/worker-script/,
+// https://developers.cloudflare.com/workers/static-assets/binding/#run_worker_first — only paths matching /api/* run the
+// script; every other path (SPA fallback included) is served by the asset layer as before.
+// Secret: GOOGLE_CLIENT_SECRET (dashboard → the Worker → Settings → Variables and Secrets → Add, type Secret; or
+// `npx wrangler secret put GOOGLE_CLIENT_SECRET`). Local `wrangler dev`: put it, and ALLOWED_ORIGINS with the localhost
+// origins, in a `.dev.vars` file next to this one (never committed).
+// The custom domain is attached in the dashboard. Build first: pnpm install --frozen-lockfile && pnpm --filter @strandbox/web build;
+// deploy: npx wrangler deploy
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "strandbox",
   "compatibility_date": "2026-11-01",
+  "main": "./apps/worker/src/index.ts",
   "assets": {
     "directory": "./apps/web/dist",
-    "not_found_handling": "single-page-application"
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "vars": {
+    // public values; the client id is the same as VITE_GOOGLE_CLIENT_ID
+    "GOOGLE_CLIENT_ID": "83519627408-s5mdr4n1s5itd0efc3uc1j3lt9bqgmqd.apps.googleusercontent.com",
+    "ALLOWED_ORIGINS": "https://strandbox.app"
   }
 }
