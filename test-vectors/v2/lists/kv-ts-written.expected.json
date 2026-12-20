@@ -1,0 +1,27 @@
+{
+ "epoch": "e_oq73h4wjww4gnmkztkaqan7hmklmjttc",
+ "heads": [
+  "e_oq73h4wjww4gnmkztkaqan7hmklmjttc"
+ ],
+ "active": [
+  "2j2s3ihho5sbkcnp76tjc5mr",
+  "zymd3ti3at4aqvetyupcxcnc"
+ ],
+ "issues": [],
+ "state": {
+  "settings": {
+   "name": "Notebook",
+   "ntfy_server": "https://ntfy.sh",
+   "ntfy_topic": "wc6gl5ifr4aupwsz34ahustvwu",
+   "epoch": "e_oq73h4wjww4gnmkztkaqan7hmklmjttc"
+  },
+  "entries": {
+   "wifi": "guests ☕",
+   "gate-code": "ask ☎"
+  },
+  "journal": [
+   "created by alice (TS)",
+   "bob was here"
+  ]
+ }
+}

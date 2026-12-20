@@ -1,0 +1,78 @@
+{
+ "epoch": "e_y6bpzjf26gsnl6zqjaktldinrlypigdu",
+ "heads": [
+  "e_y6bpzjf26gsnl6zqjaktldinrlypigdu"
+ ],
+ "active": [
+  "rl56ura4kruqamjidndsyygv",
+  "s44hphcebadcss5tngqpiuan"
+ ],
+ "issues": [
+  {
+   "path": "log/d_m3vcry3dslenh5gs.jsonl",
+   "line": 9,
+   "reason": "stale epoch"
+  },
+  {
+   "path": "log/d_o22r3zm5mrlscazu.jsonl",
+   "line": 3,
+   "reason": "beyond removal cutoff"
+  }
+ ],
+ "state": {
+  "settings": {
+   "name": "Groceries ☕",
+   "ntfy_server": "https://ntfy.sh",
+   "ntfy_topic": "mletahkguufhc6vq5hb732t2ka",
+   "epoch": "e_y6bpzjf26gsnl6zqjaktldinrlypigdu"
+  },
+  "tasks": {
+   "01KCV0000000000000000MILK0": {
+    "title": "Milk",
+    "done": true,
+    "due": null,
+    "priority": 0,
+    "order": "01KCV0000000000000000MILK0",
+    "parent": null,
+    "deleted": false,
+    "notes": "semi-skimmed",
+    "labels": [
+     "groceries"
+    ]
+   },
+   "01KCV0000000000000000COFFE": {
+    "title": "Coffee",
+    "done": false,
+    "due": null,
+    "priority": 0,
+    "order": "01KCV0000000000000000COFFE",
+    "parent": null,
+    "deleted": false,
+    "notes": "",
+    "labels": []
+   },
+   "01KCV000000000000000BREAD0": {
+    "title": "Bread 🥖",
+    "done": false,
+    "due": "2026-12-24",
+    "priority": 2,
+    "order": "01KCV000000000000000BREAD0",
+    "parent": null,
+    "deleted": true,
+    "notes": "",
+    "labels": []
+   },
+   "01KCV0000000000000000AFTER": {
+    "title": "After the merge",
+    "done": false,
+    "due": null,
+    "priority": 0,
+    "order": "01KCV0000000000000000AFTER",
+    "parent": "01KCV0000000000000000MILK0",
+    "deleted": false,
+    "notes": "",
+    "labels": []
+   }
+  }
+ }
+}

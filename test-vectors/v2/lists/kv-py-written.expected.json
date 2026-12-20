@@ -1,0 +1,27 @@
+{
+ "epoch": "e_s3cs53q4ms656k52hkmdpiabaal33kgt",
+ "heads": [
+  "e_s3cs53q4ms656k52hkmdpiabaal33kgt"
+ ],
+ "active": [
+  "cdc7fsvopyv7vnpi3twl7ihw",
+  "tlxde5p6vr2iqruh6qhwy245"
+ ],
+ "issues": [],
+ "state": {
+  "settings": {
+   "name": "kv-py-written",
+   "ntfy_topic": "o4dynh5mwwr3pay7mnd37cio6e",
+   "ntfy_server": "https://ntfy.sh",
+   "epoch": "e_s3cs53q4ms656k52hkmdpiabaal33kgt"
+  },
+  "entries": {
+   "gate-code": "ask ☎",
+   "wifi": "guests ☕"
+  },
+  "journal": [
+   "created by alice (Python)",
+   "bob was here"
+  ]
+ }
+}

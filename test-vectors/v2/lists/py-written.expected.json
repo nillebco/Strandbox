@@ -1,0 +1,81 @@
+{
+ "epoch": "e_ztdt4ev7jb5ud6radr2q6vn7i2yaoymm",
+ "heads": [
+  "e_ztdt4ev7jb5ud6radr2q6vn7i2yaoymm"
+ ],
+ "active": [
+  "344yjkhlk46nynpfr36p3p6c",
+  "dkdihvbvnjl2pu5ebukxtvri"
+ ],
+ "issues": [
+  {
+   "path": "log/d_sed36vs7pj5cdqjm.jsonl",
+   "line": 3,
+   "reason": "beyond removal cutoff"
+  },
+  {
+   "path": "log/d_zwcjnko3t2vpcbv5.jsonl",
+   "line": 9,
+   "reason": "stale epoch"
+  }
+ ],
+ "state": {
+  "settings": {
+   "epoch": "e_ztdt4ev7jb5ud6radr2q6vn7i2yaoymm",
+   "ntfy_topic": "qlia7bzxl257tmilkzwlqynlby",
+   "ntfy_server": "https://ntfy.sh",
+   "name": "py-written"
+  },
+  "tasks": {
+   "T-LEAK": {
+    "title": "Fix the leak",
+    "due": null,
+    "done": false,
+    "parent": null,
+    "priority": 3,
+    "notes": "",
+    "order": "T-LEAK",
+    "labels": [
+     "roof"
+    ],
+    "deleted": false
+   },
+   "T-BULB": {
+    "deleted": true,
+    "notes": "",
+    "priority": 0,
+    "order": "T-BULB",
+    "title": "Buy light bulbs 💡",
+    "parent": null,
+    "labels": [
+     "groceries",
+     "home"
+    ],
+    "done": false,
+    "due": null
+   },
+   "T-AFTER": {
+    "due": null,
+    "deleted": false,
+    "notes": "",
+    "labels": [],
+    "parent": "T-LEAK",
+    "done": false,
+    "priority": 0,
+    "order": "T-AFTER",
+    "title": "After the merge (Python)"
+   },
+   "T-MOW": {
+    "due": "2027-04-01",
+    "parent": null,
+    "done": true,
+    "notes": "",
+    "title": "Mow the lawn",
+    "deleted": false,
+    "labels": [],
+    "order": "T-MOW",
+    "priority": 0
+   }
+  }
+ }
+}

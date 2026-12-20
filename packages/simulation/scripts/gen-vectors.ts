@@ -1,291 +1,293 @@
 /**
- * Generates the frozen test vectors written by TypeScript:
- *   test-vectors/primitives.json, test-vectors/lists/ts-written/, test-vectors/lists/tampered/
+ * Generates the frozen format v2 test vectors written by TypeScript:
+ *   test-vectors/v2/primitives.json, test-vectors/v2/lists/{ts-written,tampered,kv-ts-written}/
  * Usage: pnpm --filter @strandbox/simulation gen:vectors   (re-run only when the format changes)
+ * The v1 vectors (test-vectors/v1/) are frozen and never regenerated.
  */
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { buildLogLine, buildManifest, buildMemberDoc, buildMembershipEntry, genesisPrev, hashLine, ListEngine } from "@strandbox/core";
 import {
-  aeadSeal,
+  type AppSpec,
+  buildCheckpointLine,
+  buildManifest,
+  buildMembershipEntry,
+  buildOpLine,
+  genesisPrev,
+  hashLine,
+  ListEngine,
+  type MembershipOp,
+} from "@strandbox/core";
+import {
   b64,
-  bundleOf,
   canonicalize,
   deviceFromSeed,
-  fingerprint,
-  fromHex,
   generateDevice,
   generateIdentity,
+  genesisEpochId,
+  h2,
   hex,
   identityFromSecrets,
-  kekFromPrf,
-  kekFromRecovery,
-  memberIdFromPub,
-  PRF_SALT,
-  recoveryKeyToPhrase,
-  sealIdentity,
-  signObject,
-  ulid,
+  keyId,
+  mergeEpochId,
+  removeEpochId,
   utf8,
+  wrapEpochKey,
 } from "@strandbox/crypto";
 import { MemoryCloud } from "@strandbox/storage-memory";
-import { canonicalState, createTask, deleteTask, setDone, setTaskField, TASKS_APP } from "@strandbox/tasks";
+import { createTask, deleteTask, setDone, TASKS_APP } from "@strandbox/tasks";
 import * as age from "age-encryption";
+import { forge } from "../src/forge.js";
 import { exportToDir, readDirSnapshot } from "../src/fsbridge.js";
+import type { Actor } from "../src/helpers.js";
 import { KV_APP, kvAppend, kvPut, kvRemove } from "../src/kv.js";
 
-const ROOT = join(import.meta.dirname, "..", "..", "..", "test-vectors");
+const ROOT = join(import.meta.dirname, "..", "..", "..", "test-vectors", "v2");
 const seed = (n: number) => new Uint8Array(32).fill(n);
 const json = (o: unknown) => `${JSON.stringify(o, null, 1)}\n`;
+const TS = "2026-12-20T10:00:00Z";
 
 async function primitives() {
   const ageIdentity = await age.generateX25519Identity();
-  const ageRecipient = await age.identityToRecipient(ageIdentity);
   const ed = seed(0x11);
   const id = await identityFromSecrets(ageIdentity, ed);
   const dev = deviceFromSeed(seed(0x22));
   const listId = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
   const key = seed(0x33);
+  const genesis = genesisEpochId(listId);
 
-  const jcsInputs: unknown[] = [
-    { b: 2, a: 1, c: { z: [3, 2, 1], y: null } },
-    { é: "accented", z: "last", A: "uppercase", "😀": "emoji", "\u20ac": "euro", "\r": "cr" },
-    { s: 'guillemet " antislash \\ tab \t nl \n ctrl \u0001 unicode ☕', n: -9007199254740991, t: true, f: false },
-    [],
-    {},
+  const op = {
+    list_id: listId,
+    device_seed_hex: hex(dev.seed),
+    epoch: genesis,
+    seq: 1,
+    prev: genesisPrev("log", listId, dev.deviceId),
+    ts: TS,
+    key_hex: hex(key),
+    nonce_hex: hex(new Uint8Array(24).fill(0x40)),
+    payload_b64: b64(utf8("payload-1")),
+  };
+  const opRaw = buildOpLine({
+    listId,
+    device: dev,
+    epoch: genesis,
+    seq: 1,
+    prev: op.prev,
+    ts: TS,
+    key,
+    payload: utf8("payload-1"),
+    nonce: new Uint8Array(24).fill(0x40),
+  });
+  const heads = {
+    log: { [dev.deviceId]: [1, hashLine(opRaw)] as [number, string] },
+    membership: { d_aaaaaaaaaaaaaaaa: [3, "ab".repeat(32)] as [number, string] },
+  };
+  const cpRaw = buildCheckpointLine({ device: dev, seq: 2, prev: hashLine(opRaw), ts: TS, heads });
+
+  const entries: { op: MembershipOp; epoch: string }[] = [
+    { epoch: genesis, op: { op: "invite", provider: "memory", email: "bob@example.com" } },
+    { epoch: genesis, op: { op: "admit", member: "bbbbbbbbbbbbbbbbbbbbbbbb" } },
+    {
+      epoch: genesis,
+      op: {
+        op: "remove",
+        member: "bbbbbbbbbbbbbbbbbbbbbbbb",
+        seen: { d_bbbbbbbbbbbbbbbb: [2, "cd".repeat(32)] },
+        cutoff: { d_bbbbbbbbbbbbbbbb: [7, "ef".repeat(32)] },
+      },
+    },
   ];
-
-  const logLines: unknown[] = [];
-  let prev = genesisPrev("log", listId, dev.deviceId);
-  for (const [i, payload] of [utf8("payload-1"), new Uint8Array([0, 1, 2, 255])].entries()) {
-    const nonce = new Uint8Array(24).fill(0x40 + i);
-    const inp = {
-      list_id: listId,
-      device_seed_hex: hex(dev.seed),
-      epoch: 1,
-      seq: i + 1,
-      prev,
-      ts: "2026-12-19T10:00:00Z",
-      key_hex: hex(key),
-      nonce_hex: hex(nonce),
-      payload_b64: b64(payload),
-    };
-    const { raw } = buildLogLine({ listId, device: dev, epoch: 1, seq: i + 1, prev, ts: inp.ts, key, payload, nonce });
-    logLines.push({ ...inp, raw });
+  const membership: unknown[] = [];
+  let prev = genesisPrev("membership", listId, dev.deviceId);
+  let removeEpoch = "";
+  for (const [i, e] of entries.entries()) {
+    const raw = canonicalize(buildMembershipEntry(id, { seq: i + 1, prev, ts: TS, epoch: e.epoch }, e.op));
+    membership.push({ seq: i + 1, prev, ts: TS, epoch: e.epoch, op: e.op, raw });
     prev = hashLine(raw);
+    if (e.op.op === "remove") removeEpoch = removeEpochId(listId, genesis, prev);
   }
-
-  const memberships = [
-    { op: "invite" as const, provider: "memory", email: "bob@example.com" },
-    { op: "admit" as const, member: "bbbbbbbbbbbbbbbbbbbbbbbb" },
-    { op: "remove" as const, member: "bbbbbbbbbbbbbbbbbbbbbbbb", new_epoch: 2 },
-  ];
-  let mprev = genesisPrev("membership", listId, dev.deviceId);
-  const membershipVectors: unknown[] = [];
-  for (const [i, op] of memberships.entries()) {
-    const p = { seq: i + 1, prev: mprev, ts: "2026-12-19T10:00:00Z", epoch: 1 };
-    const e = buildMembershipEntry(id, p, op);
-    const raw = canonicalize(e);
-    membershipVectors.push({ ed_seed_hex: hex(ed), age_identity: ageIdentity, device_id: dev.deviceId, list_id: listId, ...p, op, raw });
-    mprev = hashLine(raw);
-  }
-
-  const accounts = [{ provider: "memory", account_id: "acct-alice", email: "Alice@Example.com" }];
-  const devices = [{ device_id: dev.deviceId, ed25519_pub: b64(dev.pub), added: "2026-12-19T10:00:00Z" }];
-  const memberDoc = buildMemberDoc(id, accounts, devices);
-
-  const rk = seed(0x55);
-  const prfCred = { credentialId: "Y3JlZC0x", prfOutput: seed(0x66) };
-  const idFile = sealIdentity(
-    bundleOf(id, [{ provider: "memory", account_id: "acct-alice", folder: "mem:1", list_id: listId }]),
-    [prfCred],
-    rk,
+  const sibling = removeEpochId(listId, genesis, "12".repeat(32));
+  const parents = [removeEpoch, sibling].sort();
+  const mergeRaw = canonicalize(
+    buildMembershipEntry(id, { seq: 4, prev, ts: TS, epoch: mergeEpochId(listId, parents) }, { op: "merge", parents }),
   );
+  membership.push({ seq: 4, prev, ts: TS, epoch: mergeEpochId(listId, parents), op: { op: "merge", parents }, raw: mergeRaw });
 
-  const e = new age.Encrypter();
-  e.addRecipient(ageRecipient);
-  const agePlain = utf8("dummy list key — TS → Python vector");
-  const ageCt = await e.encrypt(agePlain);
+  const nameNonce = new Uint8Array(24).fill(0x50);
+  const manifest = buildManifest(id, listId, TS, "Groceries ☕", key, { id: "tasks", schema: 1 }, nameNonce);
+  const wrapped = await wrapEpochKey(id, { memberId: id.memberId, ageRecipient: id.ageRecipient }, listId, genesis, key);
 
   return {
-    version: 1,
+    version: 2,
     note: "Vectors generated by packages/simulation/scripts/gen-vectors.ts — TEST keys only, never reuse.",
-    jcs: jcsInputs.map((input) => ({ input, output: canonicalize(input) })),
-    prf_salt_hex: hex(PRF_SALT),
-    kek_from_prf: [1, 2, 0xff].map((n) => ({ prf_hex: hex(seed(n)), kek_hex: hex(kekFromPrf(seed(n))) })),
-    kek_from_recovery: [1, 0x55].map((n) => ({ recovery_hex: hex(seed(n)), kek_hex: hex(kekFromRecovery(seed(n))) })),
-    recovery_phrase: [0, 0x55, 0xff].map((n) => ({ entropy_hex: hex(seed(n)), phrase: recoveryKeyToPhrase(seed(n)) })),
-    ids: [0x11, 0x22, 0x01].map((n) => {
-      const d = deviceFromSeed(seed(n));
-      return { seed_hex: hex(seed(n)), ed25519_pub_b64: b64(d.pub), member_id: memberIdFromPub(d.pub), device_id: d.deviceId };
-    }),
-    ulid: [
-      { now_ms: 0, rnd_hex: "00000000000000000000", ulid: ulid(0, new Uint8Array(10)) },
-      { now_ms: 1766138531000, rnd_hex: "0123456789abcdef0123", ulid: ulid(1766138531000, fromHex("0123456789abcdef0123")) },
-      { now_ms: 281474976710655, rnd_hex: "ffffffffffffffffffff", ulid: ulid(281474976710655, fromHex("ffffffffffffffffffff")) },
-    ],
-    aead: [
-      {
-        key_hex: hex(key),
-        nonce_hex: hex(new Uint8Array(24).fill(7)),
-        aad_utf8: "strandbox/v1/test",
-        pt_utf8: "Hello ☕",
-        ct_b64: b64(aeadSeal(key, new Uint8Array(24).fill(7), utf8("Hello ☕"), utf8("strandbox/v1/test"))),
-      },
-    ],
-    signature: [
-      { kind: "member", seed_hex: hex(ed), object: { v: 1, x: "é", n: 3 }, sig: signObject("member", { v: 1, x: "é", n: 3 }, ed).sig },
-    ],
-    fingerprint: [{ ed25519_pub_b64: b64(id.edPub), age_recipient: ageRecipient, words: fingerprint(id.edPub, ageRecipient) }],
+    identity: {
+      ed_seed_hex: hex(ed),
+      age_identity: ageIdentity,
+      member_id: id.memberId,
+      device_seed_hex: hex(dev.seed),
+      device_id: dev.deviceId,
+    },
+    list_id: listId,
+    h2: [{ tag: "epoch", obj: { kind: "genesis", list_id: listId }, hex: hex(h2("epoch", { kind: "genesis", list_id: listId })) }],
+    key_id: [{ key_hex: hex(key), key_id: keyId(key) }],
+    epoch_ids: {
+      genesis,
+      remove: { parent: genesis, entry: "12".repeat(32), id: sibling },
+      merge: { parents, id: mergeEpochId(listId, parents) },
+    },
     genesis_prev: {
-      list_id: listId,
       device_id: dev.deviceId,
       log: genesisPrev("log", listId, dev.deviceId),
       membership: genesisPrev("membership", listId, dev.deviceId),
     },
-    log_line: logLines,
-    membership_entry: membershipVectors,
-    manifest: (() => {
-      const m = buildManifest(id, listId, "2026-12-19T10:00:00Z", "Groceries ☕", key, { id: "tasks", schema: 1 });
-      // the name nonce is random: Python re-verifies the signature and decrypts the name
-      return { ed25519_pub_b64: b64(id.edPub), key_hex: hex(key), name: "Groceries ☕", raw: canonicalize(m) };
-    })(),
-    member_doc: {
-      ed_seed_hex: hex(ed),
-      age_identity: ageIdentity,
-      accounts,
-      devices,
-      member_id: id.memberId,
-      raw: canonicalize(memberDoc),
+    op_line: { ...op, raw: opRaw },
+    checkpoint_line: { seq: 2, prev: hashLine(opRaw), ts: TS, heads, raw: cpRaw },
+    membership_entry: membership,
+    remove_epoch: removeEpoch,
+    manifest: {
+      created: TS,
+      name: "Groceries ☕",
+      key_hex: hex(key),
+      nonce_hex: hex(nameNonce),
+      app: { id: "tasks", schema: 1 },
+      raw: canonicalize(manifest),
     },
-    identity_enc: {
-      file: idFile,
-      recovery_hex: hex(rk),
-      prf: { credential_id: prfCred.credentialId, prf_hex: hex(prfCred.prfOutput) },
-      member_id: id.memberId,
-      age_identity: ageIdentity,
-    },
-    age_ts_to_py: { identity: ageIdentity, recipient: ageRecipient, ciphertext_b64: b64(ageCt), plaintext_b64: b64(agePlain) },
+    key_envelope: { epoch: genesis, kid: keyId(key), key_hex: hex(key), age_b64: b64(wrapped) },
   };
 }
 
-let clock = Date.parse("2026-12-19T09:00:00Z");
+let clock = Date.parse("2026-12-20T09:00:00Z");
 const now = () => {
   clock += 1000;
   return new Date(clock).toISOString().replace(/\.\d{3}Z$/, "Z");
 };
 
-async function tsWrittenList() {
-  const cloud = new MemoryCloud();
-  const names = ["alice", "bob", "carol"] as const;
-  const people = await Promise.all(
-    names.map(async (n) => {
-      const identity = await generateIdentity();
-      const device = generateDevice();
-      const acct = { accountId: `acct-${n}`, email: `${n}@example.com` };
-      return { n, acct, adapter: cloud.addAccount(acct), me: { identity, device } };
+async function people(cloud: MemoryCloud, names: string[]): Promise<Actor[]> {
+  return Promise.all(
+    names.map(async (name) => {
+      const acct = { accountId: `acct-${name}`, email: `${name}@example.com` };
+      return { name, adapter: cloud.addAccount(acct), me: { identity: await generateIdentity(), device: generateDevice() } };
     }),
   );
-  const [alice, bob, carol] = people as [(typeof people)[0], (typeof people)[0], (typeof people)[0]];
-  const A = await ListEngine.create(alice.adapter, alice.me, TASKS_APP, "Groceries ☕", { now });
-  let milk = "";
-  let bread = "";
-  await A.transact((d) => {
-    milk = createTask(d, { title: "Milk", labels: ["groceries"], notes: "semi-skimmed" }, "01KCV0000000000000000MILK0");
-  });
-  await A.transact((d) => {
-    bread = createTask(d, { title: "Bread 🥖", priority: 2, due: "2026-12-24" }, "01KCV000000000000000BREAD0");
-  });
-  await A.invite("bob@example.com");
-  await A.invite("carol@example.com");
-  const B = await ListEngine.open(bob.adapter, A.folder, bob.me, TASKS_APP, { now });
-  await A.sync();
-  await A.admitPending();
-  const C = await ListEngine.open(carol.adapter, A.folder, carol.me, TASKS_APP, { now });
-  await B.sync();
-  await B.admitPending();
-  await C.sync();
-  await C.transact((d) => {
-    createTask(d, { title: "Coffee", labels: ["groceries", "urgent"] }, "01KCV0000000000000000COFFE");
-  });
-  await B.sync();
-  await B.transact((d) => setDone(d, milk));
-  await B.transact((d) => setTaskField(d, milk, "notes", "semi-skimmed, organic"));
-  await A.sync();
-  await A.transact((d) => deleteTask(d, bread));
-  await A.remove(carol.me.identity.memberId);
-  await B.sync();
-  await B.transact((d) => {
-    createTask(d, { title: "After removal", parent: milk }, "01KCV0000000000000000AFTER");
-  });
-  await A.sync();
-  if (canonicalize(canonicalState(A.doc)) !== canonicalize(canonicalState(B.doc))) throw new Error("A and B diverge");
+}
 
-  const dir = join(ROOT, "lists", "ts-written");
+function writeList(
+  cloud: MemoryCloud,
+  name: string,
+  engine: ListEngine,
+  report: Awaited<ReturnType<ListEngine["sync"]>>,
+  actors: Actor[],
+  app: AppSpec,
+  readers: string[],
+) {
+  const dir = join(ROOT, "lists", name);
   exportToDir(
     cloud,
-    A.folder.id,
+    engine.folder.id,
     dir,
-    people.map((p) => p.acct),
+    actors.map((a) => a.adapter.acct),
   );
-  writeFileSync(join(dir, "..", "ts-written.expected-state.json"), `${canonicalize(canonicalState(A.doc))}\n`);
   writeFileSync(
-    join(dir, "..", "ts-written.secrets.json"),
+    join(ROOT, "lists", `${name}.expected.json`),
+    json({ epoch: report.epoch, heads: report.heads, active: report.active, issues: report.issues, state: engine.state() }),
+  );
+  writeFileSync(
+    join(ROOT, "lists", `${name}.secrets.json`),
     json({
       warning: "TEST KEYS ONLY — never reuse",
       provider: "memory",
-      app: { id: TASKS_APP.id, schema: TASKS_APP.schema },
-      list_id: A.listId,
-      readers: ["alice", "bob"],
+      app: { id: app.id, schema: app.schema },
+      list_id: engine.listId,
+      readers,
       members: Object.fromEntries(
-        people.map((p) => [
-          p.n,
+        actors.map((p) => [
+          p.name,
           {
             member_id: p.me.identity.memberId,
             age_identity: p.me.identity.ageIdentity,
             ed25519_seed: b64(p.me.identity.edSeed),
             device_seed: b64(p.me.device.seed),
-            ...p.acct,
+            ...p.adapter.acct,
           },
         ]),
       ),
     }),
   );
+  return dir;
+}
+
+/** A `tasks` list exercising everything v2 adds: concurrent removals, merge, cutoff, stale epoch, checkpoints. */
+async function tasksList() {
+  const cloud = new MemoryCloud();
+  const actors = await people(cloud, ["alice", "bob", "carol", "dave"]);
+  const [alice, bob, carol, dave] = actors as [Actor, Actor, Actor, Actor];
+  const A = await ListEngine.create(alice.adapter, alice.me, TASKS_APP, "Groceries ☕", { now });
+  const genesis = A.epoch as string;
+  const engines = [A];
+  for (const o of [bob, carol, dave]) {
+    await A.invite(o.adapter.acct.email);
+    engines.push(await ListEngine.open(o.adapter, A.folder, o.me, TASKS_APP, { now }));
+    await A.sync();
+    await A.admitPending();
+  }
+  const [, B, C, D] = engines as [ListEngine, ListEngine, ListEngine, ListEngine];
+  for (const e of engines) await e.sync();
+  await A.transact(
+    (d) => void createTask(d, { title: "Milk", labels: ["groceries"], notes: "semi-skimmed" }, "01KCV0000000000000000MILK0"),
+  );
+  await C.transact((d) => void createTask(d, { title: "Bread 🥖", priority: 2, due: "2026-12-24" }, "01KCV000000000000000BREAD0"));
+  await D.transact((d) => void createTask(d, { title: "Coffee" }, "01KCV0000000000000000COFFE"));
+  for (const e of engines) await e.sync();
+  await B.transact((d) => setDone(d, "01KCV0000000000000000MILK0"));
+  await A.sync();
+  // two concurrent removals, then two concurrent merges
+  await A.remove(carol.me.identity.memberId);
+  await B.remove(dave.me.identity.memberId);
+  await A.sync();
+  await B.sync();
+  await A.maintain();
+  await B.maintain();
+  await A.sync();
+  await B.sync();
+  await A.transact((d) => deleteTask(d, "01KCV000000000000000BREAD0"));
+  await B.transact(
+    (d) => void createTask(d, { title: "After the merge", parent: "01KCV0000000000000000MILK0" }, "01KCV0000000000000000AFTER"),
+  );
+  await A.checkpoint();
+  // a removed member writes beyond its cutoff; a remaining member writes at an old epoch after acknowledging the removal
+  await (await forge(cloud, A.folder.id, carol, A.listId, now())).op(genesis, "from carol, after her removal");
+  await (await forge(cloud, A.folder.id, bob, A.listId, now())).op(genesis, "from bob, at a stale epoch");
+  const report = await A.sync();
+  await B.sync();
+  if (canonicalize(A.state()) !== canonicalize(B.state())) throw new Error("A and B diverge");
+  if (report.issues.length !== 2 || report.epoch === null) throw new Error("unexpected report");
+  const dir = writeList(cloud, "ts-written", A, report, actors, TASKS_APP, ["alice", "bob"]);
 
   // tampered variant: the 2nd line of Bob's log is altered (ts changed, signature kept)
   const tdir = join(ROOT, "lists", "tampered");
   rmSync(tdir, { recursive: true, force: true });
   cpSync(dir, tdir, { recursive: true });
-  const logPath = join(tdir, "log", `${bob.me.device.deviceId}.jsonl`);
-  const lines = readFileSync(logPath, "utf8").trimEnd().split("\n");
+  const logFile = join(tdir, "log", `${bob.me.device.deviceId}.jsonl`);
+  const lines = readFileSync(logFile, "utf8").trimEnd().split("\n");
   const o = JSON.parse(lines[1] as string);
   o.ts = "2030-01-01T00:00:00Z";
   lines[1] = canonicalize(o);
-  writeFileSync(logPath, `${lines.join("\n")}\n`);
-  const fresh = await ListEngine.open(
-    alice.adapter,
-    cloud.loadFolder("t", readDirSnapshot(tdir)),
-    {
-      identity: alice.me.identity,
-      device: generateDevice(),
-    },
-    TASKS_APP,
-  );
+  writeFileSync(logFile, `${lines.join("\n")}\n`);
+  const cloud2 = new MemoryCloud();
+  const a2 = cloud2.addAccount(alice.adapter.acct);
+  const fresh = await ListEngine.open(a2, cloud2.loadFolder("t", readDirSnapshot(tdir)), alice.me, TASKS_APP);
   const rep = await fresh.sync();
-  writeFileSync(join(ROOT, "lists", "tampered.expected-state.json"), `${canonicalize(canonicalState(fresh.doc))}\n`);
-  writeFileSync(join(ROOT, "lists", "tampered.expected-issues.json"), json(rep.issues));
-  cpSync(join(dir, "..", "ts-written.secrets.json"), join(ROOT, "lists", "tampered.secrets.json"));
+  writeFileSync(
+    join(ROOT, "lists", "tampered.expected.json"),
+    json({ epoch: rep.epoch, heads: rep.heads, active: rep.active, issues: rep.issues, state: fresh.state() }),
+  );
+  cpSync(join(ROOT, "lists", "ts-written.secrets.json"), join(ROOT, "lists", "tampered.secrets.json"));
 }
 
 /** List of the second domain (kvnotes), written by TypeScript. */
 async function kvList() {
   const cloud = new MemoryCloud();
-  const mk = async (n: string) => {
-    const acct = { accountId: `acct-${n}`, email: `${n}@example.com` };
-    return { n, acct, adapter: cloud.addAccount(acct), me: { identity: await generateIdentity(), device: generateDevice() } };
-  };
-  const alice = await mk("alice");
-  const bob = await mk("bob");
+  const actors = await people(cloud, ["alice", "bob"]);
+  const [alice, bob] = actors as [Actor, Actor];
   const A = await ListEngine.create(alice.adapter, alice.me, KV_APP, "Notebook", { now });
   await A.transact((d) => kvPut(d, "wifi", "guests ☕"));
   await A.transact((d) => kvAppend(d, "created by alice (TS)"));
@@ -300,41 +302,13 @@ async function kvList() {
   await A.sync();
   await A.transact((d) => kvRemove(d, "temp"));
   await B.sync();
+  const report = await A.sync();
   if (canonicalize(A.state()) !== canonicalize(B.state())) throw new Error("kv: A and B diverge");
-  const people = [alice, bob];
-  exportToDir(
-    cloud,
-    A.folder.id,
-    join(ROOT, "lists", "kv-ts-written"),
-    people.map((p) => p.acct),
-  );
-  writeFileSync(join(ROOT, "lists", "kv-ts-written.expected-state.json"), `${canonicalize(A.state())}\n`);
-  writeFileSync(
-    join(ROOT, "lists", "kv-ts-written.secrets.json"),
-    json({
-      warning: "TEST KEYS ONLY — never reuse",
-      provider: "memory",
-      app: { id: KV_APP.id, schema: KV_APP.schema },
-      list_id: A.listId,
-      readers: ["alice", "bob"],
-      members: Object.fromEntries(
-        people.map((p) => [
-          p.n,
-          {
-            member_id: p.me.identity.memberId,
-            age_identity: p.me.identity.ageIdentity,
-            ed25519_seed: b64(p.me.identity.edSeed),
-            device_seed: b64(p.me.device.seed),
-            ...p.acct,
-          },
-        ]),
-      ),
-    }),
-  );
+  writeList(cloud, "kv-ts-written", A, report, actors, KV_APP, ["alice", "bob"]);
 }
 
 mkdirSync(join(ROOT, "lists"), { recursive: true });
 writeFileSync(join(ROOT, "primitives.json"), json(await primitives()));
-await tsWrittenList();
+await tasksList();
 await kvList();
 console.log("vectors written to", ROOT);
