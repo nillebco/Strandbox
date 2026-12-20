@@ -1,6 +1,6 @@
-# Strandbox file format — version 2
+# Strandbox file format — version 3
 
-> This document is **authoritative** for the file format. Version 1 is frozen and described in [FORMAT-v1.md](FORMAT-v1.md); clients can still read v1 lists but only write v2. The original design spec is [SPEC.md](SPEC.md) (historical). Decisions and divergences are listed in § 13; the motivation for v2 is in [proposals/0001-membership-hardening.md](proposals/0001-membership-hardening.md); storage capabilities and synced folders in [0002](proposals/0002-synced-folder-storage.md); Google Drive in [0003](proposals/0003-google-drive.md).
+> This document is **authoritative** for the file format. Version 3 differs from version 2 only in where email addresses go (none in clear, [proposal 0006](proposals/0006-no-plaintext-emails.md)): v2 lists stay readable and writable and are upgraded in place by their owner (§ 8.7). Version 1 is frozen and described in [FORMAT-v1.md](FORMAT-v1.md); clients can still read v1 lists but never write them. The original design spec is [SPEC.md](SPEC.md) (historical). Decisions and divergences are listed in § 13; the motivation for v2 is in [proposals/0001-membership-hardening.md](proposals/0001-membership-hardening.md); storage capabilities and synced folders in [0002](proposals/0002-synced-folder-storage.md); Google Drive in [0003](proposals/0003-google-drive.md).
 > The two implementations (TypeScript `packages/*`, Python `python/`) are locked together by the vectors in `test-vectors/` (§ 12).
 
 Strandbox has two layers:
@@ -25,6 +25,8 @@ Strandbox has two layers:
 | Tagged hash | `H2(tag, obj) = SHA-256(UTF8("strandbox/v2/" + tag + "\n") \|\| JCS(obj))`. |
 | Head | `[seq, hash]`: the `seq` and line hash of the last line of a JSONL file as seen by someone; `[0, genesis]` for an empty or absent file (§ 9.2). |
 | Randomness | `crypto.getRandomValues` (TS), libsodium `randombytes` (Python). |
+| Email digest | `email-digest(list_id, email) = b64(HKDF-SHA256(ikm = UTF8(normalize(email)), salt = UTF8(list_id), info = "strandbox/v3/email-digest", L = 32))`; `normalize` strips ASCII whitespace (U+0009–U+000D, U+0020) at both ends and maps ASCII `A`–`Z` to `a`–`z`, nothing else. No email address is ever written in clear in a v3 list (§ 6, § 8.1). |
+| Tags | v3 keeps every v2 tag and signature context (`strandbox/v2/…`, member documents `strandbox/v1/member`); the `v` field inside each object tells versions apart. New in v3: `strandbox/v3/email-digest`, `strandbox/v3/archive`. |
 
 ## 2. Identifiers
 
@@ -36,9 +38,10 @@ Strandbox has two layers:
 | `epoch-id` | `"e_" + b32(H2("epoch", desc)[0:20])` — 34 characters, see § 8.4 | |
 | `key-id` | `"k_" + b32(SHA-256(UTF8("strandbox/v2/key-id\n") \|\| key)[0:10])` — 18 characters | |
 | ntfy topic | `b32(16 random bytes)`, regenerated at each epoch | |
+| `archive-id` | `"a_" + b32(SHA-256(bytes of the archive file)[0:16])` — 28 characters, see § 8.7 | |
 | app id | `^[a-z][a-z0-9._-]{0,63}$` | `tasks` |
 
-`member-id`, `device-id`, `epoch-id` and `key-id` are **verifiable**: a reader recomputes them and refuses any object whose name or field does not match.
+`member-id`, `device-id`, `epoch-id`, `key-id` and `archive-id` are **verifiable**: a reader recomputes them and refuses any object whose name or field does not match.
 
 ## 3. Folder layout
 
@@ -49,6 +52,7 @@ Strandbox has two layers:
   keys/<epoch-id>/<key-id>/<member-id>.age  a key of that epoch, wrapped for this member  (write-once)
   membership/<device-id>.jsonl              signed membership log (§ 8)                   (appended by this device only)
   log/<device-id>.jsonl                     operations and checkpoints                    (appended by this device only)
+  archive/<epoch-id>/<key-id>/<archive-id>.json  encrypted archive of plaintext-bearing v2 files (§ 8.7) (write-once)
   snapshots/<device-id>.json                (not implemented)
 ```
 
@@ -67,9 +71,9 @@ sig     = b64(Ed25519(key, message))
 
 | `kind` | `n` | Object | Signing key |
 |---|---|---|---|
-| `list` | 2 | `list.json` | creator's identity |
-| `member` | 1 | `members/<id>.json` (unchanged from v1) | member's identity |
-| `membership` | 2 | `membership/` entry | identity of the author (`by`) |
+| `list` | 2 | `list.json` (`v` 2 or 3) | creator's identity |
+| `member` | 1 | `members/<id>.json` (document `v` 1 or 2) | member's identity |
+| `membership` | 2 | `membership/` entry (`v` 2 or 3) | identity of the author (`by`) |
 | `listkey` | 2 | key envelope (§ 7) | identity of the wrapper (`by`) |
 | `log` | 2 | `log/` line | device key |
 
@@ -77,25 +81,30 @@ sig     = b64(Ed25519(key, message))
 
 ```json
 {"app":{"id":"tasks","schema":1},"created":"2026-12-19T10:00:00Z","creator":"<member-id>","format":"strandbox",
- "list_id":"<list_id>","name":{"ct":"<b64>","kid":"<key-id>","nonce":"<b64 24 B>"},"sig":"<b64>","v":2}
+ "list_id":"<list_id>","name":{"ct":"<b64>","kid":"<key-id>","nonce":"<b64 24 B>"},"sig":"<b64>","v":3}
 ```
 
-- `format` must be `"strandbox"`. `v = 2` is this document; `v = 1` is opened by the read-only v1 reader; anything else is refused.
+- `format` must be `"strandbox"`. `v = 3`: a list created in this version. `v = 2`: a list created in version 2, read and written by v3 clients with the v2 rules until its owner upgrades it (§ 8.7); `list.json` is write-once and keeps `v = 2` after the upgrade. `v = 1` is opened by the read-only v1 reader; anything else is refused.
+- A list is **in v3 mode** if `list.json` has `v = 3`, or it holds a valid `upgrade` entry (§ 8.7), or its folder holds an `archive/` file. In v3 mode clients write only v3 forms (version 2 member documents, v3 entries); otherwise (a v2 list not upgraded yet) they write v2 forms so that v2 clients keep working.
 - `app`: `id` and `schema` (integer ≥ 1), covered by the signature. A client opens a list only with the `{id, schema}` it implements; otherwise it refuses ("unknown application" / "unsupported schema") **before writing anything**.
 - `name`: XChaCha20-Poly1305 under the genesis-epoch key named by `kid`, AAD = `UTF8("strandbox/v2/list-name\n" + list_id)`.
 - The `list` signature is verified with `ed25519_pub` from `members/<creator>.json`. The creator is the root of trust for membership.
 
 ## 6. `members/<member-id>.json`
 
-Unchanged from v1 (`"v": 1`, signature kind `member` with `n = 1`):
+Version 2 (written in v3 mode; signature kind `member` with `n = 1`):
 
 ```json
-{"accounts":[{"account_id":"dbid:AAH...","email":"alice@example.com","provider":"dropbox"}],
+{"accounts":[{"account_id":"dbid:AAH...","email_h":"<b64 32 B>","provider":"dropbox"}],
  "age_recipient":"age1...","devices":[{"added":"2026-12-19T10:00:00Z","device_id":"d_...","ed25519_pub":"<b64>"}],
- "ed25519_pub":"<b64>","sig":"<b64>","v":1}
+ "ed25519_pub":"<b64>","sig":"<b64>","v":2}
 ```
 
-Validation: `member-id(ed25519_pub)` = file name; `age_recipient` is an age X25519 recipient, i.e. matches `^age1[02-9ac-hj-np-z]{58}$` (the bech32 alphabet has no `1`, so other recipient kinds such as `age1pq1…` never match; an X25519 recipient may itself start with `age1pq`); every `device_id` = `device-id(ed25519_pub)`; valid signature.
+- `email_h` = `email-digest(list_id, email)` of the account's email (§ 1). `account_id` is the provider's opaque account id; it must not be an email address.
+- Version 1 (v2 mode only, and in archives) is identical except `accounts[] = {account_id, email, provider}` and `"v": 1`. Its digest, where needed, is `email-digest(list_id, email)`.
+- A member replaces its version 1 document by a version 2 one the first time it syncs a list in v3 mode, by **removing the file and creating it again** (never an in-place overwrite, which would leave the plaintext in the provider's revision history, proposal 0006).
+
+Validation (both versions): `member-id(ed25519_pub)` = file name; `age_recipient` is an age X25519 recipient, i.e. matches `^age1[02-9ac-hj-np-z]{58}$` (the bech32 alphabet has no `1`, so other recipient kinds such as `age1pq1…` never match; an X25519 recipient may itself start with `age1pq`); every `device_id` = `device-id(ed25519_pub)`; valid signature.
 
 ## 7. Keys: `keys/<epoch-id>/<key-id>/<member-id>.age`
 
@@ -124,17 +133,18 @@ A list has exactly **one owner**: its creator at first, then whoever ownership w
 | leave (remove oneself) | any member except the owner |
 | remove another member, rotate the key, transfer ownership | **the owner only** |
 
-Each line has the common fields `v` (= 2), `seq`, `prev`, `ts`, `epoch`, `by`, `op`, `sig`, plus exactly the fields of its `op`:
+Each line has the common fields `v`, `seq`, `prev`, `ts`, `epoch`, `by`, `op`, `sig`, plus exactly the fields of its `op`. `v = 3` in a list whose `list.json` has `v = 3`; `v = 2` or `3` in a list created in v2 (v3 entries are written there only in v3 mode). Versions 2 and 3 differ only in `invite` and in the `upgrade` op (v3 only):
 
 | `op` | Extra fields | Meaning |
 |---|---|---|
-| `invite` | `provider`, `email` | the folder was shared with this account |
+| `invite` | `provider`, `email_h` (v3) — `provider`, `email` (v2) | the folder was shared with this account; `email_h = email-digest(list_id, email)` |
 | `admit` | `member` | `member` joins the list |
 | `leave` | `seen` | `by` leaves the list |
 | `remove` | `gen`, `member`, `seen` | the owner removes `member`; **no new key** |
 | `rotate` | `gen`, `cutoff` | the owner starts a new epoch (new key) whose parent is `epoch` |
 | `transfer` | `gen`, `member`, `seen` | the owner hands ownership to `member` |
 | `merge` | `parents` | declares the merge epoch of `parents` (§ 8.4) |
+| `upgrade` | `gen` | v3 only: the owner puts a list created in v2 in v3 mode (§ 8.7) |
 
 - `epoch`: the current epoch of the author when writing (for `rotate`: the parent of the new epoch; for `merge`: the merge epoch id itself).
 - `gen`: the ownership generation the author acts under: 0 for the creator, +1 at each transfer.
@@ -151,7 +161,7 @@ The state is a pure function of the set of chain-valid entries; it does not depe
 
 **Owners.** `owner₀ = creator`. For `g = 0, 1, …`: among the `transfer` entries with `gen = g`, `by = owner_g`, `member ≠ by`, whose `member` has been admitted by someone (rule "admitted" below, ignoring limits) and is not the target of a `remove` entry of a generation `< g`, or of generation `g` and within the transfer, the one with the **lowest line hash** is `T_g`, and `owner_{g+1} = T_g.member`. If there is none, `owner_g` is the current owner.
 
-**Owner entries.** A `remove`, `rotate` or `transfer` entry `e` is valid iff `e.by = owner_{e.gen}`, and, if `T_{e.gen}` exists and is not `e`, `e` is within `T_{e.gen}`; a `remove` must also have `member ≠ by`. Every other `remove` / `rotate` / `transfer` entry is **ignored by every client and reported** as the sync issue `not signed by the owner`. So an ordinary member cannot remove or rotate, and a former owner's owner-only entries written after its transfer have no effect.
+**Owner entries.** A `remove`, `rotate`, `transfer` or `upgrade` entry `e` is valid iff `e.by = owner_{e.gen}`, and, if `T_{e.gen}` exists and is not `e`, `e` is within `T_{e.gen}`; a `remove` must also have `member ≠ by`. Every other `remove` / `rotate` / `transfer` / `upgrade` entry is **ignored by every client and reported** as the sync issue `not signed by the owner`. So an ordinary member cannot remove or rotate, and a former owner's owner-only entries written after its transfer have no effect.
 
 **Leaving.** A `leave` entry is valid unless its author is the current owner (issue `the owner cannot leave`); the owner transfers first.
 
@@ -160,6 +170,10 @@ The state is a pure function of the set of chain-valid entries; it does not depe
 **Admitted.** Least fixed point: every owner (the creator and each transfer target) is admitted; `m` is admitted if an `admit` of `m` exists whose author is admitted and whose entry counts under the limits.
 
 **Members** = admitted members that are not gone. The owner is always a member.
+
+**Upgraded** = there is at least one valid `upgrade` entry.
+
+**Invites** = the `invite` entries whose author is a member; each one's digest is its `email_h` (v3) or `email-digest(list_id, email)` (v2).
 
 ### 8.3 Removal without rotation — what it does and does not give
 
@@ -195,9 +209,9 @@ To actually cut a member off, the owner **rotates** (§ 8.4), alone or as "remov
 
 ### 8.5 Admission (checked by the admitting member)
 
-Admission is a decision of the admitting client; the `admit` entry has the same form in both cases below. For a `members/<id>.json` whose member is neither a member nor gone, always: valid signature; an account declared for the list's provider; an `invite` entry for that provider and the declared email (case-insensitive) whose author is a current member. Then, depending on the storage (§ 10.4):
+Admission is a decision of the admitting client; the `admit` entry has the same form in both cases below. For a `members/<id>.json` in the folder whose member is neither a member nor gone, always: valid signature; an account declared for the list's provider; an invite (§ 8.2) for that provider whose digest equals the declared account's digest (`email_h`, or the digest of `email` for a version 1 document). Then, depending on the storage (§ 10.4):
 
-- **Storage with attestation**: the file's `modifiedBy.accountId` = the declared `account_id` (and `modifiedBy.email`, when provided, = the declared email). The client may admit without asking anyone.
+- **Storage with attestation**: the file's `modifiedBy.accountId` = the declared `account_id` (and `email-digest(list_id, modifiedBy.email)`, when `modifiedBy.email` is provided, = the declared digest). The client may admit without asking anyone.
 - **Storage without attestation**: the admitting member must supply the invitee's **fingerprint** (§ 10.5), obtained from the invitee out of band, and the client admits only if it equals the fingerprint computed from the member document. A client **never admits automatically** on such a storage, and must not offer the computed fingerprint for a yes/no confirmation.
 
 The admitting member then writes the key files (§ 7), then the `admit` entry.
@@ -205,6 +219,45 @@ The admitting member then writes the key files (§ 7), then the `admit` entry.
 ### 8.6 Ownership transfer
 
 The owner appends a `transfer` entry naming a current member, with `gen` = its generation. Two transfers of the same generation (two devices of the owner) are resolved by the lowest line hash (§ 8.2); the owner is trusted for this choice. A list whose owner is gone without transferring cannot remove members or rotate any more (accepted limit).
+
+### 8.7 Upgrade of a v2 list and the archive
+
+**Upgrade** (owner, any time it holds a key of the current epoch; clients do it automatically at the owner's sync): append an `upgrade` entry `{"op":"upgrade","gen":<gen>}` (v3) to its own membership file; the list is now in v3 mode for everyone. Then run the cleanup.
+
+**Cleanup** (owner, at every sync of a list in v3 mode). The *plaintext-bearing* files are: the member documents of version 1, and the `membership/` files whose folder content contains a line with `v = 2`. If there are any, the owner:
+
+1. writes one archive (below) holding the effective content (§ 8.7, "Reading") of each such membership file and the bytes of each such member document, under the lowest key id it holds of the current epoch;
+2. removes each of those files from the folder, only if its revision did not change since it was read (a file that changed is left for the next sync). The storage adapter's `remove` deletes the file for good, or, on a storage where only a file's owner can delete it (Google Drive), takes it out of the list folder (proposal 0006).
+
+**Archive file** `archive/<epoch-id>/<key-id>/<archive-id>.json`, create-only, content `JCS(object)`:
+
+```json
+{"ct":"<b64>","epoch":"<epoch-id>","kid":"<key-id>","list_id":"…","nonce":"<b64 24 B>","v":3}
+```
+
+- `ct = XChaCha20-Poly1305(key[kid], nonce, JCS(plain), AAD)`, `AAD = UTF8("strandbox/v3/archive\n") || JCS({"epoch":…,"kid":…,"list_id":…})`;
+- `plain = {"members":{"<member-id>":"<document text>",…},"membership":{"<device-id>":"<file text>",…},"v":3}`: the verbatim bytes of each archived file as a UTF-8 string;
+- validation: `archive-id` = hash of the file bytes, `epoch`/`kid`/`list_id` match the path and the list, decryption succeeds, `plain` has exactly these fields, every member document is valid for its member id (§ 6) and every membership text ends with `"\n"`. Otherwise the whole archive is ignored and reported as `invalid archive` (path of the archive). An archive whose key the client does not hold waits.
+
+Anybody can be the writer of an archive: its content is made of signed documents and signed chains, validated like folder files, so a forged archive can only withhold content.
+
+**Reading.** Let `A(d)` be the longest archived text of device `d` among the archives the client can read (if two archived texts of `d` are not prefixes of one another, the client keeps the longest one sorting first by bytes and reports `chain diverged` on `membership/<d>.jsonl`), and `F(d)` the folder content of `membership/<d>.jsonl`. The **effective remote content** of that file, used everywhere instead of the folder content (§ 10.2), is:
+
+| Case | Effective content |
+|---|---|
+| no `A(d)` | `F(d)` |
+| `F(d)` absent, or `F(d)` is a prefix of `A(d)` | `A(d)` |
+| `F(d)` starts with `A(d)` | `F(d)` |
+| the first line of `F(d)` has `prev` = line hash of the last line of `A(d)` | `A(d) ‖ F(d)` |
+| otherwise | `A(d)`, issue `chain diverged` |
+
+So a chain continues across the archive: line hashes, epoch ids, `seen` heads and checkpoints are unchanged, and the membership state (§ 8.2) is computed from the same entries. A device appending to its file in a list with an archived prefix uploads only the bytes beyond `A(d)`.
+
+**Identities.** Archived member documents are read like folder ones. A member's identity is its folder document, if any, else its archived one; its devices are the union of the devices of all its documents (folder and archives). Admission (§ 8.5) only considers documents in the folder.
+
+**Keys before the state.** To read archives before the membership state is known, a client first unwraps every key file addressed to it whose envelope is valid and signed by a resolvable identity (*tentative* keys), reads the archives it can decrypt with them, and repeats while new identities appear. Tentative keys are used only to read archives; the keys used for anything else are those accepted by § 7.
+
+**A client that cannot read the archives** (an invitee before admission) and cannot resolve the creator's identity does not verify `list.json` yet, computes no state from membership files that do not start at their genesis, reports no issue for them, and only writes its member document. Once admitted it receives every key (§ 7) and verifies everything.
 
 ## 9. `log/<device-id>.jsonl`
 
@@ -229,7 +282,7 @@ Checkpoint line — exactly these fields, nothing encrypted:
 
 ### 9.2 Chain validation (in order)
 
-1. line = exact JCS of the object; expected fields and types; `v = 2`;
+1. line = exact JCS of the object; expected fields and types; `v = 2` for `log/` lines (log lines are unchanged in v3), the versions of § 8.1 for `membership/` entries;
 2. signature (device key for `log/`, identity of `by` for `membership/`);
 3. strictly increasing `seq` (first ≥ 1, gaps allowed);
 4. `prev` = line hash of the previous line; for the first line, `genesis = hex(SHA-256(UTF8("strandbox/v2/<kind>\n" + list_id + "\n" + device-id)))` with `kind` = `log` or `membership`.
@@ -290,6 +343,8 @@ A storage adapter declares what the storage guarantees; the kernel chooses its r
 | `access_list` | the storage can list the accounts that have access, and share/unshare by email | the sync report says `access list unavailable for this storage`; sharing and unsharing are done by the user in the provider's own app |
 | `create_only` | create-only writes and revision checks are enforced by the storage | they only hold on the local device; correctness then relies on single-writer files and on key ids in key paths (§ 3, § 7) |
 
+Every adapter also offers `remove(path, ifRev)` (§ 8.7): it deletes the file, or, where the user may not delete a file it does not own (Google Drive), takes it out of the list folder.
+
 **Reading a storage that delivers files loosely** (a folder kept in sync by a desktop client):
 
 - only the paths of § 3 are format files; every other file is ignored (temporary files, OS metadata, placeholders);
@@ -327,17 +382,20 @@ A minimal second domain that exists only in the test suites to prove the kernel 
 
 | Path | Content |
 |---|---|
-| `v1/` | the frozen version-1 vectors, byte-identical to their original publication; read by the v1 readers of both implementations |
+| `v1/`, `v2/` | the frozen version-1 and version-2 vectors, byte-identical to their original publication; read by the v1 readers of both implementations |
 | `v2/primitives.json` | epoch ids, key id, tagged hashes, an operation line, a checkpoint line, one membership entry of each kind, a manifest, a key envelope — produced by TS, rebuilt **byte for byte** by Python (signature and decryption only where a random nonce or age is involved) |
 | `v2/lists/ts-written/`, `v2/lists/py-written/` | complete `tasks` lists including a removal without rotation, an ownership transfer, a leave, two concurrent rotations by two devices of the owner and their merge epoch, a line beyond a rotation cutoff and a `remove` signed by a non-owner; each is read by both implementations with the same state, epoch, owner, members and issues |
 | `v2/lists/tampered/` | `ts-written` with one log line altered |
+| `v3/primitives.json` | email digests, a version 2 member document, a v3 invite and upgrade entry, a v3 manifest, an archive — produced by TS, rebuilt byte for byte by Python (archive: decryption only) |
+| `v3/lists/ts-written/`, `v3/lists/py-written/` | `tasks` lists created in v3 with an invite, an admission, a removal and a rotation; no file contains an email |
+| `v3/lists/upgraded-ts/`, `v3/lists/upgraded-py/` | a list created in v2 by two members (with a pending invitation) and upgraded in place: archive, suffix membership files, version 2 member documents |
 | `v2/lists/kv-ts-written/`, `v2/lists/kv-py-written/` | `kvnotes` lists (second domain) |
-| `*/lists/*.expected.json` (v2), `*.expected-state.json` (v1) | expected state, current epoch, owner, members and issues |
+| `*/lists/*.expected.json` (v2, v3), `*.expected-state.json` (v1) | expected state, current epoch, owner, members and issues |
 | `*/lists/*.secrets.json` | **test** identities of the readers — never reuse |
 
 The `.meta/` directory inside each frozen list is not part of the format (simulated ACL and `modifiedBy` of the local-directory test adapter).
 
-Regenerating v2 vectors (only when the format changes, bumping `v`): `pnpm --filter @strandbox/simulation gen:vectors`, then `cd python && uv run python scripts/gen_vectors.py`. v1 vectors are never regenerated.
+Regenerating v3 vectors (only when the format changes, bumping `v`): `pnpm --filter @strandbox/simulation gen:vectors`, then `cd python && uv run python scripts/gen_vectors.py`. v1 and v2 vectors are frozen and never regenerated.
 
 ## 13. Decisions
 
@@ -365,3 +423,9 @@ Decisions 1–16 of version 1 are in [FORMAT-v1.md § 13](FORMAT-v1.md); those t
 | 34 | Duplicate names | duplicate directories are merged; the canonical file is the earliest created, then the smallest id; other copies are `conflict copy` (§ 10.4) | deterministic for every reader; a winning duplicate is no worse than an in-place overwrite, which any collaborator can already do |
 | 35 | Provider ownership | a protocol `transfer` is followed by an optional provider transfer (Drive: `pendingOwner`, then `transferOwnership`); the protocol owner stays authoritative either way (§ 8.1) | keeps the kernel rule independent of a provider step that needs the other person's consent |
 | 36 | Change detection on Drive | polling `changes.list` (about every 5 s while visible), no `changes.watch` | `changes.watch` needs a webhook, i.e. a backend |
+| 37 | Email addresses | none in clear: member documents (version 2) and `invite` entries (v3) carry `email-digest(list_id, email)` (§ 1, § 6, § 8.1); admission compares digests (§ 8.5); clients show emails from the provider's access list | pseudonymisation only: a candidate address can be tested; see proposal 0006 for why no secret key and no slow KDF |
+| 38 | Account ids | kept in clear | opaque provider ids, already visible to collaborators through the provider and needed to compare with `modifiedBy`; the member id links a person across lists anyway |
+| 39 | Existing v2 lists | upgraded in place by the owner (signed `upgrade` entry), no new folder, no re-admission; plaintext-bearing files go into an encrypted archive and are removed (§ 8.7) | an owner-signed snapshot was rejected: it would introduce trust in the owner's word and could be planted by anyone with write access |
+| 40 | Archive | verbatim signed files, sealed under a current epoch key, merged by longest prefix; a membership file is read as archive ‖ folder (§ 8.7) | keeps every v2 rule and every content-addressed id; self-authenticating content needs no signature on the archive |
+| 41 | Cleanup | owner-only, at every sync in v3 mode, conditional on the file revision (§ 8.7) | late v2 entries (offline member, stale v2 client) are archived too; one actor for a multi-writer action |
+| 42 | Replacing a plaintext file | remove then create, never overwrite in place | the provider's revision history would keep the plaintext |
