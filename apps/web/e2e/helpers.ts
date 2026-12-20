@@ -11,7 +11,7 @@ import type { FakeDrive } from "@strandbox/storage-gdrive/fake";
 export const gisStub = (token: string, opts: { popupFails?: boolean } = {}) => `window.__gis = { token: 0, code: 0 };
 window.google = { accounts: { oauth2: {
   initTokenClient(c) { return { callback: c.callback, requestAccessToken() { window.__gis.token++; setTimeout(() => this.callback({ access_token: "${token}", expires_in: 3600 }), 0); } }; },
-  initCodeClient(c) { return { requestCode() {
+  initCodeClient(c) { window.__gisScope = c.scope; return { requestCode() {
     window.__gis.code++;
     if (c.ux_mode === "redirect") {
       location.assign(c.redirect_uri + "?code=redirect-code&state=" + encodeURIComponent(c.state) + "&scope=drive&authuser=0&prompt=consent");
@@ -32,8 +32,7 @@ export async function mockApi(context: BrowserContext, opts: { token: string; ex
     calls.push({ route: name, body });
     if (req.method() !== "POST" || req.headers()["x-requested-with"] !== "XmlHttpRequest")
       return route.fulfill({ status: 403, json: { error: "missing_header" } });
-    if (name === "status")
-      return route.fulfill({ json: { available: state.available, client_id: "test-client.apps.googleusercontent.com" } });
+    if (name === "status") return route.fulfill({ json: { available: state.available } });
     if (name === "token")
       return route.fulfill({
         json: { access_token: opts.token, expires_in: state.expiresIn, refresh_token: `refresh-for-${String(body.code)}`, scope: "drive" },
@@ -65,6 +64,32 @@ export async function withAuthenticator(page: Page, hasPrf: boolean): Promise<{ 
   });
   return { cdp, authenticatorId };
 }
+
+/**
+ * Google Picker stub (apis.google.com/js/api.js): every picker answers PICKED with `folders`; `window.__picker`
+ * records the features and app id it was built with.
+ */
+export const pickerStub = (folders: string[]) => `window.__picker = { features: [], appId: null };
+window.gapi = { load(_lib, cb) { (cb.callback || cb)(); } };
+(function () {
+  const chain = (o) => new Proxy(o, { get: (t, k) => (k in t ? t[k] : () => chain(t)) });
+  const view = () => chain({});
+  window.google = window.google || {};
+  window.google.picker = {
+    ViewId: { FOLDERS: "folders" }, Feature: { MULTISELECT_ENABLED: "multi" },
+    Response: { ACTION: "action", DOCUMENTS: "docs" }, Action: { PICKED: "picked", CANCEL: "cancel" }, Document: { ID: "id" },
+    DocsView: function () { return view(); },
+    PickerBuilder: function () {
+      const b = chain({
+        setCallback(cb) { b.cb = cb; return b; },
+        enableFeature(f) { window.__picker.features.push(f); return b; },
+        setAppId(id) { window.__picker.appId = id; return b; },
+        build() { return { setVisible() { setTimeout(() => b.cb({ action: "picked", docs: ${JSON.stringify(folders)}.map((id) => ({ id })) }), 0); } }; },
+      });
+      return b;
+    },
+  };
+})();`;
 
 export async function mockGoogle(context: BrowserContext, drive: FakeDrive, token = "token-1", gis: { popupFails?: boolean } = {}) {
   await context.route("https://accounts.google.com/gsi/client", (r) =>

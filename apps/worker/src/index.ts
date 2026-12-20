@@ -147,8 +147,7 @@ export async function handleApi(request: Request, env: Env, doFetch: Fetch = (i,
 
   const clientId = env.GOOGLE_CLIENT_ID ?? "";
   const secret = env.GOOGLE_CLIENT_SECRET ?? "";
-  // the client id is public (it ships in the web app); the agent sign-in page reads it here
-  if (route === "status") return json(200, { available: Boolean(clientId && secret), ...(clientId ? { client_id: clientId } : {}) });
+  if (route === "status") return json(200, { available: Boolean(clientId && secret) });
   if (!clientId || !secret) return fail(503, "not_configured");
 
   if (route === "token") {

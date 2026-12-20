@@ -121,9 +121,9 @@ describe("Worker /api/google (proposal 0005)", () => {
 
   it("reports whether it is configured, and refuses to exchange without the secret", async () => {
     const g = fakeGoogle(() => ({ status: 200, body: okToken }));
-    expect(await (await handleApi(req("/api/google/status", {}), env, g.f)).json()).toMatchObject({ available: true });
+    expect(await (await handleApi(req("/api/google/status", {}), env, g.f)).json()).toEqual({ available: true });
     const bare: Env = { GOOGLE_CLIENT_ID: "cid", ALLOWED_ORIGINS: ORIGIN };
-    expect(await (await handleApi(req("/api/google/status", {}), bare, g.f)).json()).toEqual({ available: false, client_id: "cid" });
+    expect(await (await handleApi(req("/api/google/status", {}), bare, g.f)).json()).toEqual({ available: false });
     const res = await handleApi(req("/api/google/token", { code: "c", redirect_uri: "postmessage" }), bare, g.f);
     expect(res.status).toBe(503);
     expect(g.calls).toHaveLength(0);
@@ -157,14 +157,6 @@ describe("Worker /api/google (proposal 0005)", () => {
     // localhost is allowed through the var
     expect((await handleApi(req("/api/google/status", {}, { headers: { Origin: "http://localhost:4173" } }), env, g.f)).status).toBe(200);
     expect(g.calls).toHaveLength(0);
-  });
-
-  it("tells the public client id in status (the agent sign-in page needs it)", async () => {
-    const g = fakeGoogle(() => ({ status: 200, body: okToken }));
-    expect(await (await handleApi(req("/api/google/status", {}), env, g.f)).json()).toEqual({
-      available: true,
-      client_id: env.GOOGLE_CLIENT_ID,
-    });
   });
 
   it("lets a non-browser agent (no Origin, X-Strandbox-Client: agent) refresh, revoke and ask the status, not exchange a code", async () => {

@@ -1,8 +1,11 @@
 import { expect, test } from "@playwright/test";
 import { FakeDrive } from "@strandbox/storage-gdrive/fake";
-import { mockApi, mockGoogle } from "./helpers.js";
+import { mockApi, mockGoogle, pickerStub } from "./helpers.js";
 
-test("the agent sign-in page shows the refresh token and the connected account once, and stores nothing", async ({ page, context }) => {
+test("agent sign-in, dedicated account: full Drive scope, the refresh token and the account shown once, nothing stored", async ({
+  page,
+  context,
+}) => {
   const drive = new FakeDrive();
   drive.addAccount("agent@example.com");
   await mockGoogle(context, drive);
@@ -12,7 +15,9 @@ test("the agent sign-in page shows the refresh token and the connected account o
   await page.getByRole("button", { name: "Sign in with the agent's Google account" }).click();
   await expect(page.getByLabel(/Refresh token/)).toHaveValue("refresh-for-popup-code");
   await expect(page.locator("#account")).toHaveText("agent@example.com");
+  expect(await page.evaluate(() => (window as unknown as { __gisScope: string }).__gisScope)).toBe("https://www.googleapis.com/auth/drive");
   expect(api.calls.find((c) => c.route === "token")?.body).toEqual({ code: "popup-code", redirect_uri: "postmessage" });
+  await expect(page.locator("#folders")).toBeHidden();
   const stored = await page.evaluate(async () => ({
     local: localStorage.length,
     session: sessionStorage.length,
@@ -24,9 +29,21 @@ test("the agent sign-in page shows the refresh token and the connected account o
   await expect(page.locator("#result")).toBeHidden();
 });
 
-test("the agent sign-in page says so when the server cannot sign in", async ({ page, context }) => {
-  await mockApi(context, { token: "token-1", available: false });
-  await page.goto("/agent-login.html");
-  await expect(page.getByRole("alert")).toHaveText(/not available/);
-  await expect(page.getByRole("button", { name: "Sign in with the agent's Google account" })).toBeDisabled();
+test("agent sign-in, own account: drive.file only, then the Picker grants the chosen list folders", async ({ page, context }) => {
+  const drive = new FakeDrive();
+  drive.addAccount("me@example.com");
+  await mockGoogle(context, drive);
+  await context.route("https://apis.google.com/js/api.js", (r) =>
+    r.fulfill({ contentType: "text/javascript", body: pickerStub(["folderAAAAAAAAAA", "folderBBBBBBBBBB"]) }),
+  );
+  await mockApi(context, { token: "token-1" });
+  await page.goto("/agent-login.html?mode=own");
+  await page.getByRole("button", { name: "Sign in with your Google account" }).click();
+  await expect(page.locator("#folder-list li")).toHaveText(["folderAAAAAAAAAA", "folderBBBBBBBBBB"]);
+  await expect(page.getByLabel(/Refresh token/)).toHaveValue("refresh-for-popup-code");
+  const seen = await page.evaluate(() => {
+    const w = window as unknown as { __gisScope: string; __picker: { features: string[]; appId: string | null } };
+    return { scope: w.__gisScope, picker: w.__picker };
+  });
+  expect(seen).toEqual({ scope: "https://www.googleapis.com/auth/drive.file", picker: { features: ["multi"], appId: "123" } });
 });
