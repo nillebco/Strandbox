@@ -62,8 +62,10 @@ self.addEventListener("fetch", (event) => {
   // only the app's own origin: Google API traffic never goes through this cache
   if (url.origin !== self.location.origin) return;
   if (req.mode === "navigate") {
-    // the single-page app: every navigation gets the cached shell, the network only if it is missing
-    event.respondWith(caches.match("/", { cacheName: CACHE }).then((r) => r || fetch(req)));
+    // the single-page app: every navigation gets the cached shell, the network only if it is missing;
+    // standalone pages of public/ (e.g. /prf-test.html) are served as themselves
+    const page = url.pathname.endsWith(".html") && SHELL.includes(url.pathname) ? url.pathname : "/";
+    event.respondWith(caches.match(page, { cacheName: CACHE }).then((r) => r || fetch(req)));
     return;
   }
   if (!SHELL.includes(url.pathname)) return;
