@@ -1,5 +1,6 @@
 """members/<id>.json and list.json."""
 
+import re
 from typing import Any
 
 from .encoding import b64, from_b64, utf8
@@ -29,6 +30,11 @@ def device_entry(d: DeviceKey, added: str) -> dict[str, str]:
     return {"device_id": d.device_id, "ed25519_pub": b64(d.pub), "added": added}
 
 
+# An age X25519 recipient: "age1" + 58 bech32 characters. The bech32 alphabet has no "1", so other
+# recipient kinds (whose prefix contains a second "1", e.g. "age1pq1…") never match.
+AGE_X25519_RECIPIENT = re.compile(r"age1[02-9ac-hj-np-z]{58}")
+
+
 def validate_member_doc(d: Any, expected_id: str) -> dict[str, Any]:
     if not isinstance(d, dict):
         raise ValueError("object expected")
@@ -40,7 +46,7 @@ def validate_member_doc(d: Any, expected_id: str) -> dict[str, Any]:
     if member_id_from_pub(pub) != expected_id:
         raise ValueError("member-id ≠ hash of the public key")
     ar = d.get("age_recipient")
-    if not isinstance(ar, str) or not ar.startswith("age1") or ar.startswith("age1pq"):
+    if not isinstance(ar, str) or not AGE_X25519_RECIPIENT.fullmatch(ar):
         raise ValueError("invalid age_recipient")
     accounts = d.get("accounts")
     if not isinstance(accounts, list) or not all(

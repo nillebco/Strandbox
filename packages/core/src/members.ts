@@ -41,6 +41,12 @@ export function buildMemberDoc(id: MemberIdentity, accounts: MemberAccount[], de
 }
 export const deviceEntry = (d: DeviceKey, added: string): MemberDevice => ({ device_id: d.deviceId, ed25519_pub: b64(d.pub), added });
 
+/**
+ * An age X25519 recipient: "age1" + 58 bech32 characters. The bech32 alphabet has no "1", so other
+ * recipient kinds (whose prefix contains a second "1", e.g. "age1pq1…") never match.
+ */
+const AGE_X25519_RECIPIENT = /^age1[02-9ac-hj-np-z]{58}$/;
+
 /** Validates a members/<id>.json document; throws an explicit error otherwise. */
 export function validateMemberDoc(o: unknown, expectedId: string): MemberDoc {
   if (typeof o !== "object" || o === null) throw new Error("object expected");
@@ -49,8 +55,7 @@ export function validateMemberDoc(o: unknown, expectedId: string): MemberDoc {
   if (!isB64(d.ed25519_pub, 32)) throw new Error("invalid ed25519_pub");
   const pub = fromB64(d.ed25519_pub);
   if (memberIdFromPub(pub) !== expectedId) throw new Error("member-id ≠ hash of the public key");
-  if (typeof d.age_recipient !== "string" || !d.age_recipient.startsWith("age1") || d.age_recipient.startsWith("age1pq"))
-    throw new Error("invalid age_recipient");
+  if (typeof d.age_recipient !== "string" || !AGE_X25519_RECIPIENT.test(d.age_recipient)) throw new Error("invalid age_recipient");
   if (!Array.isArray(d.accounts)) throw new Error("invalid accounts");
   for (const a of d.accounts as unknown[]) {
     const x = a as Record<string, unknown>;

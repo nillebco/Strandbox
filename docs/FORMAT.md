@@ -95,7 +95,7 @@ Unchanged from v1 (`"v": 1`, signature kind `member` with `n = 1`):
  "ed25519_pub":"<b64>","sig":"<b64>","v":1}
 ```
 
-Validation: `member-id(ed25519_pub)` = file name; `age_recipient` starts with `age1` and not `age1pq`; every `device_id` = `device-id(ed25519_pub)`; valid signature.
+Validation: `member-id(ed25519_pub)` = file name; `age_recipient` is an age X25519 recipient, i.e. matches `^age1[02-9ac-hj-np-z]{58}$` (the bech32 alphabet has no `1`, so other recipient kinds such as `age1pq1…` never match; an X25519 recipient may itself start with `age1pq`); every `device_id` = `device-id(ed25519_pub)`; valid signature.
 
 ## 7. Keys: `keys/<epoch-id>/<key-id>/<member-id>.age`
 
@@ -358,3 +358,4 @@ Decisions 1–16 of version 1 are in [FORMAT-v1.md § 13](FORMAT-v1.md); those t
 | 29 | Storage capabilities | `attestation`, `access_list`, `create_only` declared by the adapter (§ 10.4) | the same kernel runs on a provider API and on a folder kept in sync by a desktop client; see proposal 0002 |
 | 30 | Admission without attestation | fingerprint supplied by the admitting member, never automatic (§ 8.5) | without attestation an invite alone would let anyone who can write to the folder obtain the keys |
 | 31 | Trailing partial line | not read, not an issue (§ 9.2) — replaces the `incomplete last line` issue | half-written and half-synced files are normal on a synced folder; real truncation is covered by § 10.2 |
+| 32 | `age_recipient` validation | exact X25519 recipient pattern (§ 3) instead of "starts with `age1` and not `age1pq`" | the old rule rejected about one valid X25519 recipient in 1024 (those whose first two data characters are `pq`); the v1 reader is frozen and keeps the old rule |
