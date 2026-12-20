@@ -414,7 +414,8 @@ export function App() {
         End-to-end encrypted · proof of concept, not audited ·{" "}
         <a href="https://github.com/nillebco/Strandbox" target="_blank" rel="noreferrer">
           source
-        </a>
+        </a>{" "}
+        · <a href="/privacy.html">privacy</a> · <a href="/terms.html">terms</a>
       </footer>
     </div>
   );
