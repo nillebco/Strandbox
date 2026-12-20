@@ -143,6 +143,11 @@ test("two Google accounts share a list: invite, open by link, admission by finge
   await alice.getByLabel("Email to invite").fill("bob@example.com");
   await alice.getByRole("button", { name: "Invite" }).click();
   await expect(alice.getByText(/Shared with bob@example.com/)).toBeVisible();
+  await expect(alice.getByTestId("invited")).toContainText("bob@example.com");
+  // inviting again: no new share, and the app says so
+  await alice.getByLabel("Email to invite").fill("bob@example.com");
+  await alice.getByRole("button", { name: "Invite" }).click();
+  await expect(alice.getByText(/already has access/)).toBeVisible();
 
   const folder = [...drive.files.values()].find((f) => f.name === "Strandbox list");
   if (!folder) throw new Error("no list folder");
@@ -157,7 +162,7 @@ test("two Google accounts share a list: invite, open by link, admission by finge
   await expect(alice.getByLabel("Six words of bob@example.com")).toBeVisible({ timeout: 15_000 });
   await alice.getByLabel("Six words of bob@example.com").fill("wrong words here not his own");
   await alice.getByRole("button", { name: "Admit" }).click();
-  await expect(alice.getByRole("alert")).toContainText("fingerprint mismatch");
+  await expect(alice.locator(".toast")).toContainText("fingerprint mismatch");
   await alice.getByLabel("Six words of bob@example.com").fill(words);
   await alice.getByRole("button", { name: "Admit" }).click();
   await expect(alice.getByText("Admitted.")).toBeVisible();

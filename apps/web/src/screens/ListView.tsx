@@ -1,6 +1,7 @@
 import { fingerprint } from "@strandbox/crypto";
 import { createTask, deleteTask, listTasks, setDone, setTaskField, type Task } from "@strandbox/tasks";
 import { useEffect, useReducer, useState } from "react";
+import { describeError } from "../errors.js";
 import type { ListSession } from "../session.js";
 
 type Tab = "tasks" | "members" | "sync";
@@ -171,7 +172,7 @@ function Tasks({ session }: { session: ListSession }) {
 function Members({ session }: { session: ListSession }) {
   const [email, setEmail] = useState("");
   const [words, setWords] = useState<Record<string, string>>({});
-  const [msg, setMsg] = useState<string | null>(null);
+  const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [pendingOwner, setPendingOwner] = useState(false);
   const e = session.engine;
@@ -181,6 +182,13 @@ function Members({ session }: { session: ListSession }) {
   const emailOf = (id: string) => e.memberDoc(id)?.accounts.find((a) => a.provider === "gdrive")?.email ?? "";
   // invite, admission, removal, rotation, transfer and leave all need Google Drive (proposal 0004)
   const off = !session.canAct;
+  const folderLink = `https://drive.google.com/drive/folders/${e.folder.id}`;
+  const lower = (x?: string) => x?.toLowerCase() ?? "";
+  // shared on Drive but not opened in Strandbox yet (those who opened it are under "Waiting for admission")
+  const joined = new Set((r?.pending ?? []).map((p) => lower(p.email)));
+  const invited = (session.access ?? []).filter((a) => a.email && !joined.has(lower(a.email)));
+  // session.access lists the accounts with Drive access that are not members
+  const hasAccess = (m: string) => (session.access ?? []).some((a) => lower(a.email) === lower(m));
 
   useEffect(() => {
     void session.sync({ access: true }).catch(() => undefined);
@@ -199,10 +207,11 @@ function Members({ session }: { session: ListSession }) {
     setBusy(key);
     try {
       await fn();
-      setMsg(label);
+      setMsg({ text: label, ok: true });
       void session.sync({ access: true }).catch(() => undefined);
-    } catch {
-      // session.error shows the reason
+    } catch (err) {
+      // shown here, next to the action: the session's error line may be off-screen
+      setMsg({ text: describeError(err), ok: false });
     } finally {
       setBusy(null);
     }
@@ -329,7 +338,9 @@ function Members({ session }: { session: ListSession }) {
             const m = email.trim();
             if (!m) return;
             void run(
-              `Shared with ${m}. They will get an email from Google Drive; then they open Strandbox and choose the folder.`,
+              hasAccess(m)
+                ? `${m} already has access to the folder, so Google sends no new email. Send them the folder link (below).`
+                : `Shared with ${m}. They will get an email from Google Drive; then they open Strandbox and choose the folder.`,
               async () => {
                 await session.run((x) => x.invite(m));
                 setEmail("");
@@ -349,6 +360,31 @@ function Members({ session }: { session: ListSession }) {
             {busy === "invite" ? "Inviting…" : "Invite"}
           </button>
         </form>
+        {invited.length > 0 && (
+          <>
+            <h4>Invited, not joined yet</h4>
+            <ul className="members" data-testid="invited">
+              {invited.map((a) => (
+                <li key={a.accountId}>{a.email}</li>
+              ))}
+            </ul>
+          </>
+        )}
+        <p className="muted small">
+          They open strandbox.app with that Google account and paste the folder link:{" "}
+          <button
+            type="button"
+            className="link"
+            onClick={() =>
+              void navigator.clipboard?.writeText(folderLink).then(
+                () => setMsg({ text: "Folder link copied.", ok: true }),
+                () => undefined,
+              )
+            }
+          >
+            copy link
+          </button>
+        </p>
       </section>
 
       {(r?.pending.length ?? 0) > 0 && (
@@ -394,8 +430,8 @@ function Members({ session }: { session: ListSession }) {
         </section>
       )}
       {msg && (
-        <p className="toast ok" role="status">
-          {msg}
+        <p className={`toast ${msg.ok ? "ok" : "error"}`} role={msg.ok ? "status" : "alert"}>
+          {msg.text}
         </p>
       )}
     </>

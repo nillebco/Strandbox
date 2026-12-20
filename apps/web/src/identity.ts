@@ -29,6 +29,7 @@ import {
   XNONCE_LEN,
 } from "@strandbox/crypto";
 import { getPrfOutput, PrfUnavailableError } from "@strandbox/crypto/webauthn";
+import { passkeyUnlockError } from "./errors.js";
 import { kv } from "./idb.js";
 
 export { PrfUnavailableError };
@@ -126,7 +127,13 @@ export async function unlockWithPasskey(rpId: string, file: IdentityFile): Promi
   const ids = passkeyCredentialIds(file);
   if (!ids.length) throw new Error("This identity has no passkey: use the recovery phrase.");
   const r = await getPrfOutput(rpId, ids.map(fromB64));
-  const identity = await identityFromBundle(openIdentityWithPrf(file, b64(r.credentialId), r.prfOutput));
+  let bundle: ReturnType<typeof openIdentityWithPrf>;
+  try {
+    bundle = openIdentityWithPrf(file, b64(r.credentialId), r.prfOutput);
+  } catch (e) {
+    throw passkeyUnlockError(e);
+  }
+  const identity = await identityFromBundle(bundle);
   return { identity, device: await deviceFor(identity) };
 }
 
