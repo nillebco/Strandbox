@@ -1,0 +1,13 @@
+// Cloudflare Worker with static assets only (no Worker script): serves apps/web/dist on strandbox.app.
+// https://developers.cloudflare.com/workers/static-assets/ — `_headers` in the assets directory is applied to asset
+// responses (https://developers.cloudflare.com/workers/static-assets/headers/). The custom domain is attached in the
+// dashboard. Build first: pnpm install --frozen-lockfile && pnpm --filter @strandbox/web build; deploy: npx wrangler deploy
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "strandbox",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./apps/web/dist",
+    "not_found_handling": "single-page-application"
+  }
+}

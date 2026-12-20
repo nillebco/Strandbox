@@ -1,0 +1,420 @@
+import { fingerprint } from "@strandbox/crypto";
+import { createTask, deleteTask, listTasks, setDone, setTaskField, type Task } from "@strandbox/tasks";
+import { useEffect, useReducer, useState } from "react";
+import type { ListSession } from "../session.js";
+
+type Tab = "tasks" | "members" | "sync";
+
+function useSession(s: ListSession) {
+  const [, bump] = useReducer((x: number) => x + 1, 0);
+  useEffect(() => s.subscribe(bump), [s]);
+}
+
+const myFingerprint = (s: ListSession) => fingerprint(s.engine.me.identity.edPub, s.engine.me.identity.ageRecipient).join(" ");
+
+export function ListView({ session, onBack }: { session: ListSession; onBack: () => void }) {
+  useSession(session);
+  const [tab, setTab] = useState<Tab>("tasks");
+  let name = "Strandbox list";
+  try {
+    name = session.engine.listName();
+  } catch {
+    // not admitted yet
+  }
+  const r = session.report;
+  const issues = r?.issues.length ?? 0;
+  return (
+    <>
+      <header className="listhead">
+        <button type="button" className="link" onClick={onBack}>
+          ← Lists
+        </button>
+        <h2 data-testid="list-name">{name}</h2>
+        <span className="muted small" data-testid="sync-state">
+          {session.busy ? "syncing…" : session.lastSync ? `synced ${session.lastSync.toLocaleTimeString()}` : ""}
+        </span>
+      </header>
+      {session.error && (
+        <p className="error" role="alert">
+          {session.error}
+        </p>
+      )}
+      {!session.isMember ? (
+        <Waiting session={session} />
+      ) : (
+        <>
+          <nav className="tabs">
+            {(["tasks", "members", "sync"] as const).map((t) => (
+              <button key={t} type="button" className={tab === t ? "active" : ""} onClick={() => setTab(t)}>
+                {t === "tasks"
+                  ? "Tasks"
+                  : t === "members"
+                    ? `Members${r?.pending.length ? ` (${r.pending.length})` : ""}`
+                    : `Sync${issues ? ` (${issues})` : ""}`}
+              </button>
+            ))}
+          </nav>
+          {tab === "tasks" && <Tasks session={session} />}
+          {tab === "members" && <Members session={session} />}
+          {tab === "sync" && <SyncStatus session={session} />}
+        </>
+      )}
+    </>
+  );
+}
+
+function Waiting({ session }: { session: ListSession }) {
+  return (
+    <section className="card">
+      <h3>Waiting for admission</h3>
+      <p>
+        You joined this list, but no member has admitted you yet. Read these six words to the person who invited you (by phone, in person —
+        not by copying them into the same chat as the invitation):
+      </p>
+      <p className="fingerprint" data-testid="my-fingerprint">
+        {myFingerprint(session)}
+      </p>
+      <p className="muted small">This page checks for changes every few seconds.</p>
+      <button type="button" className="secondary" onClick={() => void session.sync().catch(() => undefined)}>
+        Check now
+      </button>
+    </section>
+  );
+}
+
+function Tasks({ session }: { session: ListSession }) {
+  const [title, setTitle] = useState("");
+  const [editing, setEditing] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
+  const tasks: Task[] = listTasks(session.doc);
+  const act = (fn: (doc: typeof session.doc) => void) => session.act((e) => e.transact(fn)).catch(() => undefined);
+  return (
+    <section className="card">
+      <form
+        className="row"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const t = title.trim();
+          if (!t) return;
+          setTitle("");
+          void act((doc) => {
+            createTask(doc, { title: t });
+          });
+        }}
+      >
+        <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Add a task" aria-label="New task" maxLength={500} />
+        <button type="submit" disabled={!title.trim()}>
+          Add
+        </button>
+      </form>
+      {tasks.length === 0 && <p className="muted">Nothing to do.</p>}
+      <ul className="tasks">
+        {tasks.map((t) => (
+          <li key={t.id} className={t.done ? "done" : ""}>
+            <input
+              type="checkbox"
+              checked={t.done}
+              aria-label={`Done: ${t.title}`}
+              onChange={(e) => {
+                // read the value now: the controlled checkbox is reset before the queued write runs
+                const checked = e.target.checked;
+                void act((doc) => setDone(doc, t.id, checked));
+              }}
+            />
+            {editing === t.id ? (
+              <form
+                className="grow row"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const v = draft.trim();
+                  setEditing(null);
+                  if (v && v !== t.title) void act((doc) => setTaskField(doc, t.id, "title", v));
+                }}
+              >
+                <input
+                  className="grow"
+                  value={draft}
+                  aria-label={`Edit ${t.title}`}
+                  ref={(el) => el?.focus()}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onBlur={() => setEditing(null)}
+                />
+              </form>
+            ) : (
+              <button
+                type="button"
+                className="title grow"
+                onClick={() => {
+                  setEditing(t.id);
+                  setDraft(t.title);
+                }}
+              >
+                {t.title}
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon"
+              aria-label={`Delete ${t.title}`}
+              onClick={() => void act((doc) => deleteTask(doc, t.id))}
+            >
+              ×
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function Members({ session }: { session: ListSession }) {
+  const [email, setEmail] = useState("");
+  const [words, setWords] = useState<Record<string, string>>({});
+  const [msg, setMsg] = useState<string | null>(null);
+  const [pendingOwner, setPendingOwner] = useState(false);
+  const e = session.engine;
+  const r = session.report;
+  const iAmOwner = r?.owner === session.myId;
+  const attested = session.adapter.capabilities.attestation;
+  const emailOf = (id: string) => e.memberDoc(id)?.accounts.find((a) => a.provider === "gdrive")?.email ?? "";
+
+  useEffect(() => {
+    void session.sync({ access: true }).catch(() => undefined);
+    session.adapter.isPendingOwner(e.folder).then(setPendingOwner, () => setPendingOwner(false));
+  }, [session, e.folder]);
+
+  const run = async (label: string, fn: () => Promise<unknown>) => {
+    setMsg(null);
+    try {
+      await fn();
+      setMsg(label);
+      await session.sync({ access: true });
+    } catch {
+      // session.error shows the reason
+    }
+  };
+
+  return (
+    <>
+      <section className="card">
+        <h3>You</h3>
+        <p className="muted small">Your six words (the same in every list):</p>
+        <p className="fingerprint" data-testid="my-fingerprint">
+          {myFingerprint(session)}
+        </p>
+        {msg && <p className="ok">{msg}</p>}
+        {pendingOwner && (
+          <p>
+            You were offered the ownership of this Drive folder.{" "}
+            <button type="button" onClick={() => run("You now own the Drive folder.", () => session.adapter.acceptOwnership(e.folder))}>
+              Accept Drive ownership
+            </button>
+          </p>
+        )}
+        {!iAmOwner && (
+          <button
+            type="button"
+            className="danger"
+            onClick={() =>
+              confirm("Leave this list? You will need a new identity to come back.") &&
+              run("You left the list.", () => session.act((x) => x.leave()))
+            }
+          >
+            Leave list
+          </button>
+        )}
+      </section>
+
+      <section className="card">
+        <h3>Members</h3>
+        <ul className="members">
+          {(r?.active ?? []).map((id) => (
+            <li key={id}>
+              <div>
+                <strong>{emailOf(id) || id}</strong> {id === r?.owner && <span className="badge">owner</span>}{" "}
+                {id === session.myId && <span className="badge">you</span>}
+                <div className="muted small">{id}</div>
+              </div>
+              {iAmOwner && id !== session.myId && (
+                <div className="actions">
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() =>
+                      confirm(`Remove ${emailOf(id)}? Their Drive access is removed; the key does not change.`) &&
+                      run("Removed.", () => session.act((x) => x.remove(id)))
+                    }
+                  >
+                    Remove
+                  </button>
+                  <button
+                    type="button"
+                    className="danger"
+                    onClick={() =>
+                      confirm(`Remove ${emailOf(id)} and rotate the key? They cannot decrypt anything written from now on.`) &&
+                      run("Removed; key rotated.", () => session.act((x) => x.remove(id, { rotate: true })))
+                    }
+                  >
+                    Remove + rotate
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() =>
+                      confirm(
+                        `Make ${emailOf(id)} the owner of this list? You will no longer be able to remove members or rotate the key.`,
+                      ) &&
+                      run("Ownership transferred. Drive ownership of the folder was offered too.", async () => {
+                        await session.act((x) => x.transfer(id));
+                        if (emailOf(id)) await session.adapter.offerOwnership(e.folder, emailOf(id)).catch(() => undefined);
+                      })
+                    }
+                  >
+                    Make owner
+                  </button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+        {iAmOwner && (
+          <button
+            type="button"
+            className="secondary"
+            onClick={() =>
+              confirm("Rotate the list key? (after losing a device, for example)") &&
+              run("Key rotated.", () => session.act((x) => x.rotate()))
+            }
+          >
+            Rotate key
+          </button>
+        )}
+      </section>
+
+      <section className="card">
+        <h3>Invite</h3>
+        <form
+          className="row"
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            const m = email.trim();
+            if (!m) return;
+            void run(
+              `Shared with ${m}. They will get an email from Google Drive; then they open Strandbox and choose the folder.`,
+              async () => {
+                await session.act((x) => x.invite(m));
+                setEmail("");
+              },
+            );
+          }}
+        >
+          <input
+            type="email"
+            value={email}
+            onChange={(ev) => setEmail(ev.target.value)}
+            placeholder="friend@gmail.com"
+            aria-label="Email to invite"
+          />
+          <button type="submit" disabled={!email.trim()}>
+            Invite
+          </button>
+        </form>
+      </section>
+
+      {(r?.pending.length ?? 0) > 0 && (
+        <section className="card">
+          <h3>Waiting for admission</h3>
+          {!attested && (
+            <p className="muted small">
+              Ask each person for the six words their Strandbox shows, through a channel you trust (call, in person), and type them here.
+            </p>
+          )}
+          <ul className="members">
+            {r?.pending.map((p) => (
+              <li key={p.memberId}>
+                <div>
+                  <strong>{p.email || p.memberId}</strong>
+                  <div className="muted small">
+                    {p.reason === "fingerprint confirmation required" || p.reason === "ok" ? p.memberId : p.reason}
+                  </div>
+                </div>
+                <form
+                  className="row"
+                  onSubmit={(ev) => {
+                    ev.preventDefault();
+                    void run("Admitted.", () => session.act((x) => x.admit(p.memberId, attested ? undefined : (words[p.memberId] ?? ""))));
+                  }}
+                >
+                  {!attested && (
+                    <input
+                      value={words[p.memberId] ?? ""}
+                      onChange={(ev) => setWords({ ...words, [p.memberId]: ev.target.value })}
+                      placeholder="their six words"
+                      aria-label={`Six words of ${p.email}`}
+                      autoComplete="off"
+                    />
+                  )}
+                  <button type="submit" disabled={!attested && !(words[p.memberId] ?? "").trim()}>
+                    Admit
+                  </button>
+                </form>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+    </>
+  );
+}
+
+function SyncStatus({ session }: { session: ListSession }) {
+  const r = session.report;
+  return (
+    <section className="card">
+      <h3>Sync</h3>
+      <dl className="kv">
+        <dt>Last sync</dt>
+        <dd>{session.lastSync?.toLocaleString() ?? "never"}</dd>
+        <dt>Epoch</dt>
+        <dd className="mono">{r?.epoch ?? "merge pending"}</dd>
+        <dt>Drive folder</dt>
+        <dd>
+          <a href={`https://drive.google.com/drive/folders/${session.engine.folder.id}`} target="_blank" rel="noreferrer">
+            open in Drive
+          </a>
+        </dd>
+      </dl>
+      <button type="button" className="secondary" onClick={() => void session.sync({ access: true }).catch(() => undefined)}>
+        Sync now
+      </button>
+      <h4>Access without a key</h4>
+      {session.access === null ? (
+        <p className="muted">Access list unavailable.</p>
+      ) : session.access.length === 0 ? (
+        <p className="muted">Only members have access to the folder.</p>
+      ) : (
+        <ul>
+          {session.access.map((a) => (
+            <li key={a.accountId}>
+              {a.email ?? a.accountId} has access to the Drive folder but is not a member (they only see ciphertext).
+            </li>
+          ))}
+        </ul>
+      )}
+      <h4>Issues</h4>
+      {(r?.issues.length ?? 0) === 0 ? (
+        <p className="muted">None.</p>
+      ) : (
+        <ul className="issues">
+          {r?.issues.map((i) => (
+            <li key={`${i.path}:${i.line ?? 0}:${i.reason}`}>
+              <span className="mono">{i.path}</span>
+              {i.line ? `:${i.line}` : ""} — {i.reason}
+            </li>
+          ))}
+        </ul>
+      )}
+      {(r?.repaired.length ?? 0) > 0 && <p className="ok">Repaired: {r?.repaired.join(", ")}</p>}
+    </section>
+  );
+}

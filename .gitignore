@@ -8,3 +8,8 @@ __pycache__/
 dist/
 coverage/
 *.zip
+.env.local
+.env.*.local
+test-results/
+playwright-report/
+.wrangler/
