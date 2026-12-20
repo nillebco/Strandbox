@@ -1,18 +1,21 @@
 # Strandbox POC report — milestones J0 and J1 (offline)
 
-Last updated: 2026-12-20. Scope: J0 and J1, entirely offline. Dropbox, Drive, ntfy, the React UI and the MCP server are out of scope.
+Last updated: 2026-12-20 (format v2). Scope: J0 and J1, entirely offline. Dropbox, Drive, ntfy, the React UI and the MCP server are out of scope.
 
 ## Summary
 
 | | Result |
 |---|---|
-| `pnpm test` | **50 Vitest tests green** (crypto 10, core 13, tasks 5, storage-memory 1, simulation 21 including the simulation with the Python agent) |
-| `cd python && uv run pytest` | **42 tests green** (including Hypothesis, 150 examples, and the shared-vector tests) |
+| `pnpm test` | **86 Vitest tests green** (crypto 10, core 28, tasks 5, storage-memory 1, simulation 42 including the simulations with the Python agent) |
+| `cd python && uv run pytest` | **71 tests green** (including Hypothesis and the shared-vector tests, v1 and v2) |
 | `pnpm typecheck`, `pnpm lint` (Biome), `ruff check`, `ruff format --check` | green |
 | TS ↔ Python interoperability | primitives and signed documents are **identical byte for byte**; lists written by one side are read by the other with an identical state, for two different domains; both sides reject tampered lines the same way |
-| Upstream defect found | **pycrdt 0.14.13 (yrs)** loses updates received out of order when several are waiting for their dependencies. Hypothesis found it; it is worked around and covered by a regression test (§ 5) |
+| File format | **v2** since the membership-hardening work (§ 3); v1 lists stay readable through a frozen read-only reader |
+| Upstream defect found | **pycrdt 0.14.13 (yrs)** loses updates received out of order when several are waiting for their dependencies. Hypothesis found it; it is worked around and covered by a regression test (§ 6) |
 
 ## 1. What was built, per milestone
+
+> This section describes the milestones as first delivered, with format v1. What format v2 changed in the kernel is in § 3.
 
 ### J0 — Format and core
 
@@ -78,19 +81,51 @@ J1 acceptance criteria:
 - **Language and license.** Docs, code comments, test names, error messages and CLI help are in English. MIT license (`LICENSE`, `"license": "MIT"` in every `package.json`, `license = "MIT"` in `pyproject.toml`).
 - **Not done:** snapshot hooks. Snapshots are still a v2 item; the kernel has no extension point for them yet.
 
-## 3. Results of the "to verify" items
+## 3. Format v2 — membership hardening (2026-12-20)
+
+Proposal: `docs/proposals/0001-membership-hardening.md`. Normative text: `docs/FORMAT.md` (v2). The list stays **one shared folder**; per-member folders and MLS over a relay remain possible later format versions.
+
+What changed, per issue of the previous report:
+
+1. **Concurrent removals** — closed.
+   - Epochs are content-addressed (`e_…` = hash of the epoch's cause). A removal creates `hash(parent, removal entry)`; a merge epoch is `hash(sorted parents)` and therefore the same epoch for everyone who merges the same heads.
+   - Key files are write-once at `keys/<epoch-id>/<key-id>/<member-id>.age`, written with the new create-only mode of `StorageAdapter.write`. An epoch can have several candidate keys; lines name their key and writers use the lowest key id.
+   - Any client that sees several heads declares their merge before writing. Members of the merge = intersection of the parents' members = union of the removals.
+   - Convergence is argued in FORMAT.md § 8.4 and tested: unit tests and property tests on the membership function (state independent of reading order, 300 random histories; merging the heads leaves one head), TS+TS and TS+Python simulations where two members remove concurrently and both merge concurrently.
+2. **Writes after removal** — closed for log lines and for membership entries, with one residual case (seniority, below).
+   - A `remove` entry carries a `cutoff` (last accepted `seq` + hash for each device of the removed member) and `seen` (the membership heads the author had accepted). Lines beyond the cutoff are rejected whatever epoch they claim; the removed member's late `admit` entries do not enter later epochs; its late `remove` entries are void.
+   - Old-epoch lines of remaining members are accepted unless the author's own checkpoint shows it had seen the epoch superseded (`stale epoch`). Devices must checkpoint when their membership view changes, which makes "had not seen the removal" verifiable.
+   - A removal can reject lines a client had already applied; the engine then rebuilds the document (`engine.doc` is replaced).
+3. **Truncated / deleted logs** — detected and repaired, not prevented (inherent to one shared folder).
+   - Each client keeps the raw signed lines it accepted (`LocalStore`; in memory by default, a directory for the CLI) and reports `file truncated`, `chain diverged` or `file missing` while still serving its copy.
+   - Signed checkpoints carry the heads seen for every file, so a new client can prove a truncation it never witnessed.
+   - The owning device rewrites its own file automatically at its next sync. Another member can republish the verbatim signed lines only as an explicit action (`restoreFile` / `strandbox-tasks restore`) and only when the remote file is a strict prefix of its copy. Automatic republication by non-owners was rejected: it would make every file multi-writer, and a whole-file rewrite racing with the returning owner can drop the owner's newer lines.
+
+**Decision that goes beyond the brief — seniority.** The v1 rule "in a mutual removal both apply" turned out to be unsafe once removals carry `seen`/`cutoff`: the retaliating side chooses its own declarations and could use them to drop every other member, or every line its remover ever wrote. One side has to win and the loser must not be able to choose, so v2 settles a mutual removal by seniority (admission depth from the creator, then member id). Consequences: a removed member cannot answer a senior's removal; **a senior member can always answer a junior's removal with one that wins, so the creator cannot be removed by protocol alone**; a concurrent third-party removal by a member who is being removed at the same time is dropped. This is a rights-model choice the product owner should confirm; an explicit owner role would be the cleaner long-term answer.
+
+**v1 readability.** Kept, as a frozen copy rather than a dual-version engine: `packages/core/src/v1/` and `python/src/strandbox/v1/` are the previous kernel files with every write path disabled (about 900 lines per language, no new logic). The v1 vectors moved to `test-vectors/v1/` byte-for-byte and are still read by both languages (55 of the tests above). A v1 list cannot be written or upgraded in place; the v2 engine refuses it with an explicit message.
+
+**Not done / limits.**
+
+- Snapshots (and snapshot hooks) are still not implemented; new members therefore still receive every key of every epoch (FORMAT.md decision 26).
+- Member documents (`members/<id>.json`) are not covered by the local copy or by checkpoints: another member can delete one or roll it back to an older signed version. A deleted document makes its owner's files unverifiable until it is rewritten.
+- Every sync recomputes membership and acceptance from all entries (no incremental path), and the Python engine re-applies all accepted updates because of the pycrdt defect (§ 6). Fine for small lists, not measured beyond the tests.
+- Create-only is enforced by the test adapters; on real providers it has to be mapped to the provider's conditional write (to verify in J2).
+- The periodic checkpoint cadence (every 16 operation lines) is arbitrary.
+
+## 4. Results of the "to verify" items
 
 | Spec item | Result | How |
 |---|---|---|
 | age-encryption: X25519 support in the browser | **Verified** | Headless Chrome 158: native WebCrypto X25519 available, age round trip OK. age-encryption 0.3.1 falls back to `@noble/curves` when WebCrypto X25519 is missing (`ReferenceError` / `NotSupportedError`). `generateX25519Identity()` must be called explicitly: 0.3 can also produce hybrid post-quantum identities (`age1pq…`) that pyrage 1.4 cannot read, and the format refuses them. |
-| Byte-for-byte TS ↔ Python compatibility | **Verified** for everything deterministic | Identical byte for byte: JCS (including non-ASCII keys, with UTF-16 ordering for emoji, and control escapes), Ed25519, XChaCha20-Poly1305 (`@noble/ciphers` = libsodium `crypto_aead_xchacha20poly1305_ietf`), HKDF, BIP39, identifiers, ULID, log lines, membership entries, member documents. age is randomized: cross-decryption verified in both directions. Yjs/yrs: update bytes differ (not required), states are identical. Two differences to know about: pycrdt reads Yjs numbers as floats (normalized in the state view), and the out-of-order defect (§ 5). |
+| Byte-for-byte TS ↔ Python compatibility | **Verified** for everything deterministic | Identical byte for byte: JCS (including non-ASCII keys, with UTF-16 ordering for emoji, and control escapes), Ed25519, XChaCha20-Poly1305 (`@noble/ciphers` = libsodium `crypto_aead_xchacha20poly1305_ietf`), HKDF, BIP39, identifiers, ULID, log lines, membership entries, member documents. age is randomized: cross-decryption verified in both directions. Yjs/yrs: update bytes differ (not required), states are identical. Two differences to know about: pycrdt reads Yjs numbers as floats (normalized in the state view), and the out-of-order defect (§ 6). |
 | Playwright E2E: PRF in Chromium's virtual authenticator | **Verified at the CDP level** | `WebAuthn.addVirtualAuthenticator` with `hasPrf: true` (Chrome 158): `prf.enabled = true` at creation, stable 32-byte output for a given salt; with `hasPrf: false`: `enabled = false`, no result. Playwright is not installed here, but it drives the same CDP: feasible. |
 | Dropbox: quotas and "development" status, sharing outside the app folder | **Not verified** | No access to those websites from the build environment. To do before J2 (official docs, URL cited in the PR). |
 | Drive: `drive.file` on a shared folder opened through the Picker; exact author fields | **Not verified** | Same, before J4. |
 
-## 4. Deviations from the spec
+## 5. Deviations from the spec
 
-Details are in `docs/FORMAT.md` § 13. They are additions the spec did not specify, except no. 7, which is a real choice to validate:
+Details are in `docs/FORMAT-v1.md` § 13 and `docs/FORMAT.md` § 13. The list below is the v1 state; items 6, 8 and the "cross-removals both apply" rule were replaced by format v2 (§ 3). They are additions the spec did not specify, except no. 7, which is a real choice to validate:
 
 1. **Domain separation** of signatures (`strandbox/v1/<kind>\n` + JCS).
 2. **AAD** of line encryption: list, device, epoch, seq.
@@ -101,7 +136,7 @@ Details are in `docs/FORMAT.md` § 13. They are additions the spec did not speci
 7. **On admission, the admitting member wraps the keys of every epoch it holds.** The spec says "same epoch, new wrap": taken literally, a member admitted at epoch 2 could not decrypt epoch-1 lines, hence could not rebuild the Yjs state as long as snapshots (v2) do not exist. Consequence to accept: a new member sees the whole history, including deleted content still present in Yjs. **To be decided.**
 8. Non-decreasing epoch within a file (added rule).
 9. No re-admission of a removed member in v1.
-10. X25519 age identities only (see § 3).
+10. X25519 age identities only (see § 4).
 11. **HKDF on the Python side**: PyNaCl exposes neither HKDF nor HMAC. HKDF (RFC 5869) is therefore composed on the standard library's `hmac`/`hashlib`, a deliberate exception to the "PyNaCl and pyrage only" rule. It is a composition of primitives, not a home-made primitive; it is checked by RFC 5869 test case 1 and by the vectors shared with `@noble/hashes`. Alternative: `cryptography` (not allowed by the rule).
 12. Encoding libraries added: `@scure/base`, `@scure/bip39` (same author as @noble), `canonicalize` (JCS); in Python, `rfc8785` (JCS) and `mnemonic` (BIP39). The recovery phrase is a plain BIP39 encoding of the 32 bytes (no BIP39 PBKDF2).
 13. `StorageAdapter`:
@@ -123,29 +158,38 @@ Details are in `docs/FORMAT.md` § 13. They are additions the spec did not speci
     - `docs/THREAT_MODEL.md`;
     - a real fractional index (`order` defaults to the ULID).
 
-## 5. pycrdt / yrs defect (observed)
+## 6. pycrdt / yrs defect (observed)
 
 With pycrdt 0.14.13, if the updates `u3` (delete T1) and `u2` (create T2) are applied before `u1` (create T1), the `deleted` value of T1 is lost: 58 permutations out of 120 give a wrong state in a 5-update case. Yjs (TS) does not have this defect; a regression test checks it. Workaround: `strandbox.ydoc.apply_updates` re-applies every known update (an idempotent operation) until the state vector and the generic state view are stable. `pycrdt.merge_updates` also fixes the case. The test `test_pycrdt_out_of_order_defect_is_worked_around` will fail the day the defect is fixed upstream: the workaround can then be removed. Cost: the Python engine re-applies the whole history at each sync that brings something new, O(n). **To be reported upstream** (pycrdt / y-crdt) with this minimal case.
 
-## 6. Open questions and identified risks
+## 7. Open questions and identified risks
 
-- **Concurrent removals**: two clients can create the same epoch with different keys, and write the same `keys/<e>/<m>.age` file (the only exception to "one file = one writer"). Both removals apply, but a member can end up with the "wrong" key for the epoch. Lead: name the files `keys/<epoch>/<author>/<member>.age` and break ties deterministically (smallest `member-id`).
-- **Back-dated lines from a removed member**: the spec only ignores lines whose epoch is later than the removal. A removed member who keeps write access (failed unshare, folder copied elsewhere) can still append lines at the previous epoch, and they would be accepted. Only the provider-side `unshare` prevents it. Lead: the `remove` entry records, for each device of the removed member, the last `seq` and `prev` seen, and whatever comes after is ignored.
-- **Deletion or truncation by a member**: signatures prevent tampering, but a member with write access to the shared folder can delete or truncate someone else's log. Clients that had already read it keep the state; a new client loses those operations, and a truncation is reported as "file truncated". Leads: compare each `log/` file's `modifiedBy` with the account of the device's owner (detection), and snapshots (v2).
-- **Plaintext metadata**: `membership/` (invited emails, admission graph) and `members/` (emails, accounts) are readable by the provider. This is consistent with what the provider already knows through sharing, but it belongs in `THREAT_MODEL.md`.
-- **Scaling**: every member reads every other member's log, and admission wraps one key file per member per epoch; the design targets small groups.
-- Spec open questions still open: owner role, compaction/snapshots, revoking a device without removing the member, the agent's rights (it holds the list key: read-only can only be a convention).
+Closed by format v2 (§ 3):
+
+- ~~Concurrent removals writing the same key file~~ — sibling epochs, merge epoch, write-once key files.
+- ~~Back-dated lines from a removed member~~ — removal cutoff, per-epoch membership, void late removals.
+- ~~Deletion or truncation going unnoticed~~ — local copies, checkpoints, owner repair, explicit restore. Still **detected, not prevented**: if nobody online holds the lines, they are gone.
+
+Still open:
+
+- **Rights model.** Seniority settles mutual removals (§ 3) and gives the creator a de facto veto; whether to make this an explicit owner role is a product decision.
+- **A remover's declarations are trusted.** A stale or malicious (still active) remover can, through `seen` and `cutoff`, drop members it had not seen admitted (they are re-admitted by the normal check) and lines of the removed member it had not read.
+- **A remaining member can hide its view.** The stale-epoch rule relies on the author's own checkpoints; a modified client that never checkpoints can keep writing at an old epoch, whose key the removed member knows.
+- **Member documents** can be deleted or rolled back by another member (see § 3, limits).
+- **Plaintext metadata**: `membership/` (invited emails, admission graph, epoch DAG), `members/` (emails, accounts) and checkpoints (who had seen what) are readable by the provider. To be written up in `THREAT_MODEL.md`.
+- **Scaling**: every member reads every other member's log, checkpoints grow with the number of devices, and admission wraps one key file per member per epoch key; the design targets small groups. Beyond that, MLS with a relay is the direction (proposal 0001).
+- Spec open questions still open: compaction/snapshots, revoking a device without removing the member, the agent's rights (it holds the list key: read-only can only be a convention).
 - POC: the `rev` of `LocalDirAdapter` is a content hash, and the export/import with the in-memory cloud rewrites the whole folder.
 
-## 7. Suggested next steps (J2 — Dropbox MVP)
+## 8. Suggested next steps (J2 — Dropbox MVP)
 
 1. **Before writing code**: check the official Dropbox documentation, and cite the URLs in the PR:
    - quotas and "development" status;
    - full Dropbox scope and sharing a folder outside the app folder;
-   - `sharing/add_folder_member`, `sharing_info.modified_by` (presence and format of the `account_id`), `files/list_folder/longpoll`, `rev` in `update` mode;
+   - `sharing/add_folder_member`, `sharing_info.modified_by` (presence and format of the `account_id`), `files/list_folder/longpoll`, `rev` in `update` mode, and `mode: add` with `autorename: false` for create-only writes;
    - stability of `shared_folder_id` from one member to another.
 2. `packages/storage-dropbox`: OAuth 2 PKCE with refresh token and multiple accounts; `FolderRef` = `shared_folder_id`; `listAccess` through `sharing/list_folder_members`; `watch` through longpoll. Add integration tests behind an environment variable.
-3. Decide on deviations 7 (history given to new members) and 11 (Python HKDF), then record the decisions in FORMAT.md.
+3. Confirm or replace the seniority rule (§ 3), and decide on deviation 11 (Python HKDF); record the decisions in FORMAT.md.
 4. Minimal `apps/web` (React + Vite): PRF passkey through `@strandbox/crypto/webauthn` (explicit refusal without PRF), IndexedDB cache (Yjs state + cursors), 500 ms debounce, display of issues and of access without a key.
 5. Playwright E2E with the virtual authenticator (`hasPrf: true`), starting from `scripts/browser-check/`. J2 criteria to automate: "a task shows up in under 10 s" and "no plaintext title in the folder" (already checked on `storage-memory` and on the local directory).
-6. Report the pycrdt defect upstream. Write `docs/THREAT_MODEL.md` (§ 6).
+6. Report the pycrdt defect upstream. Write `docs/THREAT_MODEL.md` (§ 7).

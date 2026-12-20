@@ -154,24 +154,41 @@ The state is the least fixed point of the following rules over all chain-valid e
 
 Because epoch ids are hashes of their causes, the epochs form a DAG and rules 1–5 are monotone: accepting more entries never invalidates an accepted one.
 
-### 8.3 Late removals by a removed member
+### 8.3 Late removals by a removed member, and seniority
 
 A removed member who still has write access to the folder can append entries at an epoch where it was still a member. Rule 4 already keeps its late `admit` entries out of the new epoch (they are not within `seen`). Its late `remove` entries would create sibling epochs; they are **voided** as follows.
 
-For two `remove` entries `e` and `r` (different epochs): `r` *cuts* `e` iff `r.member = e.by`, `e` is not within `r.seen`, and `e.member ≠ r.by`. The last condition exempts **mutual removals** (A removes B while B removes A), which cannot be told apart from honest concurrency and both apply.
+**Seniority.** `depth(creator) = 0`; `depth(m) = 1 + min depth(author)` over the accepted `admit` entries of `m` (any epoch). Member `a` is *senior* to `b` iff `(depth(a), a) < (depth(b), b)` (depth first, then the member ids as strings). Seniority cannot be changed by the member itself after it joined.
+
+For two `remove` entries `e` and `r` (different entries): `r` **cuts** `e` iff
+
+- `r.member = e.by` (r removes the author of e), and
+- `e` is not within `r.seen` (the author of r had not seen e), and
+- not (`e.member = r.by` and `e.by` is senior to `r.by`).
+
+The last condition is the **mutual removal** case (A removes B while B removes A): the two entries cannot be told apart from a retaliation written afterwards, and the declarations (`seen`, `cutoff`) of the two sides cannot both be trusted, so exactly one side must win and it must not be choosable by the loser: **the senior member's removal stands and the junior's is void**.
 
 ```
 valid = ∅, void = ∅
 repeat
   for every undecided remove entry e:
     C = { r not in void : r cuts e }
-    if C = ∅            → e becomes valid
+    if C = ∅              → e becomes valid
     else if C ∩ valid ≠ ∅ → e becomes void
-until nothing changes
-every entry still undecided becomes valid
+  if nothing changed and some entries are undecided:
+    the undecided entry whose author is most senior becomes valid
+    (same author: lowest device id, then lowest seq)
+until every entry is decided
 ```
 
-An epoch is **ignored** iff it was created by a void entry or has an ignored parent. Ignored epochs never become current, and lines written at them are not accepted (§ 9.3). (The undecided remainder can only be a ring of three or more members each removing the next one concurrently; all of them apply.)
+An epoch is **ignored** iff it was created by a void entry or has an ignored parent. Ignored epochs never become current, lines written at them are not accepted (§ 9.3), and the `cutoff` of a void entry is not applied.
+
+Consequences, all deliberate:
+
+- a removed member cannot remove third parties afterwards, and cannot undo or answer the removal by a senior;
+- a **concurrent** removal of a third party by a member who is being removed at the same time is void too (it is indistinguishable from a late one); the remaining members redo it if they want it;
+- a senior member can always answer a junior's removal with a removal that wins. In particular **the creator cannot be removed against its will by protocol alone**; removing a senior relies on the provider-side `unshare`;
+- the "nothing changed" branch only fires for a ring of three or more members each removing the next one concurrently.
 
 ### 8.4 Current epoch and merge rule
 
@@ -307,7 +324,7 @@ Decisions 1–16 of version 1 are in [FORMAT-v1.md § 13](FORMAT-v1.md); those t
 | 19 | Key files | `keys/<epoch-id>/<key-id>/<member-id>.age`, create-only, several keys per epoch, lowest `key-id` for writing (§ 7) | no path is written with two different contents; concurrent key publication converges without coordination |
 | 20 | Concurrent removals | sibling epochs, then a merge epoch whose id depends only on its parents; member set = intersection of the parents' members = union of removals (§ 8.2, § 8.4) | deterministic, coordination-free, convergence argument in § 8.4 |
 | 21 | Membership per epoch | `members(E)` is computed along the epoch DAG; a `remove` entry commits to the membership heads it saw (`seen`) | a removed member's late `admit` cannot leak into later epochs |
-| 22 | Late removals by a removed member | voided unless mutual (§ 8.3) | bounds what a removed member with leftover write access can do; mutual removal is indistinguishable from honest concurrency, so the remover can be removed in return (an owner role would close this; still open) |
+| 22 | Late removals by a removed member; mutual removal | late removals are void; in a mutual removal the senior member wins (§ 8.3). This replaces the v1 rule "both removals apply" | bounds what a removed member with leftover write access can do. "Both apply" was unsafe: the retaliating side chooses its own `seen`/`cutoff`, and could use them to drop every other member or every line of its remover. A non-grindable order is needed; seniority gives one, at the price of a soft hierarchy (the creator cannot be removed by protocol alone). An explicit owner role remains an open question |
 | 23 | Removal cutoff for `log/` | per-device `[seq, hash]` in the `remove` entry; maximum over concurrent removals (§ 9.3) | a removed member cannot add lines at any epoch; using the maximum never un-accepts a line a remover had accepted |
 | 24 | Old-epoch lines of remaining members | accepted unless the author's own checkpoint shows it had seen the epoch superseded (§ 9.3) | "had not seen the removal" becomes verifiable; a member that hides its view is not prevented from writing at an old epoch (it is a trusted member, and the key it uses is known to the removed member — see proposal) |
 | 25 | Truncation and deletion | detected (local copy, checkpoints), not prevented; owner repairs automatically; others restore only explicitly and only prefix-extending (§ 10) | a shared folder cannot enforce per-file write rights; see § 10.3 for why non-owner repair is not automatic |

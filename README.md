@@ -7,9 +7,9 @@ Strandbox is split in two layers:
 - a **kernel** (the SDK): identities, members, key epochs, key wrapping with [age](https://age-encryption.org), signed hash-chained logs, a sync engine and a storage-adapter interface. It is generic over a `Y.Doc` and knows nothing about what a list contains;
 - **domains** built on it. The first one is **tasks**: a shared to-do list, usable from TypeScript and from a Python agent/CLI.
 
-> **Status: proof of concept.** Milestones J0 (format and core) and J1 (crypto) are implemented and tested end to end **offline**, against an in-memory storage adapter and a local-directory adapter. There is no Dropbox/Drive adapter, no notifier, no web UI and no MCP server yet. The format may still change. Not audited — do not use it for real secrets.
+> **Status: proof of concept.** Milestones J0 (format and core) and J1 (crypto) are implemented and tested end to end **offline**, against an in-memory storage adapter and a local-directory adapter, with **format v2** (membership hardening). There is no Dropbox/Drive adapter, no notifier, no web UI and no MCP server yet. The format may still change. Not audited — do not use it for real secrets.
 
-- File format v1 (authoritative): [`docs/FORMAT.md`](docs/FORMAT.md)
+- File format v2 (authoritative): [`docs/FORMAT.md`](docs/FORMAT.md); why v2: [`docs/proposals/0001-membership-hardening.md`](docs/proposals/0001-membership-hardening.md); frozen v1: [`docs/FORMAT-v1.md`](docs/FORMAT-v1.md)
 - Original design spec (historical): [`docs/SPEC.md`](docs/SPEC.md)
 - What was built, deviations, open issues, next steps: [`REPORT.md`](REPORT.md)
 - Rules for coding agents: [`CLAUDE.md`](CLAUDE.md)
@@ -21,14 +21,17 @@ packages/
   crypto/          @strandbox/crypto — identity (age X25519 + Ed25519), device key, recovery key (BIP39),
                    KEK = HKDF(WebAuthn PRF), identity.enc, per-epoch list key wrapped with age,
                    XChaCha20-Poly1305, JCS, fingerprint, thin WebAuthn PRF browser wrapper (untested in CI)
-  core/            @strandbox/core — the kernel: StorageAdapter interface, list.json / members / membership / log
-                   formats and validation, AppSpec, generic Y.Doc helpers, ListEngine (sync engine)
+  core/            @strandbox/core — the kernel: StorageAdapter interface (with create-only writes), list.json / members /
+                   membership / log formats and validation, content-addressed epochs and the membership state,
+                   AppSpec, generic Y.Doc helpers, ListEngine (sync engine), local copy of signed lines;
+                   src/v1/ is the frozen read-only reader for format v1
   tasks/           @strandbox/tasks — tasks domain: Y.Doc schema, create/set/done/delete, materialized view
   storage-memory/  @strandbox/storage-memory — in-memory adapter (rev, attested modifiedBy, sharing, listAccess)
-  simulation/      multi-client simulations, interop tests, test-vector generator, test-only "kvnotes" domain
+  simulation/      multi-client simulations (incl. concurrent removals, cutoff, truncation/repair), interop tests,
+                   test-vector generator, test-only "kvnotes" domain
 python/            uv project "strandbox": kernel package `strandbox` (pycrdt, pyrage, PyNaCl) and domain
                    package `strandbox_tasks` (operations API + `strandbox-tasks` CLI)
-test-vectors/      frozen vectors read by both implementations (test keys only)
+test-vectors/      frozen vectors read by both implementations (test keys only): v1/ (frozen) and v2/
 scripts/browser-check/   manual check in headless Chrome (virtual authenticator PRF, age in the browser)
 ```
 
@@ -59,7 +62,7 @@ cd python && uv run ruff check . && uv run ruff format --check .
 node scripts/browser-check/run.mjs    # optional, needs Chrome (CHROME=/path/to/chrome)
 ```
 
-At the time of the last report: **50 Vitest tests** and **42 pytest tests**, all green.
+At the time of the last report: **86 Vitest tests** and **71 pytest tests**, all green.
 
 ## Using the kernel
 
@@ -81,9 +84,17 @@ console.log(listTasks(list.doc));
 
 Opening a list with the wrong `AppSpec` (unknown `app.id` or `app.schema` in `list.json`) throws `UnsupportedAppError` before anything is written.
 
+What the kernel guarantees since format v2 (details and limits in [`docs/FORMAT.md`](docs/FORMAT.md) § 7–10):
+
+- **Concurrent removals converge.** Epochs are identified by a hash of their cause; two concurrent removals give two sibling epochs, and the first writer declares their merge epoch (same id for everyone). Key files are write-once (`keys/<epoch-id>/<key-id>/<member-id>.age`).
+- **A removed member cannot keep writing.** A removal records a cutoff for each of its devices; anything beyond is rejected whatever epoch it claims, and its late membership entries have no effect. `report.issues` says `beyond removal cutoff`.
+- **Truncation is detected and repaired.** Clients keep the signed lines they accepted (pass a `store` to keep them across restarts) and write signed checkpoints. A shrunken, diverged or deleted log gives a `file truncated` / `chain diverged` / `file missing` issue, the client keeps serving its copy, and the owning device rewrites its file at its next sync (`report.repaired`).
+- `list.sync()` only reads (and repairs own files). `list.maintain()` — called by every write — merges sibling epochs and tops up key files. `list.epoch` is `null` while a merge is pending.
+- A list in format v1 is opened read-only with `v1.ListEngine` (`import { v1 } from "@strandbox/core"`).
+
 ## The `strandbox-tasks` CLI (Python)
 
-In this POC a list lives in a **local directory** that mimics a provider (list files + `.meta/` for the ACL and the simulated `modifiedBy` attestation). The agent "home" holds `config.json`, `identity.enc` (encrypted, unlocked with the recovery key — no passkey on a CLI) and `device.key` (dedicated device key, mode 0600).
+In this POC a list lives in a **local directory** that mimics a provider (list files + `.meta/` for the ACL and the simulated `modifiedBy` attestation). The agent "home" holds `config.json`, `identity.enc` (encrypted, unlocked with the recovery key — no passkey on a CLI), `device.key` (dedicated device key, mode 0600) and `store/<list_id>/` (local copy of the signed lines, used to detect truncation and to repair the agent's own files).
 
 ```bash
 cd python
@@ -101,15 +112,17 @@ uv run strandbox-tasks done /tmp/home-list "$ID"
 uv run strandbox-tasks list /tmp/home-list            # or --json, --all (includes deleted tasks)
 uv run strandbox-tasks delete /tmp/home-list "$ID"
 
-# 3. sync and checks: issues, pending invitees, accounts with access but no key
-uv run strandbox-tasks sync /tmp/home-list
+# 3. sync and checks: epoch, issues, repaired files, pending invitees, accounts with access but no key
+uv run strandbox-tasks sync /tmp/home-list            # --maintain also merges sibling epochs and tops up keys
+uv run strandbox-tasks checkpoint /tmp/home-list      # sign the heads seen so far (makes truncation provable)
+uv run strandbox-tasks restore /tmp/home-list log/<device-id>.jsonl   # explicit restore of someone else's truncated file
 uv run strandbox-tasks state /tmp/home-list           # canonical state (JCS), used for interop
 
 # 4. members
 uv run strandbox-tasks invite /tmp/home-list bob@example.com
 uv run strandbox-tasks join  /tmp/home-list           # invitee side: writes members/<id>.json
 uv run strandbox-tasks admit /tmp/home-list           # checks modifiedBy + invitation + signature, wraps the key
-uv run strandbox-tasks remove /tmp/home-list <member-id>   # new epoch, new key for the remaining members
+uv run strandbox-tasks remove /tmp/home-list <member-id>   # new epoch (prints its id), new key for the remaining members
 uv run strandbox-tasks whoami                         # member-id, device-id, fingerprint (6 words)
 ```
 
