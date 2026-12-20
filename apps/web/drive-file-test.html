@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>drive.file test · Strandbox</title>
+    <meta name="robots" content="noindex" />
+    <meta name="referrer" content="no-referrer" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/legal.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Does <code>drive.file</code> cover a shared list?</h1>
+      <p>
+        This page signs in with the limited Google Drive access (<code>drive.file</code>), lets you pick a Strandbox list folder, then
+        tries to list and read every file in it. The question: can it read the files <strong>other members</strong> wrote?
+      </p>
+      <p class="muted">
+        Nothing is stored or sent anywhere except to Google. File contents are only checked for readability (first byte), never shown.
+        Use a list shared with someone else, for example one where another member already joined.
+      </p>
+      <p><button id="run" type="button">Sign in and pick a list folder</button></p>
+      <p id="status" class="muted" role="status"></p>
+      <p id="error" role="alert"></p>
+      <p id="verdict" style="font-weight: 600; font-size: 1.1rem"></p>
+      <table>
+        <thead>
+          <tr><th>File</th><th>Owner</th><th>Readable</th></tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <p class="muted"><a href="/">Back to Strandbox</a></p>
+    </main>
+    <script type="module" src="/src/drive-file-test.ts"></script>
+  </body>
+</html>
