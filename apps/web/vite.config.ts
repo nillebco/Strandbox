@@ -15,8 +15,11 @@ function serviceWorker(): Plugin {
     apply: "build",
     generateBundle(_opts, bundle) {
       const publicFiles = readdirSync(join(__dirname, "public")).filter((f) => !f.startsWith("_"));
+      // standalone pages of public/ (e.g. prf-test.html) are not cached: Cloudflare redirects /x.html to /x, and a
+      // redirected response cannot answer a navigation; the worker lets them go to the network
+      const pages = publicFiles.filter((f) => f.endsWith(".html")).flatMap((f) => [`/${f}`, `/${f.slice(0, -5)}`]);
       const shell = ["/", ...Object.keys(bundle).map((f) => `/${f}`), ...publicFiles.map((f) => `/${f}`)].filter(
-        (f) => f !== "/index.html" && f !== "/sw.js",
+        (f) => f !== "/index.html" && f !== "/sw.js" && !pages.includes(f),
       );
       shell.sort();
       const hash = createHash("sha256");
@@ -25,7 +28,7 @@ function serviceWorker(): Plugin {
         hash.update(f).update(o?.type === "chunk" ? o.code : o?.type === "asset" ? o.source : "");
       }
       const version = hash.digest("hex").slice(0, 16);
-      this.emitFile({ type: "asset", fileName: "sw.js", source: swSource(version, shell) });
+      this.emitFile({ type: "asset", fileName: "sw.js", source: swSource(version, shell, pages) });
     },
   };
 }
@@ -33,9 +36,11 @@ function serviceWorker(): Plugin {
 const swSource = (
   version: string,
   shell: string[],
+  pages: string[],
 ) => `// Generated at build time by vite.config.ts (strandbox-service-worker). Do not edit.
 const CACHE = "strandbox-shell-${version}";
 const SHELL = ${JSON.stringify(shell)};
+const PAGES = ${JSON.stringify(pages)};
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -62,10 +67,9 @@ self.addEventListener("fetch", (event) => {
   // only the app's own origin: Google API traffic never goes through this cache
   if (url.origin !== self.location.origin) return;
   if (req.mode === "navigate") {
-    // the single-page app: every navigation gets the cached shell, the network only if it is missing;
-    // standalone pages of public/ (e.g. /prf-test.html) are served as themselves
-    const page = url.pathname.endsWith(".html") && SHELL.includes(url.pathname) ? url.pathname : "/";
-    event.respondWith(caches.match(page, { cacheName: CACHE }).then((r) => r || fetch(req)));
+    // standalone pages of public/ go to the network; every other navigation gets the cached app shell
+    if (PAGES.includes(url.pathname)) return;
+    event.respondWith(caches.match("/", { cacheName: CACHE }).then((r) => r || fetch(req)));
     return;
   }
   if (!SHELL.includes(url.pathname)) return;
