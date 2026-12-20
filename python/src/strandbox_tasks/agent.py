@@ -28,7 +28,7 @@ from typing import Any
 from strandbox.agent_secret import AgentSecret, decode_agent_secret
 from strandbox.engine import ListEngine, Me
 from strandbox.google_auth import DEFAULT_API, GoogleAuthError, WorkerTokenProvider
-from strandbox.storage import FileStore, StorageNotFoundError
+from strandbox.storage import FileStore, StorageAccessError, StorageNotFoundError
 from strandbox.storage_gdrive import DriveApiError, GDriveAdapter, Transport, parse_folder_id
 
 from .doc import TASKS_APP
@@ -65,6 +65,14 @@ class ListRef:
         return {"folder_id": self.folder_id, "list_id": self.list_id, "alias": self.alias, "joined": self.joined}
 
 
+DRIVE_FILE_REFUSED = (
+    "folder {folder}: Google Drive does not give this agent the files other members wrote in this list. It uses your "
+    "Google account with access limited to the folders you chose (drive.file), and Drive does not extend that access "
+    "to files created by other people in a chosen folder. Use a dedicated Google account for the agent instead "
+    "(`strandbox agent setup --google-account dedicated`); see docs/TESTING-google-drive.md (V6)."
+)
+
+
 def load_lists(home: Path) -> list[ListRef]:
     """The local index of joined lists (no secret, no decrypted content)."""
     p = home / "lists.json"
@@ -83,10 +91,13 @@ class Agent:
 
     _thread_lock = threading.Lock()
 
-    def __init__(self, secret: AgentSecret, adapter: GDriveAdapter, home: Path):
+    def __init__(
+        self, secret: AgentSecret, adapter: GDriveAdapter, home: Path, tokens: WorkerTokenProvider | None = None
+    ):
         self.me = Me(secret.identity, secret.device)
         self.adapter = adapter
         self.home = home
+        self.tokens = tokens
         # members admitted automatically by the last open() (invited, and Drive attests account and address)
         self.admitted: list[str] = []
 
@@ -108,7 +119,7 @@ class Agent:
         adapter = GDriveAdapter(
             tokens, transport=drive_transport, attestation=env.get("STRANDBOX_DRIVE_ATTESTATION") != "0"
         )
-        return cls(secret, adapter, default_home(env))
+        return cls(secret, adapter, default_home(env), tokens)
 
     # ------------------------------------------------------------------ local state
 
@@ -159,6 +170,12 @@ class Agent:
             raise AgentConfigError(f"unknown list: {ref!r} (a Drive folder link or id, a list id or an alias)")
         return fid
 
+    def _file_scoped(self) -> bool:
+        try:
+            return bool(self.tokens and self.tokens.file_scoped)
+        except GoogleAuthError:
+            return False
+
     # ------------------------------------------------------------------ lists
 
     def open(self, ref: str) -> ListEngine:
@@ -170,9 +187,22 @@ class Agent:
                 self.adapter, self.adapter.folder(folder_id), self.me, TASKS_APP, store=store, auto_upgrade=True
             )
         except StorageNotFoundError:
+            if self._file_scoped():
+                raise StorageAccessError(
+                    f"folder {folder_id}: this agent uses your Google account with access limited to the folders you "
+                    "chose (drive.file), and Drive shows it no list there. Choose the folder again: "
+                    "`strandbox login --google-account own`."
+                ) from None
             raise StorageNotFoundError(
                 f"folder {folder_id}: not found, or not shared with the agent's Google account"
             ) from None
+        except ValueError as err:
+            if self._file_scoped() and "creator's member document not found" in str(err):
+                raise StorageAccessError(DRIVE_FILE_REFUSED.format(folder=folder_id)) from None
+            raise
+        if e.has_key() and self._file_scoped() and not all(e.identity_known(m) for m in e.report().active):
+            # members whose documents Drive hides from a drive.file token: the files others wrote are out of reach
+            raise StorageAccessError(DRIVE_FILE_REFUSED.format(folder=folder_id))
         self.admitted = []
         if e.has_key() and me_active(e) and any(p.admissible for p in e.report().pending):
             self.admitted = e.admit_pending()  # automatic admission, as every client does (FORMAT.md § 8.5)

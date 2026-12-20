@@ -80,6 +80,11 @@ class FakeDrive:
         self.before: Callable[[FakeRequest], tuple[int, Any] | None] | None = None
         # called after a successful file creation (lets a test add a concurrent duplicate)
         self.after_create: Callable[[FakeFile], None] | None = None
+        # tokens limited to the drive.file scope (Python-only extension, not in the dump): token -> granted file ids
+        self.drive_file_tokens: dict[str, tuple[FakeAccount, set[str]]] = {}
+        # undocumented on real Drive (proposal 0003, item 2): does picking a folder grant the files others wrote in it?
+        self.picked_folder_grants_children = False
+        self._limit: set[str] | None = None
 
     # ---------------------------------------------------------------- dump / load (shared with fake.ts)
 
@@ -163,8 +168,32 @@ class FakeDrive:
 
     # ---------------------------------------------------------------- access model
 
+    def add_drive_file_token(self, a: FakeAccount, token: str) -> set[str]:
+        """A token of `a` with only the drive.file scope; returns its grant set (what the Picker added)."""
+        grants: set[str] = set()
+        self.drive_file_tokens[token] = (a, grants)
+        return grants
+
+    def _visible_with_drive_file(self, a: FakeAccount, f: FakeFile) -> bool:
+        """drive.file: files the app created for this user (every API create here is the app's), and picked items."""
+        assert self._limit is not None
+        if f.owner == a.permission_id or f.id in self._limit:
+            return True
+        if self.picked_folder_grants_children:
+            seen, todo = set(), list(f.parents)
+            while todo:
+                pid = todo.pop()
+                if pid in self._limit:
+                    return True
+                if pid not in seen and pid in self.files:
+                    seen.add(pid)
+                    todo.extend(self.files[pid].parents)
+        return False
+
     def _role(self, a: FakeAccount, f: FakeFile | None, depth: int = 0) -> str | None:
         if f is None or depth > 50:
+            return None
+        if depth == 0 and self._limit is not None and not self._visible_with_drive_file(a, f):
             return None
         if f.owner == a.permission_id:
             return "owner"
@@ -280,7 +309,10 @@ class FakeDrive:
         u = urlsplit(url)
         query = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
         token = (headers.get("Authorization") or "").removeprefix("Bearer ")
-        r = FakeRequest(method, u.path, query, next((a for a in self.accounts if a.token == token), None))
+        limited = self.drive_file_tokens.get(token)
+        self._limit = limited[1] if limited else None
+        acct = limited[0] if limited else next((a for a in self.accounts if a.token == token), None)
+        r = FakeRequest(method, u.path, query, acct)
         kind = re.sub(r"/permissions/[^/]+", "/permissions/:pid", re.sub(r"/files/[^/]+", "/files/:id", u.path))
         self.calls.append(f"{method} {kind}")
         res = self.before(r) if self.before else None

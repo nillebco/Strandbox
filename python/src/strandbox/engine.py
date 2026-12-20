@@ -1198,6 +1198,10 @@ class ListEngine:
     def list_name(self) -> str:
         return decrypt_list_name(self.manifest, self._keys[self.ms.genesis][self.manifest["name"]["kid"]])
 
+    def identity_known(self, member_id: str) -> bool:
+        """Is a member document (in the folder or archived) known for this member?"""
+        return self._identity(member_id) is not None
+
     def member_doc(self, member_id: str) -> dict[str, Any] | None:
         """The member's document in the folder, else an archived one."""
         m = self._members.get(member_id)

@@ -20,9 +20,10 @@ REFRESH = "1//agent-refresh-token"
 class FakeWorker:
     """The Worker's /api/google/refresh as an agent sees it (apps/worker, proposal 0007 § 2)."""
 
-    def __init__(self, access_token: str, expires_in: int = 3599):
+    def __init__(self, access_token: str, expires_in: int = 3599, scope: str = "https://www.googleapis.com/auth/drive"):
         self.access_token = access_token
         self.expires_in = expires_in
+        self.scope = scope
         self.calls: list[tuple[str, dict[str, str], dict]] = []
         self.answer: tuple[int, dict] | None = None
 
@@ -40,7 +41,10 @@ class FakeWorker:
         if req.get("refresh_token") != REFRESH:
             return HttpResponse(400, b'{"error":"invalid_grant"}')
         return HttpResponse(
-            200, json.dumps({"access_token": self.access_token, "expires_in": self.expires_in}).encode()
+            200,
+            json.dumps(
+                {"access_token": self.access_token, "expires_in": self.expires_in, "scope": self.scope}
+            ).encode(),
         )
 
 

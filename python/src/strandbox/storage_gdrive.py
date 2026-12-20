@@ -560,6 +560,40 @@ class GDriveAdapter:
         if tree:
             tree.files.pop(path, None)
 
+    def list_folders(self) -> tuple[list[str], list[str]]:
+        """For a token with the drive.file scope, which only sees the folders the user picked and what the app created:
+        (folders holding a readable `list.json`, other top-level folders it sees without one, e.g. a picked list
+        whose files Drive does not extend the pick to)."""
+        folders = self._paginate(f"mimeType = {qstr(FOLDER_MIME)} and trashed = false")
+        ids = [f["id"] for f in folders]
+        if not ids:
+            return [], []
+        hits = self._children(ids, f"name = {qstr('list.json')} and mimeType != {qstr(FOLDER_MIME)}")
+        found = {p for f in hits for p in f.get("parents") or []}
+        visible = set(ids)
+        roots = [f["id"] for f in folders if not any(p in visible for p in f.get("parents") or [])]
+        return [i for i in ids if i in found], [i for i in roots if i not in found]
+
+    def _paginate(self, q: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        page_token: str | None = None
+        while True:
+            r = self.http.json(
+                "GET",
+                f"{DRIVE_API}/files",
+                query={
+                    "q": q,
+                    "fields": f"nextPageToken,files({FILE_FIELDS})",
+                    "pageSize": 1000,
+                    "spaces": "drive",
+                    "pageToken": page_token,
+                },
+            )
+            out.extend(r.get("files") or [])
+            page_token = r.get("nextPageToken")
+            if not page_token:
+                return out
+
     # ------------------------------------------------------------------ sharing
 
     def _permissions(self, folder: FolderRef) -> list[dict[str, Any]]:

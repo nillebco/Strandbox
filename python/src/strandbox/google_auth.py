@@ -23,6 +23,8 @@ AGENT_HEADERS = {
     "User-Agent": "strandbox-agent",
 }
 RELOGIN = "run `strandbox login` again"
+SCOPE_DRIVE = "https://www.googleapis.com/auth/drive"
+SCOPE_DRIVE_FILE = "https://www.googleapis.com/auth/drive.file"
 
 
 class GoogleAuthError(Exception):
@@ -60,6 +62,7 @@ class WorkerTokenProvider:
         self._clock = clock
         self._token: str | None = None
         self._expires = 0.0
+        self.scopes: set[str] = set()  # as granted, from the last refresh
 
     def __repr__(self) -> str:
         return f"WorkerTokenProvider(api={self._api!r})"
@@ -111,3 +114,13 @@ class WorkerTokenProvider:
             raise GoogleAuthError("the Google token refresh returned an unexpected answer; try again later")
         self._token = token
         self._expires = self._clock() + max(float(expires) - 60, 0)
+        scope = out.get("scope")
+        if isinstance(scope, str):
+            self.scopes = set(scope.split())
+
+    @property
+    def file_scoped(self) -> bool:
+        """The token only reaches the files the user picked or the app created (drive.file, proposal 0007 § 2)."""
+        if not self.scopes:
+            self(False)
+        return SCOPE_DRIVE not in self.scopes and SCOPE_DRIVE_FILE in self.scopes
